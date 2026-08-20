@@ -58,6 +58,8 @@ export interface AiChatSessionSummary {
   sessionId: string;
   title: string | null;
   model: string | null;
+  archived: boolean;
+  archivedAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -651,17 +653,27 @@ export function useGatewayApi() {
   }
 
   /**
-   * List sessions via `GET /api/ai-chat/sessions?cursor=&limit=`. Sessions are
-   * returned newest-first; `nextCursor` fetches the next older page.
+   * List sessions via `GET /api/ai-chat/sessions?cursor=&limit=&archived=`.
+   * Sessions are returned newest-first; `nextCursor` fetches the next older
+   * page. `archived` controls the scope: `"active"` (default, non-archived
+   * only — backward-compatible), `"archived"` (archived only), or `"all"`.
    */
   async function listSessions(options?: {
     cursor?: string;
     limit?: number;
+    archived?: "active" | "archived" | "all";
     signal?: AbortSignal;
   }): Promise<AiChatSessionListResponse> {
     const params: Record<string, string> = {};
     if (options?.cursor) params.cursor = options.cursor;
     if (options?.limit !== undefined) params.limit = String(options.limit);
+    // Map the client scope to the backend's `?archived=false|true|all` filter.
+    const archivedParam = options?.archived === "archived"
+      ? "true"
+      : options?.archived === "all"
+        ? "all"
+        : "false";
+    params.archived = archivedParam;
 
     const url = new URL("/api/ai-chat/sessions", baseUrl);
     for (const [key, value] of Object.entries(params)) {
@@ -880,13 +892,13 @@ export function useGatewayApi() {
 
   /**
    * Rename a session via `PATCH /api/ai-chat/sessions/:sessionId`. Returns the
-   * updated title and timestamp.
+   * updated session fields, including the refreshed `updatedAt`.
    */
   async function renameSession(options: {
     sessionId: string;
     title: string;
     signal?: AbortSignal;
-  }): Promise<{ sessionId: string; title: string; updatedAt: number }> {
+  }): Promise<{ sessionId: string; title: string; archived: boolean; archivedAt: number | null; updatedAt: number }> {
     const controller = new AbortController();
     const signal = options.signal;
     const abortForwarder = () => {
@@ -920,7 +932,141 @@ export function useGatewayApi() {
         throw mapResponseError(response.status, body);
       }
 
-      return await response.json() as { sessionId: string; title: string; updatedAt: number };
+      return await response.json() as { sessionId: string; title: string; archived: boolean; archivedAt: number | null; updatedAt: number };
+    } finally {
+      signal?.removeEventListener("abort", abortForwarder);
+    }
+  }
+
+  /**
+   * Archive or unarchive a session via `PATCH /api/ai-chat/sessions/:sessionId`
+   * with `{ archived }`. Returns the updated archive state and timestamp.
+   */
+  async function archiveSession(options: {
+    sessionId: string;
+    archived: boolean;
+    signal?: AbortSignal;
+  }): Promise<{ sessionId: string; archived: boolean; archivedAt: number | null; updatedAt: number }> {
+    const controller = new AbortController();
+    const signal = options.signal;
+    const abortForwarder = () => {
+      controller.abort(signal?.reason ?? "cancelled_by_user");
+    };
+    signal?.addEventListener("abort", abortForwarder, { once: true });
+
+    try {
+      const response = await fetch(
+        new URL(`/api/ai-chat/sessions/${encodeURIComponent(options.sessionId)}`, baseUrl),
+        {
+          method: "PATCH",
+          headers: {
+            ...getAiChatHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ archived: options.archived }),
+          signal: controller.signal,
+        },
+      );
+
+      if (response.status === 401) {
+        handleUnauthorized();
+        throw new GatewayApiError("Authentication required", 401, {
+          code: "UNAUTHORIZED",
+        });
+      }
+
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw mapResponseError(response.status, body);
+      }
+
+      return await response.json() as { sessionId: string; archived: boolean; archivedAt: number | null; updatedAt: number };
+    } finally {
+      signal?.removeEventListener("abort", abortForwarder);
+    }
+  }
+
+  /**
+   * Permanently delete a session via `DELETE /api/ai-chat/sessions/:sessionId`.
+   * The session and its messages are removed (messages cascade); the audit
+   * history survives. Resolves on a 204 No Content response.
+   */
+  async function deleteSession(options: {
+    sessionId: string;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const controller = new AbortController();
+    const signal = options.signal;
+    const abortForwarder = () => {
+      controller.abort(signal?.reason ?? "cancelled_by_user");
+    };
+    signal?.addEventListener("abort", abortForwarder, { once: true });
+
+    try {
+      const response = await fetch(
+        new URL(`/api/ai-chat/sessions/${encodeURIComponent(options.sessionId)}`, baseUrl),
+        {
+          method: "DELETE",
+          headers: getAiChatHeaders(),
+          signal: controller.signal,
+        },
+      );
+
+      if (response.status === 401) {
+        handleUnauthorized();
+        throw new GatewayApiError("Authentication required", 401, {
+          code: "UNAUTHORIZED",
+        });
+      }
+
+      if (!response.ok && response.status !== 204) {
+        const body = await response.json().catch(() => ({}));
+        throw mapResponseError(response.status, body);
+      }
+    } finally {
+      signal?.removeEventListener("abort", abortForwarder);
+    }
+  }
+
+  /**
+   * Clear all messages from a session via
+   * `POST /api/ai-chat/sessions/:sessionId/clear` while preserving the session
+   * shell (id, title, model). Returns the refreshed `updatedAt`.
+   */
+  async function clearSession(options: {
+    sessionId: string;
+    signal?: AbortSignal;
+  }): Promise<{ sessionId: string; updatedAt: number }> {
+    const controller = new AbortController();
+    const signal = options.signal;
+    const abortForwarder = () => {
+      controller.abort(signal?.reason ?? "cancelled_by_user");
+    };
+    signal?.addEventListener("abort", abortForwarder, { once: true });
+
+    try {
+      const response = await fetch(
+        new URL(`/api/ai-chat/sessions/${encodeURIComponent(options.sessionId)}/clear`, baseUrl),
+        {
+          method: "POST",
+          headers: getAiChatHeaders(),
+          signal: controller.signal,
+        },
+      );
+
+      if (response.status === 401) {
+        handleUnauthorized();
+        throw new GatewayApiError("Authentication required", 401, {
+          code: "UNAUTHORIZED",
+        });
+      }
+
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw mapResponseError(response.status, body);
+      }
+
+      return await response.json() as { sessionId: string; updatedAt: number };
     } finally {
       signal?.removeEventListener("abort", abortForwarder);
     }
@@ -1202,5 +1348,8 @@ export function useGatewayApi() {
     streamAiChatMessage,
     listChatModels,
     renameSession,
+    archiveSession,
+    deleteSession,
+    clearSession,
   };
 }
