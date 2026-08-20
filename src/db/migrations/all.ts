@@ -6,6 +6,7 @@ import { migration003AiChatAuditEvents } from "./003-ai-chat-audit-events.js";
 import { migration004AiChatModelTitle } from "./004-ai-chat-model-title.js";
 import { migration005ModelImageInput } from "./005-model-image-input.js";
 import { migration006ModelModalities } from "./006-model-modalities.js";
+import { migration007AiChatSessionLifecycle } from "./007-ai-chat-session-lifecycle.js";
 
 /**
  * Ordered list of all known migrations.
@@ -18,4 +19,5 @@ export const allMigrations: Migration[] = [
   migration004AiChatModelTitle,
   migration005ModelImageInput,
   migration006ModelModalities,
+  migration007AiChatSessionLifecycle,
 ];
