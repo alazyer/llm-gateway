@@ -46,23 +46,47 @@
       <!-- Left rail: session history -->
       <aside class="flex w-full shrink-0 flex-col border-b border-slate-200/80 dark:border-white/10 md:w-72 md:border-b-0 md:border-r">
         <div class="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-white/10">
-          <p class="text-sm font-semibold text-slate-700 dark:text-slate-200">Sessions</p>
-          <UButton
-            color="primary"
-            variant="soft"
-            size="xs"
-            icon="i-lucide-plus"
-            :disabled="!hasGatewayCredential"
-            @click="startNewSession"
-          >
-            New chat
-          </UButton>
+          <p class="text-sm font-semibold text-slate-700 dark:text-slate-200">
+            {{ sessionView === "archived" ? "Archived" : "Sessions" }}
+          </p>
+          <div class="flex items-center gap-1">
+            <UButton
+              v-if="sessionView === 'archived'"
+              color="neutral"
+              variant="ghost"
+              size="xs"
+              icon="i-lucide-arrow-left"
+              :disabled="!hasGatewayCredential"
+              aria-label="Back to active sessions"
+              @click="switchSessionView('active')"
+            />
+            <UButton
+              v-else
+              color="neutral"
+              variant="ghost"
+              size="xs"
+              icon="i-lucide-archive"
+              :disabled="!hasGatewayCredential"
+              aria-label="View archived sessions"
+              @click="switchSessionView('archived')"
+            />
+            <UButton
+              color="primary"
+              variant="soft"
+              size="xs"
+              icon="i-lucide-plus"
+              :disabled="!hasGatewayCredential"
+              @click="startNewSession"
+            >
+              New chat
+            </UButton>
+          </div>
         </div>
 
         <div class="chat-log max-h-52 !px-2 !py-2 md:max-h-none">
-          <!-- New chat pseudo-entry -->
+          <!-- New chat pseudo-entry (active view only) -->
           <button
-            v-if="!activeSessionId"
+            v-if="!activeSessionId && sessionView === 'active'"
             type="button"
             class="flex w-full items-center gap-2 rounded-xl bg-teal-50 px-3 py-2.5 text-left text-sm font-medium text-teal-700 dark:bg-teal-500/10 dark:text-teal-200"
           >
@@ -76,10 +100,12 @@
               <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">Loading sessions…</p>
             </div>
           </template>
-          <template v-else-if="sessions.length === 0 && activeSessionId">
+          <template v-else-if="sessions.length === 0">
             <div class="chat-empty-state !min-h-16">
               <UIcon name="i-lucide-inbox" class="size-5 text-slate-400" />
-              <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">No sessions yet.</p>
+              <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                {{ sessionView === "archived" ? "No archived sessions." : "No sessions yet." }}
+              </p>
             </div>
           </template>
           <template v-else>
@@ -96,7 +122,16 @@
                   class="flex min-w-0 flex-1 items-center gap-1 text-left"
                   @click="openSession(session.sessionId)"
                 >
-                  <span class="line-clamp-1 text-sm font-medium text-slate-800 dark:text-slate-100">
+                  <UIcon
+                    v-if="session.archived"
+                    name="i-lucide-archive"
+                    class="size-3.5 shrink-0 text-slate-400 dark:text-slate-500"
+                    aria-label="Archived"
+                  />
+                  <span
+                    class="line-clamp-1 text-sm font-medium text-slate-800 dark:text-slate-100"
+                    :class="session.archived ? 'italic text-slate-500 dark:text-slate-400' : ''"
+                  >
                     {{ session.title || sessionPreview(session) }}
                   </span>
                 </button>
@@ -111,6 +146,22 @@
                   aria-label="Rename session"
                   @click.stop="startRename(session)"
                 />
+                <UDropdownMenu
+                  v-if="editingSessionId !== session.sessionId"
+                  :items="sessionMenuItems(session)"
+                  :content="{ align: 'end', sideOffset: 4 }"
+                  :ui="{ content: 'w-44' }"
+                >
+                  <UButton
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    icon="i-lucide-ellipsis-vertical"
+                    class="opacity-0 transition group-hover:opacity-100"
+                    :disabled="lifecycleBusySessionId === session.sessionId"
+                    aria-label="Session actions"
+                  />
+                </UDropdownMenu>
               </div>
               <input
                 v-if="editingSessionId === session.sessionId"
@@ -391,6 +442,52 @@
       </div>
     </section>
 
+    <!-- Clear-messages confirmation -->
+    <UModal
+      v-model:open="confirmClearOpen"
+      title="Clear all messages?"
+      :description="confirmTargetSession ? `This removes every message in “${confirmTargetSessionTitle}”. The session itself (title and model) is kept. This cannot be undone.` : ''"
+    >
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <UButton color="neutral" variant="ghost" @click="confirmClearOpen = false">
+            Cancel
+          </UButton>
+          <UButton
+            color="warning"
+            icon="i-lucide-eraser"
+            :loading="lifecycleBusySessionId === confirmTargetSession"
+            @click="confirmClear"
+          >
+            Clear messages
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Delete confirmation -->
+    <UModal
+      v-model:open="confirmDeleteOpen"
+      title="Delete session?"
+      :description="confirmTargetSession ? `This permanently deletes “${confirmTargetSessionTitle}” and all of its messages. This cannot be undone.` : ''"
+    >
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <UButton color="neutral" variant="ghost" @click="confirmDeleteOpen = false">
+            Cancel
+          </UButton>
+          <UButton
+            color="error"
+            icon="i-lucide-trash-2"
+            :loading="lifecycleBusySessionId === confirmTargetSession"
+            @click="confirmDelete"
+          >
+            Delete session
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+
     <p class="sr-only" aria-live="polite">{{ ariaAnnouncement }}</p>
   </div>
 </template>
@@ -468,6 +565,18 @@ const editingSessionId = ref<string | null>(null);
 const editingTitle = ref("");
 const renamingSessionId = ref<string | null>(null);
 
+// Session lifecycle state — archive/unarchive/delete/clear. The session list
+// view toggles between active and archived scopes (`?archived=false|true`);
+// the lifecycle menu and confirm modals drive the mutations.
+type SessionView = "active" | "archived";
+const sessionView = ref<SessionView>("active");
+const lifecycleBusySessionId = ref<string | null>(null);
+const confirmClearOpen = ref(false);
+const confirmDeleteOpen = ref(false);
+// The session id targeted by whichever confirm modal is open. A single shared
+// ref backs both modals because only one can be open at a time.
+const confirmTargetSession = ref<string | null>(null);
+
 // Composer + request state
 const entries = ref<ChatMessageEntry[]>([]);
 const prompt = ref("");
@@ -514,6 +623,15 @@ const stateLabel = computed(() => {
   if (isSubmitting.value) return "Streaming response…";
   if (!activeSessionId.value) return "Idle — ready for a new session.";
   return "Idle — ready for your next message.";
+});
+
+// Human-readable title for the session the confirm modal is asking about, so
+// the destructive-action copy can name it. Falls back to a short id preview.
+const confirmTargetSessionTitle = computed(() => {
+  const id = confirmTargetSession.value;
+  if (!id) return "";
+  const session = sessions.value.find((s) => s.sessionId === id);
+  return session?.title ?? sessionPreview({ sessionId: id } as AiChatSessionSummary);
 });
 
 // Auto-scroll the message log to the bottom whenever entries change (new
@@ -643,6 +761,138 @@ async function commitRename(session: AiChatSessionSummary): Promise<void> {
   }
 }
 
+// ---- Session lifecycle (archive / unarchive / delete / clear) ----
+
+/**
+ * Items for a session's kebab menu. The first entry toggles between Archive and
+ * Unarchive depending on the session's current state; Clear and Delete open
+ * confirmation modals (destructive). Each item carries the session id so the
+ * single handler can route the action.
+ */
+function sessionMenuItems(session: AiChatSessionSummary): Array<Array<{
+  label: string;
+  icon: string;
+  onSelect: () => void;
+}>> {
+  const archiveEntry = session.archived
+    ? { label: "Unarchive", icon: "i-lucide-archive-restore", onSelect: () => { void toggleArchive(session); } }
+    : { label: "Archive", icon: "i-lucide-archive", onSelect: () => { void toggleArchive(session); } };
+  return [
+    [archiveEntry],
+    [
+      { label: "Clear messages", icon: "i-lucide-eraser", onSelect: () => { requestClear(session); } },
+      { label: "Delete", icon: "i-lucide-trash-2", onSelect: () => { requestDelete(session); } },
+    ],
+  ];
+}
+
+function switchSessionView(view: SessionView): void {
+  if (sessionView.value === view) return;
+  sessionView.value = view;
+  // Reset cursor/pagination when switching scopes — the active session in the
+  // other scope is not visible here, so reset to the empty/new-chat pane too.
+  sessionsCursor.value = null;
+  if (view === "archived") {
+    activeSessionId.value = null;
+    entries.value = [];
+    messagesCursor.value = null;
+  }
+  void loadSessions(true);
+}
+
+async function toggleArchive(session: AiChatSessionSummary): Promise<void> {
+  if (lifecycleBusySessionId.value) return;
+  const targetArchived = !session.archived;
+  lifecycleBusySessionId.value = session.sessionId;
+  // Optimistic update so the row reflects the new state immediately.
+  const idx = sessions.value.findIndex((s) => s.sessionId === session.sessionId);
+  if (idx !== -1) {
+    sessions.value[idx]!.archived = targetArchived;
+    sessions.value[idx]!.archivedAt = targetArchived ? Date.now() : null;
+  }
+  try {
+    await api.archiveSession({ sessionId: session.sessionId, archived: targetArchived });
+    ariaAnnouncement.value = targetArchived ? "Session archived." : "Session restored.";
+    // The session moves between scopes; refresh to reflect the new membership.
+    await loadSessions(true);
+  } catch (error) {
+    // Revert on failure.
+    const revertIdx = sessions.value.findIndex((s) => s.sessionId === session.sessionId);
+    if (revertIdx !== -1) {
+      sessions.value[revertIdx]!.archived = session.archived;
+      sessions.value[revertIdx]!.archivedAt = session.archivedAt;
+    }
+    const classified = classifyGatewayError(error);
+    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+  } finally {
+    lifecycleBusySessionId.value = null;
+  }
+}
+
+function requestClear(session: AiChatSessionSummary): void {
+  confirmTargetSession.value = session.sessionId;
+  confirmClearOpen.value = true;
+}
+
+function requestDelete(session: AiChatSessionSummary): void {
+  confirmTargetSession.value = session.sessionId;
+  confirmDeleteOpen.value = true;
+}
+
+async function confirmClear(): Promise<void> {
+  const sessionId = confirmTargetSession.value;
+  if (!sessionId || lifecycleBusySessionId.value) return;
+  confirmClearOpen.value = false;
+  lifecycleBusySessionId.value = sessionId;
+  try {
+    await api.clearSession({ sessionId });
+    ariaAnnouncement.value = "Messages cleared.";
+    if (activeSessionId.value === sessionId) {
+      // Keep the session selected but show an empty timeline and advance the
+      // cursor reset so a reload fetches the now-empty list.
+      entries.value = [];
+      messagesCursor.value = null;
+      await loadSessionMessages(sessionId, true);
+    }
+    // Clear bumps updated_at; refresh so the session reorders to the top.
+    await loadSessions(true);
+  } catch (error) {
+    const classified = classifyGatewayError(error);
+    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+  } finally {
+    lifecycleBusySessionId.value = null;
+    confirmTargetSession.value = null;
+  }
+}
+
+async function confirmDelete(): Promise<void> {
+  const sessionId = confirmTargetSession.value;
+  if (!sessionId || lifecycleBusySessionId.value) return;
+  confirmDeleteOpen.value = false;
+  lifecycleBusySessionId.value = sessionId;
+  try {
+    await api.deleteSession({ sessionId });
+    ariaAnnouncement.value = "Session deleted.";
+    // If the deleted session was active, clear active-session state so no stale
+    // messages render; otherwise just drop it from the list.
+    if (activeSessionId.value === sessionId) {
+      activeSessionId.value = null;
+      messagesCursor.value = null;
+      entries.value = [];
+      lastFailedPrompt.value = "";
+    }
+    sessions.value = sessions.value.filter((s) => s.sessionId !== sessionId);
+    // Refresh to settle ordering / nextCursor after removal.
+    await loadSessions(true);
+  } catch (error) {
+    const classified = classifyGatewayError(error);
+    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+  } finally {
+    lifecycleBusySessionId.value = null;
+    confirmTargetSession.value = null;
+  }
+}
+
 // ---- Sessions ----
 
 async function loadSessions(replace = true): Promise<void> {
@@ -656,7 +906,10 @@ async function loadSessions(replace = true): Promise<void> {
     sessionsLoadingMore.value = true;
   }
   try {
-    const result = await api.listSessions({ limit: 20 });
+    const result = await api.listSessions({
+      limit: 20,
+      archived: sessionView.value,
+    });
     sessions.value = composeSessionPages(
       sessions.value,
       result.data,
@@ -719,6 +972,12 @@ async function openSession(sessionId: string): Promise<void> {
 }
 
 function startNewSession(): void {
+  // Starting a new chat always returns to the active-sessions view.
+  if (sessionView.value !== "active") {
+    sessionView.value = "active";
+    sessionsCursor.value = null;
+    void loadSessions(true);
+  }
   activeSessionId.value = null;
   messagesCursor.value = null;
   entries.value = [];
