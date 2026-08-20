@@ -14,15 +14,20 @@ import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 
 import {
+  archiveAiChatSession,
+  clearAiChatMessages,
+  deleteAiChatSession,
   getAiChatSessionById,
   insertAiChatSession,
   insertAiChatMessage,
   listAiChatMessagesBySession,
   listAiChatSessionsByUser,
   renameAiChatSession,
+  runInTransaction,
   touchAiChatSession,
   updateAiChatSessionModel,
   type AiChatMessageCursor,
+  type AiChatSessionArchiveScope,
   type AiChatSessionCursor,
 } from "../db/ai-chat-repository.js";
 
@@ -115,9 +120,31 @@ const paginationQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
-const renameSessionBodySchema = z.object({
-  title: z.string().trim().min(SESSION_TITLE_MIN_LENGTH).max(SESSION_TITLE_MAX_LENGTH),
+/**
+ * Query schema for the session list. Extends pagination with the archive-filter
+ * scope: `false` (default, active only — backward-compatible), `true` (archived
+ * only), or `all` (both). An invalid value yields a 400 `VALIDATION_ERROR`.
+ */
+const sessionListQuerySchema = paginationQuerySchema.extend({
+  archived: z.enum(["true", "false", "all"]).default("false"),
 });
+
+/**
+ * Body schema for PATCH /api/ai-chat/sessions/:sessionId. Accepts an optional
+ * `title` (rename) and an optional `archived` (archive state). At least one
+ * field is required — a no-op body is a 400 `VALIDATION_ERROR` (it would touch
+ * `updated_at` and write an audit event for nothing). When both are present,
+ * both are applied atomically and both a `rename` and an `archive`/`unarchive`
+ * audit event are recorded.
+ */
+const updateSessionBodySchema = z
+  .object({
+    title: z.string().trim().min(SESSION_TITLE_MIN_LENGTH).max(SESSION_TITLE_MAX_LENGTH).optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine((value) => value.title !== undefined || value.archived !== undefined, {
+    message: "At least one of `title` or `archived` must be provided.",
+  });
 
 class AiChatRouteError extends Error {
   public readonly statusCode: number;
@@ -162,7 +189,7 @@ interface UpstreamCallResult {
 
 interface AiChatAuditPayload {
   actor: string;
-  action: "send" | "rename";
+  action: "send" | "rename" | "archive" | "unarchive" | "delete" | "clear";
   requestId: string;
   sessionId: string;
   outcome: string;
@@ -970,6 +997,8 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         updated_at: timestamp,
         model: routedModel.stampedModel,
         title: deriveSessionTitle(parsed.prompt),
+        archived: 0,
+        archived_at: null,
       });
     } else {
       touchAiChatSession(sessionId, timestamp);
@@ -1358,7 +1387,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
     }
 
-    const queryResult = paginationQuerySchema.safeParse(request.query);
+    const queryResult = sessionListQuerySchema.safeParse(request.query);
     if (!queryResult.success) {
       return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), requestId);
     }
@@ -1373,7 +1402,11 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       }
       throw error;
     }
-    const rows = listAiChatSessionsByUser(userId, limit + 1, cursor);
+    const archiveScope: AiChatSessionArchiveScope =
+      queryResult.data.archived === "true" ? "archived"
+        : queryResult.data.archived === "all" ? "all"
+          : "active";
+    const rows = listAiChatSessionsByUser(userId, limit + 1, cursor, archiveScope);
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore
@@ -1388,6 +1421,8 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         sessionId: row.id,
         title: row.title,
         model: row.model,
+        archived: row.archived === 1,
+        archivedAt: row.archived_at,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       })),
@@ -1406,16 +1441,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     if (!params.sessionId) {
       return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
     }
+    const sessionId = params.sessionId;
 
     try {
-      ensureOwnedSession(params.sessionId, userId);
+      ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         writeAuditEvent(request, {
           actor: userId,
           action: "rename",
           requestId,
-          sessionId: params.sessionId,
+          sessionId,
           outcome: "denied",
           retryCount: 0,
           errorClass: error.errorClass,
@@ -1425,7 +1461,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       throw error;
     }
 
-    const bodyResult = renameSessionBodySchema.safeParse(request.body);
+    const bodyResult = updateSessionBodySchema.safeParse(request.body);
     if (!bodyResult.success) {
       const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
       writeAuditEvent(request, {
@@ -1441,20 +1477,203 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     const updatedAt = nowMillis();
-    renameAiChatSession(params.sessionId, bodyResult.data.title, updatedAt);
+    const archivedFlag = bodyResult.data.archived;
+    const titleValue = bodyResult.data.title;
+    const archiveAction: "archive" | "unarchive" | null =
+      archivedFlag === undefined ? null : archivedFlag ? "archive" : "unarchive";
+
+    // Apply both fields atomically when both are present so a partial failure
+    // leaves neither applied. Each mutation bumps `updated_at` to the same value
+    // so the session reorders to the top exactly once.
+    const applyBoth = titleValue !== undefined && archiveAction !== null;
+    try {
+      const mutate = () => {
+        if (titleValue !== undefined) {
+          renameAiChatSession(sessionId, titleValue, updatedAt);
+        }
+        if (archiveAction !== null) {
+          archiveAiChatSession(
+            sessionId,
+            archiveAction === "archive" ? 1 : 0,
+            archiveAction === "archive" ? updatedAt : null,
+            updatedAt,
+          );
+        }
+      };
+      if (applyBoth) {
+        runInTransaction(() => {
+          mutate();
+        });
+      } else {
+        mutate();
+      }
+    } catch (error) {
+      const wrapped = error instanceof AiChatRouteError
+        ? error
+        : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to update session.", { errorClass: "UPDATE_FAILED" });
+      writeAuditEvent(request, {
+        actor: userId,
+        action: archiveAction ?? "rename",
+        requestId,
+        sessionId,
+        outcome: "failed",
+        retryCount: 0,
+        errorClass: wrapped.errorClass,
+      });
+      return sendRouteError(reply, wrapped, requestId);
+    }
+
+    // Record an audit event per applied mutation. Archive+rename in one
+    // request records both an `archive`/`unarchive` and a `rename` event.
+    if (archiveAction !== null) {
+      writeAuditEvent(request, {
+        actor: userId,
+        action: archiveAction,
+        requestId,
+        sessionId,
+        outcome: "completed",
+        retryCount: 0,
+        errorClass: null,
+      });
+    }
+    if (titleValue !== undefined) {
+      writeAuditEvent(request, {
+        actor: userId,
+        action: "rename",
+        requestId,
+        sessionId,
+        outcome: "completed",
+        retryCount: 0,
+        errorClass: null,
+      });
+    }
+
+    // Re-read the session once to report the authoritative post-mutation state.
+    const updated = getAiChatSessionById(sessionId);
+    return reply.code(200).send({
+      sessionId,
+      title: updated?.title ?? null,
+      model: updated?.model ?? null,
+      archived: updated?.archived === 1,
+      archivedAt: updated?.archived_at ?? null,
+      updatedAt,
+    });
+  });
+
+  app.delete("/api/ai-chat/sessions/:sessionId", async (request, reply) => {
+    const requestId = createRequestId();
+    const userId = extractUserId(request);
+    if (!userId) {
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+    }
+
+    const params = request.params as { sessionId?: string };
+    if (!params.sessionId) {
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+    }
+    const sessionId = params.sessionId;
+    try {
+      ensureOwnedSession(sessionId, userId);
+    } catch (error) {
+      if (error instanceof AiChatRouteError) {
+        writeAuditEvent(request, {
+          actor: userId,
+          action: "delete",
+          requestId,
+          sessionId,
+          outcome: "denied",
+          retryCount: 0,
+          errorClass: error.errorClass,
+        });
+        return sendRouteError(reply, error, requestId);
+      }
+      throw error;
+    }
+
+    deleteAiChatSession(sessionId);
     writeAuditEvent(request, {
       actor: userId,
-      action: "rename",
+      action: "delete",
       requestId,
-      sessionId: params.sessionId,
+      sessionId,
+      outcome: "completed",
+      retryCount: 0,
+      errorClass: null,
+    });
+
+    // 204 No Content: the session (and its messages, cascaded) is gone. The
+    // audit table is not FK-cascaded, so the `delete` audit event above
+    // survives — audit history outlives the deleted session by design.
+    return reply.code(204).send();
+  });
+
+  app.post("/api/ai-chat/sessions/:sessionId/clear", async (request, reply) => {
+    const requestId = createRequestId();
+    const userId = extractUserId(request);
+    if (!userId) {
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+    }
+
+    const params = request.params as { sessionId?: string };
+    if (!params.sessionId) {
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+    }
+    const sessionId = params.sessionId;
+    try {
+      ensureOwnedSession(sessionId, userId);
+    } catch (error) {
+      if (error instanceof AiChatRouteError) {
+        writeAuditEvent(request, {
+          actor: userId,
+          action: "clear",
+          requestId,
+          sessionId,
+          outcome: "denied",
+          retryCount: 0,
+          errorClass: error.errorClass,
+        });
+        return sendRouteError(reply, error, requestId);
+      }
+      throw error;
+    }
+
+    const updatedAt = nowMillis();
+    try {
+      // Remove all messages and touch `updated_at` atomically so the cleared
+      // session reorders to the top of the recency-ordered list. The session
+      // shell (id, title, model, user_id, created_at) is preserved.
+      runInTransaction(() => {
+        clearAiChatMessages(sessionId);
+        touchAiChatSession(sessionId, updatedAt);
+      });
+    } catch (error) {
+      const wrapped = error instanceof AiChatRouteError
+        ? error
+        : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to clear session messages.", { errorClass: "CLEAR_FAILED" });
+      writeAuditEvent(request, {
+        actor: userId,
+        action: "clear",
+        requestId,
+        sessionId,
+        outcome: "failed",
+        retryCount: 0,
+        errorClass: wrapped.errorClass,
+      });
+      return sendRouteError(reply, wrapped, requestId);
+    }
+
+    writeAuditEvent(request, {
+      actor: userId,
+      action: "clear",
+      requestId,
+      sessionId,
       outcome: "completed",
       retryCount: 0,
       errorClass: null,
     });
 
     return reply.code(200).send({
-      sessionId: params.sessionId,
-      title: bodyResult.data.title,
+      sessionId,
       updatedAt,
     });
   });
