@@ -1434,7 +1434,28 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No session or
+      // message state changes. The action reflects the caller's intent (archive
+      // / unarchive when an `archived` field is present, else rename) inferred
+      // from the raw body — full validation happens after auth, but the audit
+      // records what the caller was trying to do.
+      const body = request.body as Record<string, unknown> | null;
+      const intendedAction: "archive" | "unarchive" | "rename" =
+        body && typeof body.archived === "boolean"
+          ? body.archived ? "archive" : "unarchive"
+          : "rename";
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: intendedAction,
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };
@@ -1443,13 +1464,38 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
     const sessionId = params.sessionId;
 
+    // Parse the body before the ownership check so a denied audit event on
+    // ownership failure records the action the caller actually intended
+    // (`archive`/`unarchive` when `archived` is present, else `rename`) rather
+    // than a hardcoded `rename`. A malformed body still fails 400 below before
+    // ownership is considered.
+    const bodyResult = updateSessionBodySchema.safeParse(request.body);
+    const intendedAction: "archive" | "unarchive" | "rename" =
+      bodyResult.success && bodyResult.data.archived !== undefined
+        ? bodyResult.data.archived ? "archive" : "unarchive"
+        : "rename";
+
+    if (!bodyResult.success) {
+      const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
+      writeAuditEvent(request, {
+        actor: userId,
+        action: intendedAction,
+        requestId,
+        sessionId,
+        outcome: "failed",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
+    }
+
     try {
       ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         writeAuditEvent(request, {
           actor: userId,
-          action: "rename",
+          action: intendedAction,
           requestId,
           sessionId,
           outcome: "denied",
@@ -1459,21 +1505,6 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         return sendRouteError(reply, error, requestId);
       }
       throw error;
-    }
-
-    const bodyResult = updateSessionBodySchema.safeParse(request.body);
-    if (!bodyResult.success) {
-      const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
-        actor: userId,
-        action: "rename",
-        requestId,
-        sessionId: params.sessionId,
-        outcome: "failed",
-        retryCount: 0,
-        errorClass: error.errorClass,
-      });
-      return sendRouteError(reply, error, requestId);
     }
 
     const updatedAt = nowMillis();
@@ -1564,7 +1595,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No state changes.
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: "delete",
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };
@@ -1611,7 +1654,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No state changes.
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: "clear",
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };
