@@ -33,7 +33,7 @@ The workflow SHALL install dependencies with `pnpm install --frozen-lockfile` on
 
 ### Requirement: CI SHALL run typecheck, root tests, package tests, and build as separate gated steps
 
-The workflow SHALL execute, in order: `pnpm typecheck`, `pnpm test` (root suite), `pnpm -r test` (package suites), and `pnpm build`. Each step SHALL run as a distinct workflow step so a failure is attributed to the failing concern.
+The workflow SHALL execute, in order: `pnpm typecheck`, `pnpm test` (root suite), `pnpm -r --if-present test` (package suites), and `pnpm build`. The `--if-present` flag is required so packages without a `test` script (e.g. `packages/shared`) do not fail the step. Each step SHALL run as a distinct workflow step so a failure is attributed to the failing concern.
 
 #### Scenario: All steps green on a clean PR
 - **WHEN** a PR contains no typecheck, test, or build regressions
@@ -47,5 +47,5 @@ The workflow SHALL execute, in order: `pnpm typecheck`, `pnpm test` (root suite)
 
 #### Scenario: A package-suite failure blocks the PR
 - **WHEN** a PR breaks a test in `packages/vscode-extension` or `packages/web`
-- **THEN** the `pnpm -r test` step SHALL fail
+- **THEN** the `pnpm -r --if-present test` step SHALL fail
 - **AND** the CI check SHALL be red

@@ -6,7 +6,7 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 
-import type { Workspace, WorkspaceModelConfig, WorkspaceToken, WorkspaceMember, UsageSummary, UsageByModel, DailyUsage } from "../workspace/entity.js";
+import type { Workspace } from "../workspace/entity.js";
 import type { WorkspaceStorage } from "../workspace/storage.js";
 
 interface AdminWorkspacesRoutesOptions {
@@ -39,18 +39,8 @@ const createTokenSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 
-const addMemberSchema = z.object({
-  userId: z.string().trim().min(1),
-  role: z.enum(["owner", "admin", "member", "viewer"]),
-});
-
 const updateMemberSchema = z.object({
   role: z.enum(["owner", "admin", "member", "viewer"]),
-});
-
-const usageQuerySchema = z.object({
-  periodStart: z.string().datetime({ offset: true }),
-  periodEnd: z.string().datetime({ offset: true }),
 });
 
 export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOptions> = async (app, options) => {

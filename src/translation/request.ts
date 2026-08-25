@@ -8,7 +8,6 @@ import type {
   ChatToolChoice,
   ResponseContentPart,
   ResponseInput,
-  ResponseInputImageContent,
   ResponseInputItem,
   ResponseMessageItem,
   ResponseRequest,

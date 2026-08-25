@@ -88,7 +88,7 @@ export function createApp(options: CreateAppOptions) {
     registerAuthHook(app, config.gatewayAuthToken);
   }
 
-  app.get("/healthz", async (request, reply) => {
+  app.get("/healthz", async (_request, reply) => {
     app.log.debug("Serving health check response.");
 
     const healthResponse: { ok: boolean; models: number; configured: boolean; upstream?: string } = {

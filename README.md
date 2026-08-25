@@ -121,6 +121,22 @@ pnpm build
 pnpm start
 ```
 
+## Development
+
+Node 24 and pnpm (pinned via `packageManager`) are required — CI and the
+Docker image both target `node:24-alpine`.
+
+| Script | What it does |
+| --- | --- |
+| `pnpm typecheck` | Fast, non-emitting TypeScript gate (`tsc --noEmit`). Runs locally on every save and in CI. |
+| `pnpm test` | Root gateway suite only (`tests/**/*.test.ts`). |
+| `pnpm test:all` | Root suite followed by every workspace package suite (`pnpm -r --if-present test`). |
+| `pnpm build` | Emit `dist/` for the gateway and build workspace packages. |
+
+Every pull request and push to `main` is gated by GitHub Actions
+(`.github/workflows/ci.yml`) on install + typecheck + root tests + package
+tests + build. A red check blocks merge.
+
 ## Runtime APIs
 
 - **Web AI Chat:** `POST /api/ai-chat/messages`, `GET /api/ai-chat/sessions`, `GET /api/ai-chat/sessions/:sessionId/messages`

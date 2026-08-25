@@ -11,7 +11,6 @@ import type {
   ChatCompletionRequest,
   ChatImageUrlContentPart,
   ChatMessage,
-  ChatTextContentPart,
   ChatTool,
   ChatToolChoice,
   ChatToolCall,
@@ -186,14 +185,6 @@ function normalizeContentBlock(
         `${context}.type must be one of: text, image, tool_use, tool_result.`,
       );
   }
-}
-
-/** @deprecated Use normalizeContentBlock. Kept as a thin alias for callers. */
-function normalizeToolUseBlock(
-  value: unknown,
-  context: string,
-): AnthropicMessageBlock {
-  return normalizeContentBlock(value, context);
 }
 
 function normalizeToolResultContentArray(
