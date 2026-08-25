@@ -286,19 +286,12 @@ export class AnthropicMessageStreamTranslator {
 
     if (payload.error !== undefined) {
       const error = isRecord(payload.error) ? payload.error : {};
-      return [
-        formatSseEvent("error", {
-          type: "error",
-          error: {
-            type:
-              typeof error.type === "string" ? error.type : "api_error",
-            message:
-              typeof error.message === "string"
-                ? error.message
-                : "Upstream stream returned an error.",
-          },
-        }),
-      ];
+      const type = typeof error.type === "string" ? error.type : "api_error";
+      const message =
+        typeof error.message === "string"
+          ? error.message
+          : "Upstream stream returned an error.";
+      return [this.fail(message, type)];
     }
 
     try {
@@ -497,12 +490,12 @@ export class AnthropicMessageStreamTranslator {
     }
   }
 
-  private fail(message: string): string {
+  private fail(message: string, type: string = "api_error"): string {
     this.terminal = true;
     return formatSseEvent("error", {
       type: "error",
       error: {
-        type: "api_error",
+        type,
         message,
       },
     });
