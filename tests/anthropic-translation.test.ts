@@ -286,4 +286,334 @@ describe("createAnthropicMessageStreamTranslator", () => {
       },
     });
   });
+
+  // 2.1 — Upstream error mid-stream terminates and emits no further events.
+  // Also satisfies "Upstream error type and message are preserved."
+  it("terminates the stream and preserves error type/message when an upstream error arrives mid-stream", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    // First push: a valid content chunk so the stream has started.
+    translator.push(
+      'data: {"id":"chatcmpl-err","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}\n\n',
+    );
+
+    // Second push: an upstream error.
+    const errorBatch = translator.push(
+      'data: {"error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+    );
+
+    // Third push: another valid content chunk after the error.
+    const afterErrorBatch = translator.push(
+      'data: {"id":"chatcmpl-err","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]}\n\n',
+    );
+
+    expect(errorBatch).toHaveLength(1);
+    expect(parseSseEvent(errorBatch[0]!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "overloaded_error",
+          message: "Overloaded",
+        },
+      },
+    });
+    expect(afterErrorBatch).toEqual([]);
+  });
+
+  // 2.2 — Buffered frames after an upstream error are not emitted.
+  it("drops buffered content frames that follow an error frame in the same push", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const errorFrame =
+      'data: {"error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+    const contentFrame =
+      'data: {"id":"chatcmpl-buf","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"dropped"},"finish_reason":null}]}\n\n';
+
+    const batch = translator.push(`${errorFrame}${contentFrame}`);
+
+    expect(batch).toHaveLength(1);
+    expect(parseSseEvent(batch[0]!).event).toBe("error");
+    // The content frame after the error is dropped: nothing follows the error.
+  });
+
+  // 2.3 — push and flush are no-ops after a terminal error.
+  it("makes push and flush no-ops after a terminal error", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    translator.push(
+      'data: {"id":"chatcmpl-noop","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n',
+    );
+    translator.push('data: {"error":{"type":"overloaded_error","message":"Overloaded"}}\n\n');
+
+    const pushAfter = translator.push(
+      'data: {"id":"chatcmpl-noop","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]}\n\n',
+    );
+    const flushAfter = translator.flush();
+
+    expect(pushAfter).toEqual([]);
+    expect(flushAfter).toEqual([]);
+  });
+
+  // 2.4 — Missing error fields fall back to defaults.
+  it("falls back to api_error and a default message when error fields are missing", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const [errorFrame] = translator.push('data: {"error":{}}\n\n');
+
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "Upstream stream returned an error.",
+        },
+      },
+    });
+  });
+
+  // 2.5 — Non-object error payload is handled without throwing.
+  it("does not throw and emits a terminal error when the error payload is a non-object", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    expect(() => translator.push('data: {"error":"boom"}\n\n')).not.toThrow();
+
+    // The first push already emitted the terminal error; re-run on a fresh
+    // translator to capture the event (the stream is terminal after the error).
+    const fresh = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+    const [errorFrame] = fresh.push('data: {"error":"boom"}\n\n');
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "Upstream stream returned an error.",
+        },
+      },
+    });
+  });
+
+  // 2.6 — Malformed JSON in SSE data (pattern ported from response-translation.test.ts).
+  it("emits a terminal error when the SSE data is not valid JSON", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const [errorFrame] = translator.push("data: {bad json}\n\n");
+
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "upstream SSE data must be valid JSON.",
+        },
+      },
+    });
+  });
+
+  // 2.7 — SSE frame missing a data field.
+  it("emits a terminal error when an SSE frame has no data field", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const [errorFrame] = translator.push("event: ping\n\n");
+
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "upstream SSE frame is missing a data field.",
+        },
+      },
+    });
+  });
+
+  // 2.8 — Incomplete SSE frame at stream end (carried-forward coverage).
+  it("emits a terminal error on flush when the stream ends mid-frame", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    translator.push(
+      'data: {"id":"chatcmpl-inc","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n',
+    );
+
+    // A partial frame with no trailing delimiter remains in the buffer.
+    translator.push('data: {"id":"chatcmpl-inc","object":"chat.completion.chunk"');
+    const flushBatch = translator.flush();
+
+    expect(flushBatch).toHaveLength(1);
+    expect(parseSseEvent(flushBatch[0]!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "upstream stream ended with an incomplete SSE frame.",
+        },
+      },
+    });
+  });
+
+  // 2.9 — [DONE] before any chunks.
+  it("emits a terminal error when [DONE] arrives before any upstream chunk", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const [errorFrame] = translator.push("data: [DONE]\n\n");
+
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "received [DONE] before any upstream response chunk.",
+        },
+      },
+    });
+  });
+
+  // 2.10 — Identity field changes mid-stream.
+  it("emits a terminal error when chunk.id changes mid-stream", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    translator.push(
+      'data: {"id":"A","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n',
+    );
+    const secondBatch = translator.push(
+      'data: {"id":"B","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"second"},"finish_reason":null}]}\n\n',
+    );
+
+    expect(secondBatch).toHaveLength(1);
+    expect(parseSseEvent(secondBatch[0]!).event).toBe("error");
+    expect(parseSseEvent(secondBatch[0]!).data).toMatchObject({
+      type: "error",
+      error: { type: "api_error", message: "chunk.id must stay consistent across the stream." },
+    });
+  });
+
+  // 2.11 — Empty choices array.
+  it("emits a terminal error when a non-terminal chunk has an empty choices array", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const [errorFrame] = translator.push(
+      'data: {"id":"chatcmpl-empty","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[]}\n\n',
+    );
+
+    expect(parseSseEvent(errorFrame!)).toEqual({
+      event: "error",
+      data: {
+        type: "error",
+        error: {
+          type: "api_error",
+          message: "chunk.choices must be a non-empty array.",
+        },
+      },
+    });
+  });
+
+  // 2.12 — Tool-use block streaming.
+  it("translates tool_calls streaming into Anthropic content_block lifecycle events", () => {
+    const translator = createAnthropicMessageStreamTranslator({
+      model: "claude-gateway",
+    });
+
+    const batch = translator.push(
+      'data: {"id":"chatcmpl-tool","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\\"comm"}}]},"finish_reason":null}]}\n\n' +
+        'data: {"id":"chatcmpl-tool","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\\":\\"pwd\\"}"}}]},"finish_reason":null}]}\n\n' +
+        'data: {"id":"chatcmpl-tool","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\n' +
+        "data: [DONE]\n\n",
+    );
+
+    const events = batch.map((frame) => parseSseEvent(frame));
+    const eventTypes = events.map((e) => e.event);
+
+    expect(eventTypes).toEqual([
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop",
+    ]);
+
+    // content_block_start for the tool_use block.
+    expect(events[1]!.data).toMatchObject({
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "tool_use", id: "call_1", name: "Bash", input: {} },
+    });
+
+    // Two input_json_delta events carry the partial_json fragments in order.
+    expect(events[2]!.data).toMatchObject({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "input_json_delta", partial_json: '{"comm' },
+    });
+    expect(events[3]!.data).toMatchObject({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "input_json_delta", partial_json: 'and":"pwd"}' },
+    });
+
+    // message_delta carries the tool_use stop_reason and usage.
+    expect(events[5]!.data).toMatchObject({
+      type: "message_delta",
+      delta: { stop_reason: "tool_use", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    });
+  });
+
+  // 2.13 — Uncommon stop_reason mapping.
+  it("maps uncommon finish_reason values to the corresponding Anthropic stop_reason", () => {
+    const cases: Array<{ finishReason: string; stopReason: string }> = [
+      { finishReason: "length", stopReason: "max_tokens" },
+      { finishReason: "content_filter", stopReason: "refusal" },
+    ];
+
+    for (const { finishReason, stopReason } of cases) {
+      const translator = createAnthropicMessageStreamTranslator({
+        model: "claude-gateway",
+      });
+
+      const batch = translator.push(
+        `data: {"id":"chatcmpl-stop","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n` +
+          `data: {"id":"chatcmpl-stop","object":"chat.completion.chunk","created":1718000000,"model":"provider","choices":[{"index":0,"delta":{},"finish_reason":"${finishReason}"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n` +
+          "data: [DONE]\n\n",
+      );
+
+      const events = batch.map((frame) => parseSseEvent(frame));
+      const messageDelta = events.find((e) => e.event === "message_delta");
+      expect(messageDelta!.data).toMatchObject({
+        type: "message_delta",
+        delta: { stop_reason: stopReason },
+      });
+    }
+  });
 });
