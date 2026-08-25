@@ -10,7 +10,6 @@ import type {
   Workspace,
   WorkspaceModelConfig,
   WorkspaceToken,
-  WorkspaceToken as WorkspaceTokenType,
   TokenScope,
   WorkspaceMember,
   WorkspaceRole,

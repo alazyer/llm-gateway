@@ -8,14 +8,14 @@
  * in a single transaction so that a partial seed never persists.
  */
 
-import type { AppConfig, GatewayModelConfig, CopilotProxyConfig } from "../config.js";
+import type { AppConfig } from "../config.js";
 import type {
   ModelRow,
   ModelChainRow,
   ChainModelRow,
   GatewayConfigRow,
 } from "./types.js";
-import type { ModelChainConfig, ChainModelEntry } from "../contracts.js";
+import type { ChainModelEntry } from "../contracts.js";
 
 import { getDatabase } from "./index.js";
 import {

@@ -1592,7 +1592,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
                   executeChainStream({
                     descriptor: selectedTarget,
                     upstreamRequest,
-                    transportFactory: (model, settings) => getClient(model.modelConfig),
+                    transportFactory: (model) => getClient(model.modelConfig),
                     gatewayTimeoutMs: options.config.requestTimeoutMs,
                     gatewayMaxRetries: options.config.maxRetries,
                     logger: log,
@@ -1607,7 +1607,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const upstreamResponse = await executeChain({
           descriptor: selectedTarget,
           upstreamRequest,
-          transportFactory: (model, settings) => getClient(model.modelConfig),
+          transportFactory: (model) => getClient(model.modelConfig),
           gatewayTimeoutMs: options.config.requestTimeoutMs,
           gatewayMaxRetries: options.config.maxRetries,
           logger: log,

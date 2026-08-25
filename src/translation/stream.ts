@@ -10,7 +10,6 @@ import {
   translateChatCompletionUsage,
   type ResponseTranslationOptions,
   type ResponsesError,
-  type ResponsesFunctionCallOutput,
   type ResponsesOutputItem,
   type ResponsesStyleResponse,
   type ResponsesUsage,

@@ -103,14 +103,11 @@ interface UsageData {
   totalTokens: number;
 }
 
-function extractUsageFromReply(reply: FastifyReply): UsageData | undefined {
+function extractUsageFromReply(_reply: FastifyReply): UsageData | undefined {
   // The Fastify reply payload may contain usage data from the upstream response.
   // For non-streaming responses, we can try to parse it.
   // This is best-effort — streaming responses won't have usage here.
   try {
-    const payload = reply.raw.statusCode >= 200 && reply.raw.statusCode < 300
-      ? undefined // Payload is already sent, not accessible
-      : undefined;
     // In practice, Fastify's onResponse hook doesn't expose the serialized payload.
     // Usage will be recorded from the route handler where the upstream response is available.
     return undefined;
