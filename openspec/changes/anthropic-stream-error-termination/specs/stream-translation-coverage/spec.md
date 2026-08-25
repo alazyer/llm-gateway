@@ -1,7 +1,7 @@
 # stream-translation-coverage Specification
 
 ## Purpose
-Comprehensive test coverage for SSE stream translators, response translation, request translation, and copilot-proxy stream adapters. This change strengthens the `AnthropicMessageStreamTranslator` coverage requirement and adds the missing error-path, malformed-SSE, tool-use, and split-frame scenarios to reach parity with the OpenAI Responses translator's coverage.
+Comprehensive test coverage for SSE stream translators, response translation, request translation, and copilot-proxy stream adapters. This change strengthens the `AnthropicMessageStreamTranslator` coverage requirement and adds the missing error-path, malformed-SSE, tool-use, and split-frame scenarios. These extend Anthropic edge-case coverage beyond what either translator currently tests: the OpenAI Responses suite (`tests/response-translation.test.ts`) has only one malformed-SSE test and none for split-frame, `[DONE]`-before-chunks, identity-drift, or empty-choices, so only the malformed-SSE pattern is a direct port — the rest are net-new coverage authored by this spec.
 
 ## MODIFIED Requirements
 

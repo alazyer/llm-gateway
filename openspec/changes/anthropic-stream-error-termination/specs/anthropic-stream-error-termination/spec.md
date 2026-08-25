@@ -9,6 +9,8 @@ Define the contract that an upstream error observed mid-stream terminates the An
 
 When an upstream Chat Completions stream chunk carries an `error` field, the `AnthropicMessageStreamTranslator` (`src/translation/anthropic/stream.ts`) SHALL route the error through its terminal-failure path (`fail()`), setting `this.terminal = true`, instead of emitting an `error` event and continuing to process subsequent frames.
 
+Error-field extraction SHALL use type-narrowing guards with fallbacks (`typeof x === "string"` checks with `api_error` / default-message fallbacks) — it SHALL NOT use throwing validators such as `expectString`. This preserves the no-throw contract of the Anthropic error branch and is an intentional divergence from the OpenAI Responses translator's `handleUpstreamError()`, which calls `expectString` and throws on a non-string field.
+
 #### Scenario: Upstream error mid-stream terminates and emits no further events
 - **WHEN** `push()` receives a valid SSE chunk with a non-empty `error` field, followed (in a subsequent `push()` call) by a second valid chunk carrying `delta.content`
 - **THEN** the translator SHALL emit exactly one `error` SSE event on the first chunk

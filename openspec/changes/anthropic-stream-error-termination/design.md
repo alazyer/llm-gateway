@@ -27,23 +27,27 @@ The Anthropic translator already has a `fail(message)` method (`stream.ts:500-50
 
 **Why not add a `handleUpstreamError()` method identical to the Responses one?** The Responses `fail()` takes a `(message, type)` pair and emits a `response.failed` event whose `response_id` / partial-response fields differ from the Anthropic `error` event shape. The Anthropic `fail()` already produces the correct Anthropic `error` event shape (`type: "error"`, `error: { type, message }`). Duplicating the Responses method signature here would either (a) change the Anthropic `error` event shape (rejected — wire format is a non-goal) or (b) add a wrapper that does nothing `fail()` doesn't already do. The minimal, correct fix is to extract `type`/`message` from the upstream error payload with the existing field-extraction logic and call `this.fail(message)` — extending `fail()` to accept an optional `type` so the upstream error type is preserved rather than collapsed to the hard-coded `"api_error"`.
 
+**Field extraction must stay non-throwing.** The Responses `handleUpstreamError()` (`src/translation/stream.ts:617-622`) extracts `message`/`type` via `expectString`, which **throws** on a non-string field. The Anthropic branch must NOT adopt that behavior: it uses type-narrowing guards (`typeof error.type === "string"`, `typeof error.message === "string"`) with fallbacks, preserving the no-throw contract. This is now a normative invariant in the ADDED spec requirement, not just a design note — a Coder told to "mirror `handleUpstreamError()`" must mirror the *termination*, not the throwing extraction.
+
 **Concrete shape of the fix** (specification, not implementation — the Planner/Coder owns the exact lines):
 - Extend `fail(message: string)` to `fail(message: string, type: string = "api_error")` and use `type` in the emitted event's `error.type`.
 - Replace the inline `error`-event construction at `stream.ts:287-301` with extraction of `message`/`type` from `payload.error` (preserving the current `isRecord` guard, the `typeof error.type === "string"` / `typeof error.message === "string"` checks, and the `"api_error"` / `"Upstream stream returned an error."` fallbacks) followed by `return [this.fail(message, type)]`.
 
 This keeps the emitted event byte-identical to today's for the populated-field case, while adding termination and preserving the upstream `type` when present (today the upstream `type` is already preserved — the change is only that the stream now *stops*).
 
+The Anthropic default `type` (`api_error`) and message (`Upstream stream returned an error.`) are intentionally NOT aligned with the Responses translator's defaults (`upstream_error` / `upstream stream returned an error without a message.`). Aligning them would change the Anthropic `error` event wire shape, which is a non-goal. The fix mirrors the `handleUpstreamError()` **termination** contract (route through `fail()` → set `terminal`), not its defaults or its throwing field-extraction.
+
 ### 2. Termination contract: error path sets `terminal`, just like `complete()` and `fail()`
 
 The normative property is: once an upstream error is observed, `this.terminal === true` for the rest of the translator's life. This is already the contract `complete()` (line 444) and `fail()` (line 501) enforce; the error branch is the lone holdout. Because `fail()` sets `terminal`, routing through it satisfies the contract for free — and the existing `push()` loop guard `if (this.terminal) { this.buffer = ""; break; }` (lines 241-244) and `flush()` guard (lines 251-253) then correctly short-circuit. No changes to `push()`/`flush()`/`complete()` are required.
 
-### 3. Test parity: port scenarios, do not duplicate the Responses test file
+### 3. Test coverage: extend, do not claim parity with the Responses suite
 
-The Anthropic translator emits Anthropic event types (`message_start`, `content_block_delta`, `message_stop`, `error`), not Responses types (`response.created`, `response.failed`, …). So the ported tests assert Anthropic event shapes, not the Responses payloads — they reuse the *patterns* (error mid-stream terminates; malformed JSON → error; missing data field → error; incomplete frame at flush → error; tool-use streaming lifecycle; `[DONE]` before chunks → error; identity drift → error; empty choices → error) from `tests/response-translation.test.ts`, adapted to the Anthropic output contract.
+The Anthropic translator emits Anthropic event types (`message_start`, `content_block_delta`, `message_stop`, `error`), not Responses types (`response.created`, `response.failed`, …). So the new tests assert Anthropic event shapes, not Responses payloads. Only the malformed-SSE *pattern* is a direct port from `tests/response-translation.test.ts` (its single `data: {bad json}` → `response.failed` test at line 316). The remaining scenarios — error-mid-stream-terminates, missing data field, incomplete frame at flush, tool-use streaming lifecycle, `[DONE]` before chunks, identity drift, empty choices — are **net-new**: the Responses suite has zero tests for them. The "parity" framing in earlier drafts was overstated and is corrected here so the Verifier does not cross-check against Responses tests that do not exist.
 
 The tests land in the existing `tests/anthropic-translation.test.ts` `createAnthropicMessageStreamTranslator` describe block (which currently holds the single happy-path test), not a new file — keeping the Anthropic translator's tests in one place. New tests are discovered by Improvement #1's `vitest.config.ts` (`tests/**/*.test.ts`).
 
-The exact in-scope scenario set is normative in `specs/` (see scenarios). It is chosen to reach parity with the OpenAI translator's error/malformed/tool/incomplete coverage, not to exhaustively enumerate every upstream shape.
+The exact in-scope scenario set is normative in `specs/` (see scenarios). It is chosen to cover the Anthropic translator's error/malformed/tool/incomplete edge cases, not to exhaustively enumerate every upstream shape.
 
 ### 4. The existing `stream-translation-coverage` "Error event mid-stream" scenario is strengthened, not duplicated
 
