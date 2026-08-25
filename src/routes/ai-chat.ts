@@ -9,6 +9,7 @@ import {
   ChatCompletionsClient,
   UpstreamHttpError,
   type ChatCompletionsTransport,
+  type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
@@ -617,6 +618,8 @@ async function callChatCompletionsWithRetry(
   payload: Record<string, unknown>,
   model: GatewayModelConfig,
   client: ChatCompletionsTransport,
+  requestTimeoutMs: number,
+  disconnectSignal?: AbortSignal,
 ): Promise<UpstreamCallResult> {
   let lastStatusCode = 502;
   let lastBody = "";
@@ -630,10 +633,18 @@ async function callChatCompletionsWithRetry(
   } as ChatCompletionRequest;
   const isStream = payload.stream === true;
 
+  // Per-call options: the gateway timeout always applies; the disconnect
+  // signal is forwarded only when provided (so a buffered ai-chat call can
+  // abort the upstream fetch on client disconnect).
+  const perCallOptions: PerRequestOptions = { timeoutMs: requestTimeoutMs };
+  if (disconnectSignal) {
+    perCallOptions.signal = disconnectSignal;
+  }
+
   for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
     try {
       if (isStream) {
-        const stream = await client.createCompletionStream(upstreamRequest);
+        const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
         const body = await drainSseStream(stream);
         lastStatusCode = 200;
         lastBody = body;
@@ -647,7 +658,7 @@ async function callChatCompletionsWithRetry(
         };
       }
 
-      const response = await client.createCompletion(upstreamRequest);
+      const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
       const body = JSON.stringify(response);
       lastStatusCode = 200;
       lastBody = body;
@@ -1035,10 +1046,16 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const requestStartedAt = nowMillis();
       let upstream;
       try {
+        // Abort the upstream fetch if the client disconnects while the gateway
+        // is buffering the response (ai-chat drains the full stream before
+        // replying, so a disconnect here would otherwise waste provider
+        // tokens until the provider itself closes).
+        const disconnectController = new AbortController();
+        request.raw.once("close", () => disconnectController.abort());
         upstream = await callChatCompletionsWithRetry(request, {
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-        }, routedModel.model, getClient(routedModel.model));
+        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
           writeAuditEvent(request, {
@@ -1186,10 +1203,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestStartedAt = nowMillis();
     let upstream;
     try {
+      const disconnectController = new AbortController();
+      request.raw.once("close", () => disconnectController.abort());
       upstream = await callChatCompletionsWithRetry(request, {
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-      }, routedModel.model, getClient(routedModel.model));
+      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         upstream = {

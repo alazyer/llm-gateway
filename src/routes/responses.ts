@@ -46,6 +46,7 @@ import { createChatCompletionStreamTranslator } from "../translation/stream.js";
 import {
   ChatCompletionsClient,
   type ChatCompletionsTransport,
+  type PerRequestOptions,
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
 import { flattenChatMessageContentToText } from "../shared.js";
@@ -1413,6 +1414,41 @@ function chatCompletionsRequestUsesTools(
   return true;
 }
 
+/**
+ * Wraps a `ChatCompletionsTransport` so the resolved per-model/chain `settings`
+ * (timeout, retries) reach the SDK call as per-call `PerRequestOptions`, without
+ * folding them into the client cache key. A per-call options object already
+ * supplied by the caller (e.g. a streaming handler's `{ signal, abortController }`
+ * from Step 4) is merged with the settings' `timeoutMs`/`maxRetries` taking
+ * precedence only when the caller did not already specify them — callers that
+ * pass an explicit per-request override win over the chain-resolved default.
+ */
+function withPerCallSettings(
+  client: ChatCompletionsTransport,
+  settings: { timeoutMs?: number; maxRetries?: number },
+): ChatCompletionsTransport {
+  // Build the merged per-call options, only assigning a field when a value is
+  // actually present — required because `exactOptionalPropertyTypes` is on, so
+  // assigning `undefined` to an optional property is a type error. A caller's
+  // explicit per-request override wins over the chain-resolved default.
+  const mergeOptions = (opts?: PerRequestOptions): PerRequestOptions => {
+    const merged: PerRequestOptions = { ...opts };
+    if (merged.timeoutMs === undefined && settings.timeoutMs !== undefined) {
+      merged.timeoutMs = settings.timeoutMs;
+    }
+    if (merged.maxRetries === undefined && settings.maxRetries !== undefined) {
+      merged.maxRetries = settings.maxRetries;
+    }
+    return merged;
+  };
+  return {
+    createCompletion: (request, requestId, options) =>
+      client.createCompletion(request, requestId, mergeOptions(options)),
+    createCompletionStream: (request, requestId, options) =>
+      client.createCompletionStream(request, requestId, mergeOptions(options)),
+  };
+}
+
 export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async (
   app,
   options,
@@ -1431,7 +1467,16 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     return existing[mode];
   };
 
-  const getClient = (model: GatewayModelConfig): ChatCompletionsTransport => {
+  // Per-call timeout/retry settings threaded from the chain executor's
+  // `resolveEffectiveSettings` (chain path) or `options.config.requestTimeoutMs`
+  // (non-chain path). Applied at the per-call `PerRequestOptions` level — NOT
+  // folded into the client cache key (which stays `${baseUrl}::${apiKey}`) so a
+  // cached client is never pinned to a stale timeout and per-model overrides
+  // can differ between calls to the same `baseUrl::apiKey` tuple.
+  const getClient = (
+    model: GatewayModelConfig,
+    settings?: { timeoutMs?: number; maxRetries?: number },
+  ): ChatCompletionsTransport => {
     ensureModelRuntimeReady(model);
     if (options.client) {
       return options.client;
@@ -1440,7 +1485,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     const cacheKey = `${model.baseUrl}::${model.apiKey}`;
     const cached = clientCache.get(cacheKey);
     if (cached) {
-      return cached;
+      return settings ? withPerCallSettings(cached, settings) : cached;
     }
 
     const clientOptions: {
@@ -1469,7 +1514,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
 
     const client = new ChatCompletionsClient(clientOptions);
     clientCache.set(cacheKey, client);
-    return client;
+    return settings ? withPerCallSettings(client, settings) : client;
   };
 
   const modelsListHandler = async (status?: string) => createModelsList(options, status);
@@ -1585,6 +1630,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
 
+          const disconnectController = new AbortController();
+          request.raw.once("close", () => disconnectController.abort());
           return reply.send(
             Readable.from(
               translateStream(
@@ -1592,9 +1639,10 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
                   executeChainStream({
                     descriptor: selectedTarget,
                     upstreamRequest,
-                    transportFactory: (model) => getClient(model.modelConfig),
+                    transportFactory: (model, settings) => getClient(model.modelConfig, settings),
                     gatewayTimeoutMs: options.config.requestTimeoutMs,
                     gatewayMaxRetries: options.config.maxRetries,
+                    disconnectSignal: disconnectController.signal,
                     logger: log,
                   }),
                 ),
@@ -1607,7 +1655,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const upstreamResponse = await executeChain({
           descriptor: selectedTarget,
           upstreamRequest,
-          transportFactory: (model) => getClient(model.modelConfig),
+          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
           gatewayTimeoutMs: options.config.requestTimeoutMs,
           gatewayMaxRetries: options.config.maxRetries,
           logger: log,
@@ -1683,6 +1731,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         selectedModel.name,
       );
       const client = getClient(selectedModel);
+      const timeoutMs = options.config.requestTimeoutMs;
 
       if (parsedRequest.stream) {
         log.info(
@@ -1692,7 +1741,22 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
           "Proxying streaming response request upstream.",
         );
-        const upstreamStream = await client.createCompletionStream(upstreamRequest, request.id);
+        // Shared AbortController so a client disconnect aborts the upstream
+        // fetch (via the SDK RequestOptions.signal) AND is observed by the
+        // in-stream watchdog / consumer loop. The `'close'` event also fires
+        // on normal completion, but by then the stream is already closed and
+        // `controller.abort()` is an idempotent no-op.
+        const disconnectController = new AbortController();
+        request.raw.once("close", () => disconnectController.abort());
+        const upstreamStream = await client.createCompletionStream(
+          upstreamRequest,
+          request.id,
+          {
+            timeoutMs,
+            signal: disconnectController.signal,
+            abortController: disconnectController,
+          },
+        );
 
         reply
           .code(200)
@@ -1713,7 +1777,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         },
         "Proxying non-stream response request upstream.",
       );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id);
+      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
+        timeoutMs,
+      });
       return reply.code(200).send(
         translateChatCompletionResponse(upstreamResponse, translationOptions),
       );
@@ -1821,6 +1887,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
 
+          const disconnectController = new AbortController();
+          request.raw.once("close", () => disconnectController.abort());
           return reply.send(
             Readable.from(
               translateAnthropicStream(
@@ -1828,9 +1896,10 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
                   executeChainStream({
                     descriptor: selectedTarget,
                     upstreamRequest,
-                    transportFactory: (model) => getClient(model.modelConfig),
+                    transportFactory: (model, settings) => getClient(model.modelConfig, settings),
                     gatewayTimeoutMs: options.config.requestTimeoutMs,
                     gatewayMaxRetries: options.config.maxRetries,
+                    disconnectSignal: disconnectController.signal,
                     logger: log,
                   }),
                 ),
@@ -1843,7 +1912,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const upstreamResponse = await executeChain({
           descriptor: selectedTarget,
           upstreamRequest,
-          transportFactory: (model) => getClient(model.modelConfig),
+          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
           gatewayTimeoutMs: options.config.requestTimeoutMs,
           gatewayMaxRetries: options.config.maxRetries,
           logger: log,
@@ -1899,6 +1968,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       }
 
       const client = getClient(selectedModel);
+      const timeoutMs = options.config.requestTimeoutMs;
 
       if (parsedRequest.stream) {
         log.info(
@@ -1909,8 +1979,20 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           "Proxying streaming Anthropic request upstream.",
         );
 
+        // Shared across the streaming attempt and the 406-fallback non-stream
+        // call so a client disconnect during either aborts the upstream fetch.
+        const disconnectController = new AbortController();
+        request.raw.once("close", () => disconnectController.abort());
         try {
-          const upstreamStream = await client.createCompletionStream(upstreamRequest, request.id);
+          const upstreamStream = await client.createCompletionStream(
+            upstreamRequest,
+            request.id,
+            {
+              timeoutMs,
+              signal: disconnectController.signal,
+              abortController: disconnectController,
+            },
+          );
 
           reply
             .code(200)
@@ -1939,7 +2021,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           );
 
           const { stream: _stream, ...nonStreamingUpstreamRequest } = upstreamRequest;
-          const upstreamResponse = await client.createCompletion(nonStreamingUpstreamRequest, request.id);
+          const upstreamResponse = await client.createCompletion(nonStreamingUpstreamRequest, request.id, {
+            timeoutMs,
+          });
           const anthropicResponse = translateChatCompletionResponseToAnthropic(
             upstreamResponse,
             {
@@ -1967,7 +2051,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         },
         "Proxying non-stream Anthropic request upstream.",
       );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id);
+      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
+        timeoutMs,
+      });
       return reply.code(200).send(
         translateChatCompletionResponseToAnthropic(upstreamResponse, {
           model: selectedModel.name,
@@ -2054,14 +2140,17 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
 
+          const disconnectController = new AbortController();
+          request.raw.once("close", () => disconnectController.abort());
           return reply.send(
             Readable.from(
               executeChainStream({
                 descriptor: selectedTarget,
                 upstreamRequest,
-                transportFactory: (model) => getClient(model.modelConfig),
+                transportFactory: (model, settings) => getClient(model.modelConfig, settings),
                 gatewayTimeoutMs: options.config.requestTimeoutMs,
                 gatewayMaxRetries: options.config.maxRetries,
+                disconnectSignal: disconnectController.signal,
                 logger: log,
               }),
             ),
@@ -2071,7 +2160,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const upstreamResponse = await executeChain({
           descriptor: selectedTarget,
           upstreamRequest,
-          transportFactory: (model) => getClient(model.modelConfig),
+          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
           gatewayTimeoutMs: options.config.requestTimeoutMs,
           gatewayMaxRetries: options.config.maxRetries,
           logger: log,
@@ -2109,6 +2198,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         model: selectedModel.upstreamModel,
       };
       const client = getClient(selectedModel);
+      const timeoutMs = options.config.requestTimeoutMs;
 
       if (parsedRequest.stream) {
         log.info(
@@ -2118,7 +2208,17 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
           "Proxying streaming chat completions request upstream.",
         );
-        const upstreamStream = await client.createCompletionStream(upstreamRequest, request.id);
+        const disconnectController = new AbortController();
+        request.raw.once("close", () => disconnectController.abort());
+        const upstreamStream = await client.createCompletionStream(
+          upstreamRequest,
+          request.id,
+          {
+            timeoutMs,
+            signal: disconnectController.signal,
+            abortController: disconnectController,
+          },
+        );
 
         reply
           .code(200)
@@ -2137,7 +2237,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         },
         "Proxying non-stream chat completions request upstream.",
       );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id);
+      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
+        timeoutMs,
+      });
       return reply.code(200).send(upstreamResponse);
     } catch (error) {
       return sendOpenAiError(reply, error, log, request.id);
