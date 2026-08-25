@@ -1,0 +1,55 @@
+# Continuous-integration gate for the LLM Gateway.
+# Runs on every pull request and every push to main. A green run proves the
+# project installs, type-checks (with unused-symbol strictness), passes the
+# root + package test suites, and builds — blocking merges that break any of
+# them. The runtime matches the deployment target: Node 24 (Dockerfile's
+# node:24-alpine) and the pnpm version pinned by packageManager.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel in-progress runs on the same ref so force-pushes / re-pushes don't
+# queue stale work.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Install / Typecheck / Test / Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0 # matches packageManager in package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24 # matches Dockerfile's node:24-alpine
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Root tests
+        run: pnpm test
+
+      - name: Package tests
+        # --if-present: packages/shared has no `test` script and must be
+        # skipped silently rather than failing the step.
+        run: pnpm -r --if-present test
+
+      - name: Build
+        run: pnpm build
