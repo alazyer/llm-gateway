@@ -1,6 +1,7 @@
 import type { ChatCompletionRequest, ChatCompletionResponse, ModelChainConfig, ChainModelEntry } from "./contracts.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { UpstreamHttpError } from "./upstream/chat-completions-client.js";
+import { GatewayError } from "./errors.js";
 import { toErrorMessage } from "./shared.js";
 
 // ---------------------------------------------------------------------------
@@ -93,8 +94,10 @@ export function isRetryableForChain(error: unknown): boolean {
     );
   }
 
-  // RouteError is always non-retryable regardless of status code
-  if (isRouteError(error)) {
+  // RouteError (and any GatewayError subclass) is always non-retryable
+  // regardless of status code. RouteError is now exported from src/errors.ts,
+  // so we classify via instanceof instead of structural duck-typing.
+  if (error instanceof GatewayError) {
     return false;
   }
 
@@ -563,19 +566,6 @@ export async function* executeChainStream(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Detects a RouteError by checking for the `name` property and `statusCode`.
- * RouteError is defined locally in responses.ts and not exported, so we
- * detect it structurally.
- */
-function isRouteError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error as { name?: unknown }).name === "RouteError" &&
-    typeof (error as { statusCode?: unknown }).statusCode === "number"
-  );
-}
 
 /**
  * Formats an SSE error event for mid-stream failures in chain execution.
