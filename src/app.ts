@@ -7,7 +7,8 @@ import {
   type AppConfig,
   type CopilotProxyConfig,
 } from "./config.js";
-import { isAuthSkippedPath, registerAuthHook } from "./auth.js";
+import { constantTimeEquals } from "./auth-compare.js";
+import { extractAuthToken, isAuthSkippedPath, registerAuthHook } from "./auth.js";
 import { CopilotProxyTokenStore } from "./copilot-proxy/auth.js";
 import { CopilotProxyConnectionRegistry } from "./copilot-proxy/registry.js";
 import { registerCopilotProxyWebsocket } from "./copilot-proxy/server.js";
@@ -98,6 +99,54 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
   });
 }
 
+/**
+ * Fail-closed guard for ALL `/admin/*` routes (GET reads and mutations).
+ *
+ * Admin is the privileged, reconfigurable surface (it can change upstream URLs,
+ * API keys, chain fallback order), so it is fail-closed regardless of the
+ * default-open data-endpoint posture:
+ *  - no gateway token configured → 401 (authenticate; none configured);
+ *  - token configured but caller's token missing/non-matching → 403 (forbidden);
+ *  - token configured and matching → allow (validated via constantTimeEquals).
+ *
+ * Registered before the data-endpoint auth hook so it takes precedence on
+ * `/admin/*`; a rejected request short-circuits the lifecycle.
+ */
+function registerAdminGuard(app: FastifyInstance, config: AppConfig): void {
+  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (request.method === "OPTIONS") {
+      return;
+    }
+
+    const path = request.url.split("?")[0] ?? "";
+    // Match every method under /admin/* (parameterized routes included:
+    // /admin/models/:name, /admin/chains/:name).
+    if (path !== "/admin" && !path.startsWith("/admin/")) {
+      return;
+    }
+
+    if (!config.gatewayAuthToken) {
+      // Fail-closed: authenticate, none configured.
+      return reply.code(401).send({
+        error: {
+          message: "Admin authentication is required. Configure a gateway auth token.",
+          type: "authentication_error",
+        },
+      });
+    }
+
+    const providedToken = extractAuthToken(request);
+    if (!providedToken || !constantTimeEquals(providedToken, config.gatewayAuthToken)) {
+      return reply.code(403).send({
+        error: {
+          message: "Forbidden: admin access requires a valid gateway auth token.",
+          type: "authentication_error",
+        },
+      });
+    }
+  });
+}
+
 export function createApp(options: CreateAppOptions) {
   const maxBodySizeKb = Number.isFinite(options.config.maxBodySizeKb) && options.config.maxBodySizeKb > 0
     ? options.config.maxBodySizeKb
@@ -136,6 +185,12 @@ export function createApp(options: CreateAppOptions) {
   if (config.corsOrigin) {
     registerCorsHook(app, config.corsOrigin);
   }
+
+  // Admin guard runs before the rate-limit and data-endpoint auth hooks so that
+  // /admin/* is fail-closed (401/403) regardless of the default-open data
+  // posture. A rejected admin request short-circuits the lifecycle; an allowed
+  // one continues to the standard hooks.
+  registerAdminGuard(app, config);
 
   registerRateLimitHook(app, config);
 

@@ -248,7 +248,8 @@ describe("POST /admin/models", () => {
         },
       });
 
-      expect(response.statusCode).toBe(401);
+      // Token configured + missing caller token → 403 (fail-closed admin guard).
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
@@ -390,7 +391,8 @@ describe("DELETE /admin/models/:name", () => {
         url: "/admin/models/glm-5",
       });
 
-      expect(response.statusCode).toBe(401);
+      // Token configured + missing caller token → 403 (fail-closed admin guard).
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }

@@ -6,7 +6,8 @@
  * operations that also trigger chain status recalculation.
  */
 
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
 
 import {
   getAllModels,
@@ -118,80 +119,106 @@ interface AdminDatabaseInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Request body schemas (lightweight — just typed, no zod for admin routes)
+// Request body schemas (Zod-validated — parity with admin-workspaces.ts)
 // ---------------------------------------------------------------------------
 
-interface CreateModelBody {
-  name: string;
-  upstream_model: string;
-  base_url: string;
-  api_key_env: string;
-  owned_by?: string;
-  supports_tools?: boolean;
-  supports_streaming?: boolean;
-  input_modalities?: string[];
-  output_modalities?: string[];
-  unknown_field_mode?: "warn" | "enforce";
-  unknown_field_window_requests?: number;
-  source?: string;
-  source_prefix?: string | null;
+const createModelSchema = z.object({
+  name: z.string().trim().min(1),
+  upstream_model: z.string().trim().min(1),
+  base_url: z.string().trim().min(1),
+  api_key_env: z.string().trim().min(1),
+  owned_by: z.string().trim().min(1).optional(),
+  supports_tools: z.boolean().optional(),
+  supports_streaming: z.boolean().optional(),
+  input_modalities: z.array(z.string()).optional(),
+  output_modalities: z.array(z.string()).optional(),
+  unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
+  unknown_field_window_requests: z.number().int().positive().optional(),
+  source: z.string().optional(),
+  source_prefix: z.string().nullable().optional(),
+});
+
+const updateModelSchema = z.object({
+  upstream_model: z.string().trim().min(1).optional(),
+  base_url: z.string().trim().min(1).optional(),
+  api_key_env: z.string().trim().min(1).optional(),
+  owned_by: z.string().trim().min(1).optional(),
+  supports_tools: z.boolean().optional(),
+  supports_streaming: z.boolean().optional(),
+  input_modalities: z.array(z.string()).optional(),
+  output_modalities: z.array(z.string()).optional(),
+  unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
+  unknown_field_window_requests: z.number().int().positive().optional(),
+  source: z.string().optional(),
+  source_prefix: z.string().nullable().optional(),
+  status: z.enum(["active", "inactive"]).optional(),
+  status_reason: z.string().optional(),
+});
+
+const chainModelEntrySchema = z.object({
+  model_name: z.string().trim().min(1),
+  timeout_ms: z.number().int().positive().nullable().optional(),
+  max_retries: z.number().int().nonnegative().nullable().optional(),
+});
+
+const createChainSchema = z.object({
+  name: z.string().trim().min(1),
+  timeout_ms: z.number().int().positive().optional(),
+  max_retries: z.number().int().nonnegative().optional(),
+  chain_timeout_ms: z.number().int().positive().nullable().optional(),
+  models: z.array(chainModelEntrySchema).min(1),
+});
+
+const updateChainSchema = z.object({
+  timeout_ms: z.number().int().positive().optional(),
+  max_retries: z.number().int().nonnegative().optional(),
+  chain_timeout_ms: z.number().int().positive().nullable().optional(),
+  models: z.array(chainModelEntrySchema).min(1).optional(),
+});
+
+const patchGatewayConfigSchema = z.object({
+  default_model: z.string().nullable().optional(),
+  request_timeout_ms: z.number().int().positive().optional(),
+  max_retries: z.number().int().nonnegative().optional(),
+  max_body_size_kb: z.number().int().positive().optional(),
+  gateway_auth_token_env: z.string().nullable().optional(),
+  health_probe_enabled: z.boolean().optional(),
+  cors_origin: z.union([z.string(), z.array(z.string())]).nullable().optional(),
+  copilot_proxy_enabled: z.boolean().optional(),
+  copilot_proxy_require_token_auth: z.boolean().optional(),
+  copilot_proxy_token_ttl_seconds: z.number().int().positive().optional(),
+  copilot_proxy_heartbeat_interval_ms: z.number().int().positive().optional(),
+  copilot_proxy_heartbeat_timeout_ms: z.number().int().positive().optional(),
+  copilot_proxy_max_inflight_per_connection: z.number().int().positive().optional(),
+  copilot_proxy_allowed_prefixes: z.array(z.string()).optional(),
+});
+
+/** Format a Zod error into a single human-readable string (parity with admin-workspaces). */
+function formatZodError(error: z.ZodError): string {
+  const issues = error.issues.map((issue) => {
+    const path = issue.path.length > 0 ? issue.path.join(".") : "body";
+    return `${path}: ${issue.message}`;
+  });
+  return `Invalid request: ${issues.join("; ")}`;
 }
 
-interface UpdateModelBody {
-  upstream_model?: string;
-  base_url?: string;
-  api_key_env?: string;
-  owned_by?: string;
-  supports_tools?: boolean;
-  supports_streaming?: boolean;
-  input_modalities?: string[];
-  output_modalities?: string[];
-  unknown_field_mode?: "warn" | "enforce";
-  unknown_field_window_requests?: number;
-  source?: string;
-  source_prefix?: string | null;
-  status?: "active" | "inactive";
-  status_reason?: string;
-}
-
-interface CreateChainBody {
-  name: string;
-  timeout_ms?: number;
-  max_retries?: number;
-  chain_timeout_ms?: number | null;
-  models: Array<{
-    model_name: string;
-    timeout_ms?: number | null;
-    max_retries?: number | null;
-  }>;
-}
-
-interface UpdateChainBody {
-  timeout_ms?: number;
-  max_retries?: number;
-  chain_timeout_ms?: number | null;
-  models?: Array<{
-    model_name: string;
-    timeout_ms?: number | null;
-    max_retries?: number | null;
-  }>;
-}
-
-interface PatchGatewayConfigBody {
-  default_model?: string | null;
-  request_timeout_ms?: number;
-  max_retries?: number;
-  max_body_size_kb?: number;
-  gateway_auth_token_env?: string | null;
-  health_probe_enabled?: boolean;
-  cors_origin?: string | string[] | null;
-  copilot_proxy_enabled?: boolean;
-  copilot_proxy_require_token_auth?: boolean;
-  copilot_proxy_token_ttl_seconds?: number;
-  copilot_proxy_heartbeat_interval_ms?: number;
-  copilot_proxy_heartbeat_timeout_ms?: number;
-  copilot_proxy_max_inflight_per_connection?: number;
-  copilot_proxy_allowed_prefixes?: string[];
+/** Validate a request body, replying 400 on failure. Returns undefined on failure. */
+function parseBody<T>(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  schema: z.ZodType<T>,
+): T | undefined {
+  const parsed = schema.safeParse(request.body);
+  if (!parsed.success) {
+    reply.code(400).send({
+      error: {
+        message: formatZodError(parsed.error),
+        type: "invalid_request_error",
+      },
+    });
+    return undefined;
+  }
+  return parsed.data;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,15 +400,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // POST /admin/models — create a new model
   app.post("/admin/models", async (request, reply) => {
-    const body = request.body as CreateModelBody;
-
-    if (!body.name || !body.upstream_model || !body.base_url || !body.api_key_env) {
-      return reply.code(400).send({
-        error: {
-          message: "Missing required fields: name, upstream_model, base_url, api_key_env.",
-          type: "invalid_request_error",
-        },
-      });
+    const body = parseBody(request, reply, createModelSchema);
+    if (!body) {
+      return reply;
     }
 
     const existing = getModelByName(body.name);
@@ -427,7 +448,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // PUT /admin/models/:name — update model config
   app.put("/admin/models/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const body = request.body as UpdateModelBody;
+    const body = parseBody(request, reply, updateModelSchema);
+    if (!body) {
+      return reply;
+    }
 
     const existing = getModelByName(name);
     if (!existing) {
@@ -619,24 +643,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // POST /admin/chains — create a new chain
   app.post("/admin/chains", async (request, reply) => {
-    const body = request.body as CreateChainBody;
-
-    if (!body.name) {
-      return reply.code(400).send({
-        error: {
-          message: "Missing required field: name.",
-          type: "invalid_request_error",
-        },
-      });
-    }
-
-    if (!body.models || body.models.length === 0) {
-      return reply.code(400).send({
-        error: {
-          message: "Chains must have at least one model.",
-          type: "invalid_request_error",
-        },
-      });
+    const body = parseBody(request, reply, createChainSchema);
+    if (!body) {
+      return reply;
     }
 
     // Validate that all referenced models exist
@@ -711,7 +720,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // PUT /admin/chains/:name — update chain config and/or model membership
   app.put("/admin/chains/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const body = request.body as UpdateChainBody;
+    const body = parseBody(request, reply, updateChainSchema);
+    if (!body) {
+      return reply;
+    }
 
     const existing = getChainByName(name);
     if (!existing) {
@@ -725,14 +737,6 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
     // Validate model references if models are being updated
     if (body.models) {
-      if (body.models.length === 0) {
-        return reply.code(400).send({
-          error: {
-            message: "Chains must have at least one model.",
-            type: "invalid_request_error",
-          },
-        });
-      }
       for (const m of body.models) {
         const model = getModelByName(m.model_name);
         if (!model) {
@@ -890,7 +894,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // PATCH /admin/database — partial-update gateway config singleton
   app.patch("/admin/database", async (request, reply) => {
-    const body = request.body as PatchGatewayConfigBody;
+    const body = parseBody(request, reply, patchGatewayConfigSchema);
+    if (!body) {
+      return reply;
+    }
 
     const existing = getGatewayConfig();
     if (!existing) {
