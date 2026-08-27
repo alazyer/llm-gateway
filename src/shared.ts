@@ -67,6 +67,33 @@ export function setSseHeaders(reply: FastifyReply): FastifyReply {
   return reply.type("text/event-stream; charset=utf-8");
 }
 
+/**
+ * Unified tools-detection predicate for the Responses, Anthropic, and OpenAI
+ * Chat Completions request surfaces. Returns `true` when the request has a
+ * non-empty `tools` array, OR `tool_choice` is present and is neither
+ * `undefined` nor the string `"none"` (objects and other non-`"none"` strings
+ * count as `true`). Replaces the three former per-surface `*RequestUsesTools`
+ * functions, which converged on this exact behavior.
+ */
+export function requestUsesTools(request: {
+  tools?: unknown[];
+  tool_choice?: unknown;
+}): boolean {
+  if (Array.isArray(request.tools) && request.tools.length > 0) {
+    return true;
+  }
+
+  if (request.tool_choice === undefined) {
+    return false;
+  }
+
+  if (typeof request.tool_choice === "string") {
+    return request.tool_choice !== "none";
+  }
+
+  return true;
+}
+
 import type { ChatMessage } from "./contracts.js";
 
 /**

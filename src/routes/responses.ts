@@ -49,7 +49,7 @@ import {
   type PerRequestOptions,
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
-import { flattenChatMessageContentToText, setSseHeaders } from "../shared.js";
+import { flattenChatMessageContentToText, requestUsesTools, setSseHeaders } from "../shared.js";
 import {
   findChain,
   findConfiguredModel,
@@ -1359,52 +1359,6 @@ function listUnknownResponsesTopLevelFields(body: unknown): string[] {
     .sort();
 }
 
-function responseRequestUsesTools(request: ParsedResponseRequest): boolean {
-  if (Array.isArray(request.tools) && request.tools.length > 0) {
-    return true;
-  }
-
-  if (request.tool_choice === undefined) {
-    return false;
-  }
-
-  return request.tool_choice !== "none";
-}
-
-function anthropicRequestUsesTools(request: ParsedAnthropicMessagesRequest): boolean {
-  if (Array.isArray(request.tools) && request.tools.length > 0) {
-    return true;
-  }
-
-  if (request.tool_choice === undefined) {
-    return false;
-  }
-
-  if (typeof request.tool_choice === "string") {
-    return request.tool_choice !== "none";
-  }
-
-  return true;
-}
-
-function chatCompletionsRequestUsesTools(
-  request: ParsedChatCompletionsRequest,
-): boolean {
-  if (Array.isArray(request.tools) && request.tools.length > 0) {
-    return true;
-  }
-
-  if (request.tool_choice === undefined) {
-    return false;
-  }
-
-  if (typeof request.tool_choice === "string") {
-    return request.tool_choice !== "none";
-  }
-
-  return true;
-}
-
 /**
  * Wraps a `ChatCompletionsTransport` so the resolved per-model/chain `settings`
  * (timeout, retries) reach the SDK call as per-call `PerRequestOptions`, without
@@ -1559,7 +1513,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           );
         }
 
-        if (responseRequestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
+        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
           throw new RouteError(
             400,
             `Model \`${copilotModel.id}\` does not support tools.`,
@@ -1597,7 +1551,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         ensureChainRequestCompatibility(
           chain,
           parsedRequest.stream ?? false,
-          responseRequestUsesTools(parsedRequest),
+          requestUsesTools(parsedRequest),
         );
 
         const upstreamRequest = buildChatCompletionRequest({
@@ -1693,7 +1647,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         );
       }
 
-      if (responseRequestUsesTools(parsedRequest) && !supportsTools) {
+      if (requestUsesTools(parsedRequest) && !supportsTools) {
         throw new RouteError(
           400,
           `Model \`${selectedModel.name}\` does not support tools.`,
@@ -1797,7 +1751,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           );
         }
 
-        if (anthropicRequestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
+        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
           throw new RouteError(
             400,
             `Model \`${copilotModel.id}\` does not support tools.`,
@@ -1844,7 +1798,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         ensureChainRequestCompatibility(
           chain,
           parsedRequest.stream ?? false,
-          anthropicRequestUsesTools(parsedRequest),
+          requestUsesTools(parsedRequest),
         );
 
         let upstreamRequest: ChatCompletionRequest;
@@ -1918,7 +1872,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         );
       }
 
-      if (anthropicRequestUsesTools(parsedRequest) && !supportsTools) {
+      if (requestUsesTools(parsedRequest) && !supportsTools) {
         throw new RouteError(
           400,
           `Model \`${selectedModel.name}\` does not support tools.`,
@@ -2066,7 +2020,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           );
         }
 
-        if (chatCompletionsRequestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
+        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
           throw new RouteError(400, `Model \`${copilotModel.id}\` does not support tools.`);
         }
 
@@ -2098,7 +2052,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         ensureChainRequestCompatibility(
           chain,
           parsedRequest.stream ?? false,
-          chatCompletionsRequestUsesTools(parsedRequest),
+          requestUsesTools(parsedRequest),
         );
 
         const upstreamRequest: ChatCompletionRequest = {
@@ -2152,7 +2106,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         );
       }
 
-      if (chatCompletionsRequestUsesTools(parsedRequest) && !selectedModel.supportsTools) {
+      if (requestUsesTools(parsedRequest) && !selectedModel.supportsTools) {
         throw new RouteError(400, `Model \`${selectedModel.name}\` does not support tools.`);
       }
 
