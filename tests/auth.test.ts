@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { constantTimeEquals } from "../src/auth-compare.js";
 import { createApp } from "../src/app.js";
+import { extractAuthToken } from "../src/auth.js";
 import type { AppConfig } from "../src/config.js";
 
 const baseConfig: AppConfig = {
@@ -35,6 +37,29 @@ outputModalities: ["text"],
     },
   ],
 };
+
+describe("constantTimeEquals helper", () => {
+  it("returns true for equal tokens", () => {
+    expect(constantTimeEquals("test-gateway-token", "test-gateway-token")).toBe(true);
+  });
+
+  it("returns false for equal-length but non-matching tokens without throwing", () => {
+    expect(() => constantTimeEquals("wrong-gateway-tok", "test-gateway-token")).not.toThrow();
+    expect(constantTimeEquals("wrong-gateway-tok", "test-gateway-token")).toBe(false);
+  });
+
+  it("returns false for different-length tokens without throwing (length guard)", () => {
+    // timingSafeEqual would throw RangeError on mismatched Buffer lengths;
+    // the guard must short-circuit before that.
+    expect(() => constantTimeEquals("short", "test-gateway-token")).not.toThrow();
+    expect(constantTimeEquals("short", "test-gateway-token")).toBe(false);
+    expect(constantTimeEquals("a-much-longer-provided-token", "short")).toBe(false);
+  });
+
+  it("returns false for an empty provided token", () => {
+    expect(constantTimeEquals("", "test-gateway-token")).toBe(false);
+  });
+});
 
 describe("Incoming auth", () => {
   describe("auth disabled (no gatewayAuthToken)", () => {
@@ -247,6 +272,81 @@ describe("Incoming auth", () => {
             type: "authentication_error",
           },
         });
+      } finally {
+        await app.close();
+      }
+    });
+
+    it("extracts the token from an array-form x-api-key header (first value)", () => {
+      // Real Node http delivers repeated x-api-key headers as a string[];
+      // light-my-request (inject) cannot reproduce this, so exercise the
+      // extraction path directly. Both header shapes flow through the same
+      // constant-time compare in registerAuthHook.
+      const request = {
+        headers: { "x-api-key": ["test-gateway-token", "ignored-second"] },
+      } as unknown as Parameters<typeof extractAuthToken>[0];
+      expect(extractAuthToken(request)).toBe("test-gateway-token");
+    });
+
+    it("extracts a valid Bearer token", () => {
+      const request = {
+        headers: { authorization: "Bearer test-gateway-token" },
+      } as unknown as Parameters<typeof extractAuthToken>[0];
+      expect(extractAuthToken(request)).toBe("test-gateway-token");
+    });
+
+    it("returns undefined for an array-form Authorization header that is not Bearer", () => {
+      const request = {
+        headers: { authorization: ["Basic abc"] },
+      } as unknown as Parameters<typeof extractAuthToken>[0];
+      expect(extractAuthToken(request)).toBeUndefined();
+    });
+
+    it("rejects a different-length token with 401 without throwing (timingSafeEqual length guard)", async () => {
+      const fetchMock = vi.fn();
+      const app = createApp({ config: authConfig, fetchFn: fetchMock as typeof fetch });
+
+      try {
+        // "short" is a different length than "test-gateway-token" — the length
+        // guard must reject before timingSafeEqual is invoked (it would throw
+        // RangeError on mismatched Buffer lengths), so the request resolves to
+        // a clean 401 rather than an unhandled rejection/500.
+        const response = await app.inject({
+          method: "POST",
+          url: "/v1/responses",
+          payload: { input: "Hello" },
+          headers: { "x-api-key": "short" },
+        });
+
+        expect(response.statusCode).toBe(401);
+        expect(response.json()).toEqual({
+          error: {
+            message: "Invalid or missing authentication token.",
+            type: "authentication_error",
+          },
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    });
+
+    it("rejects a same-length but non-matching token with 401", async () => {
+      const fetchMock = vi.fn();
+      const app = createApp({ config: authConfig, fetchFn: fetchMock as typeof fetch });
+
+      try {
+        // Same length as "test-gateway-token" (17 chars) but wrong bytes —
+        // exercises the timingSafeEqual path (not the length guard).
+        const response = await app.inject({
+          method: "POST",
+          url: "/v1/responses",
+          payload: { input: "Hello" },
+          headers: { "x-api-key": "wrong-gateway-tok" },
+        });
+
+        expect(response.statusCode).toBe(401);
+        expect(fetchMock).not.toHaveBeenCalled();
       } finally {
         await app.close();
       }

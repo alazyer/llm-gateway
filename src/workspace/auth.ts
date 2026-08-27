@@ -5,6 +5,7 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 
+import { constantTimeEquals } from "../auth-compare.js";
 import type { WorkspaceToken, TokenScope } from "./entity.js";
 import type { WorkspaceStorage } from "./storage.js";
 
@@ -122,7 +123,7 @@ export function registerWorkspaceAuth(
 
     // If not a workspace token, check against gateway auth token
     if (options.gatewayAuthToken) {
-      if (providedToken !== options.gatewayAuthToken) {
+      if (!constantTimeEquals(providedToken, options.gatewayAuthToken)) {
         return sendAuthError(reply, request);
       }
     }
