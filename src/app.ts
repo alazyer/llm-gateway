@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import websocket from "@fastify/websocket";
 
 import {
@@ -6,11 +7,12 @@ import {
   type AppConfig,
   type CopilotProxyConfig,
 } from "./config.js";
-import { registerAuthHook } from "./auth.js";
+import { isAuthSkippedPath, registerAuthHook } from "./auth.js";
 import { CopilotProxyTokenStore } from "./copilot-proxy/auth.js";
 import { CopilotProxyConnectionRegistry } from "./copilot-proxy/registry.js";
 import { registerCopilotProxyWebsocket } from "./copilot-proxy/server.js";
 import { registerCorsHook } from "./cors.js";
+import { createIpRateLimiter } from "./rate-limit.js";
 import { responsesRoutes } from "./routes/responses.js";
 import { adminRoutes } from "./routes/admin.js";
 import { adminWorkspacesRoutes } from "./routes/admin-workspaces.js";
@@ -29,6 +31,71 @@ export interface CreateAppOptions {
 
 function getCopilotProxyConfig(config: AppConfig): CopilotProxyConfig {
   return config.copilotProxy ?? DEFAULT_COPILOT_PROXY_CONFIG;
+}
+
+/**
+ * Register the per-IP sliding-window rate limiter as a global `onRequest`
+ * hook. Registered only when auth is configured AND `rate_limit_rpm > 0`, so
+ * the limiter is active exactly when the data endpoints are authenticated.
+ * Runs before the auth hook (429 is cheaper than token validation).
+ *
+ * Method-first gate: the limiter applies only to POST requests whose URL is
+ * not in `isAuthSkippedPath` (the single source of truth for the
+ * discovery-exempt set). OPTIONS preflight, GET discovery, and the WebSocket
+ * route are excluded. When `rate_limit_rpm` is set but auth is NOT configured,
+ * the limiter stays inactive and a startup warning is logged.
+ */
+function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
+  const rpm = config.rateLimitRpm ?? 0;
+  if (rpm <= 0) {
+    return;
+  }
+
+  if (!config.gatewayAuthToken) {
+    app.log.warn(
+      "rate_limit_rpm is configured but gateway_auth_token_env is not set; the per-IP rate limiter is inactive because auth is disabled.",
+    );
+    return;
+  }
+
+  const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: rpm });
+
+  app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
+    // OPTIONS preflight must stay unauthenticated AND unrate-limited.
+    if (request.method === "OPTIONS") {
+      return;
+    }
+    // Method-first gate: only POST data endpoints are limited; GET discovery
+    // and other methods pass through regardless of URL.
+    if (request.method !== "POST") {
+      return;
+    }
+    if (isAuthSkippedPath(request.url)) {
+      return;
+    }
+
+    const result = limiter.check(request.ip, Date.now());
+    if (result.limited) {
+      const retryAfter = result.retryAfterSeconds ?? 1;
+      const path = request.url.split("?")[0] ?? "";
+      const isAnthropic = path === "/v1/messages" || path === "/v1/messages/count_tokens";
+      const body = isAnthropic
+        ? {
+            type: "error",
+            error: {
+              type: "rate_limit_error",
+              message: "Rate limit exceeded. Please retry later.",
+            },
+          }
+        : {
+            error: {
+              message: "Rate limit exceeded. Please retry later.",
+              type: "rate_limit_error",
+            },
+          };
+      return reply.header("Retry-After", String(retryAfter)).code(429).send(body);
+    }
+  });
 }
 
 export function createApp(options: CreateAppOptions) {
@@ -69,6 +136,8 @@ export function createApp(options: CreateAppOptions) {
   if (config.corsOrigin) {
     registerCorsHook(app, config.corsOrigin);
   }
+
+  registerRateLimitHook(app, config);
 
   if (config.workspace.enabled) {
     registerWorkspaceContext(app, {
