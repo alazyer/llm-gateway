@@ -152,23 +152,11 @@ type ParsedChatCompletionsRequest = Omit<ChatCompletionRequest, "model"> & {
   model?: string;
 };
 
-class RouteError extends Error {
-  public readonly statusCode: number;
-  public readonly details?: Record<string, unknown>;
-
-  public constructor(
-    statusCode: number,
-    message: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "RouteError";
-    this.statusCode = statusCode;
-    if (details) {
-      this.details = details;
-    }
-  }
-}
+// `RouteError` (and its `GatewayError` base) live in the shared `src/errors.ts`
+// module and are re-exported here for backward compatibility. The class is no
+// longer defined locally; see `src/errors.ts`.
+export { RouteError, GatewayError } from "../errors.js";
+import { RouteError } from "../errors.js";
 
 /**
  * Intersect a chain's per-member modality lists: a modality is advertised only
