@@ -3,6 +3,8 @@
  * Each function is identical to its former inline version.
  */
 
+import type { FastifyReply } from "fastify";
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -53,6 +55,16 @@ export function extractDataFrame(frame: string): string | null {
   }
 
   return dataLines.length > 0 ? dataLines.join("\n") : null;
+}
+
+/**
+ * Set the Server-Sent Events content-type on a Fastify reply. Consolidates the
+ * previously duplicated inline `reply.type("text/event-stream; charset=utf-8")`
+ * calls. Returns the reply so it can participate in a fluent header-setting
+ * chain (e.g. `setSseHeaders(reply.code(200)).header(...)`).
+ */
+export function setSseHeaders(reply: FastifyReply): FastifyReply {
+  return reply.type("text/event-stream; charset=utf-8");
 }
 
 import type { ChatMessage } from "./contracts.js";

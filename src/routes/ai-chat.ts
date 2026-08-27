@@ -13,6 +13,7 @@ import {
 } from "../upstream/chat-completions-client.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
+import { setSseHeaders } from "../shared.js";
 
 import {
   archiveAiChatSession,
@@ -1300,9 +1301,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         streamInterrupted: streamResult.deltas.length > 0,
       });
 
-      reply
-        .code(200)
-        .type("text/event-stream; charset=utf-8")
+      setSseHeaders(reply.code(200))
         .header("cache-control", "no-cache, no-transform")
         .header("connection", "keep-alive");
 
@@ -1368,9 +1367,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       streamInterrupted: false,
     });
 
-    reply
-      .code(200)
-      .type("text/event-stream; charset=utf-8")
+    setSseHeaders(reply.code(200))
       .header("cache-control", "no-cache, no-transform")
       .header("connection", "keep-alive");
 

@@ -49,7 +49,7 @@ import {
   type PerRequestOptions,
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
-import { flattenChatMessageContentToText } from "../shared.js";
+import { flattenChatMessageContentToText, setSseHeaders } from "../shared.js";
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -1571,9 +1571,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const translationOptions = buildTranslationOptions(parsedRequest, copilotModel.id);
 
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -1611,9 +1609,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         setChainResponseHeaders(reply, chain);
 
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -1746,9 +1742,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
         );
 
-        reply
-          .code(200)
-          .type("text/event-stream; charset=utf-8")
+        setSseHeaders(reply.code(200))
           .header("cache-control", "no-cache, no-transform")
           .header("connection", "keep-alive")
           .header("x-accel-buffering", "no");
@@ -1822,9 +1816,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
 
         const handle = dispatchCopilotProxyRequest(options, copilotModel, upstreamRequest);
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -1868,9 +1860,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         setChainResponseHeaders(reply, chain);
 
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -1982,9 +1972,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             },
           );
 
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -2019,9 +2007,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             },
           );
 
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -2088,9 +2074,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         const handle = dispatchCopilotProxyRequest(options, copilotModel, upstreamRequest);
 
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -2121,9 +2105,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         setChainResponseHeaders(reply, chain);
 
         if (parsedRequest.stream) {
-          reply
-            .code(200)
-            .type("text/event-stream; charset=utf-8")
+          setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
             .header("connection", "keep-alive")
             .header("x-accel-buffering", "no");
@@ -2208,9 +2190,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
         );
 
-        reply
-          .code(200)
-          .type("text/event-stream; charset=utf-8")
+        setSseHeaders(reply.code(200))
           .header("cache-control", "no-cache, no-transform")
           .header("connection", "keep-alive")
           .header("x-accel-buffering", "no");
