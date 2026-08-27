@@ -21,9 +21,6 @@ import {
   executeChain,
   executeChainStream,
   type ChainDescriptor,
-  ChainBudgetExceededError,
-  ChainExhaustedError,
-  ChainInactiveError,
 } from "../chain-executor.js";
 import type {
   CopilotProxyConnectionRegistry,
@@ -55,6 +52,7 @@ import {
   findConfiguredModel,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
 } from "./model-resolution.js";
+import { sendRouteError } from "./error-senders.js";
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -1081,274 +1079,6 @@ async function* readableStreamToAsyncIterable(
   }
 }
 
-async function sendError(
-  reply: FastifyReply,
-  error: unknown,
-  log: FastifyReply["log"],
-  requestId?: string,
-): Promise<unknown> {
-  // Ensure the content-type is reset to application/json so Fastify can
-  // serialize the error object. If a streaming path already set
-  // text/event-stream on the reply, sending a plain object would trigger
-  // FST_ERR_REP_INVALID_PAYLOAD_TYPE.
-  reply.type("application/json; charset=utf-8");
-
-  if (error instanceof UpstreamHttpError) {
-    log.warn(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        statusText: error.statusText,
-      },
-      "Upstream API request failed.",
-    );
-    return reply.code(error.statusCode).send({
-      error: "Upstream request failed.",
-      upstream: {
-        statusCode: error.statusCode,
-        statusText: error.statusText,
-      },
-    });
-  }
-
-  if (error instanceof ChainInactiveError) {
-    return reply.code(503).send({
-      error: error.message,
-      chain: error.chainName,
-      activeModels: error.activeModels,
-      totalModels: error.totalModels,
-    });
-  }
-
-  if (error instanceof ChainExhaustedError) {
-    return reply.code(502).send({
-      error: error.message,
-      chain: error.chainName,
-      modelsTried: error.modelsTried,
-      attempts: error.attempts,
-    });
-  }
-
-  if (error instanceof ChainBudgetExceededError) {
-    return reply.code(504).send({
-      error: error.message,
-      chain: error.chainName,
-    });
-  }
-
-  if (error instanceof RouteError) {
-    const method = error.statusCode >= 500 ? log.error.bind(log) : log.warn.bind(log);
-    method(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        details: error.details,
-      },
-      error.message,
-    );
-    return reply.code(error.statusCode).send({
-      error: error.message,
-      ...(error.details ?? {}),
-    });
-  }
-
-  log.error(
-    {
-      requestId,
-      error: toErrorMessage(error),
-    },
-    "Unhandled gateway error.",
-  );
-  return reply.code(500).send({
-    error: toErrorMessage(error),
-  });
-}
-
-function sendAnthropicError(
-  reply: FastifyReply,
-  error: unknown,
-  log: FastifyReply["log"],
-  requestId?: string,
-): FastifyReply {
-  // Ensure the content-type is reset to application/json so Fastify can
-  // serialize the error object. If a streaming path already set
-  // text/event-stream on the reply, sending a plain object would trigger
-  // FST_ERR_REP_INVALID_PAYLOAD_TYPE.
-  reply.type("application/json; charset=utf-8");
-
-  if (error instanceof UpstreamHttpError) {
-    log.warn(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        statusText: error.statusText,
-      },
-      "Upstream API request failed.",
-    );
-    return reply.code(error.statusCode).send({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: "Upstream request failed.",
-      },
-    });
-  }
-
-  if (error instanceof ChainInactiveError) {
-    return reply.code(503).send({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: error.message,
-      },
-    });
-  }
-
-  if (error instanceof ChainExhaustedError) {
-    return reply.code(502).send({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: error.message,
-      },
-    });
-  }
-
-  if (error instanceof ChainBudgetExceededError) {
-    return reply.code(504).send({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: error.message,
-      },
-    });
-  }
-
-  if (error instanceof RouteError) {
-    const method = error.statusCode >= 500 ? log.error.bind(log) : log.warn.bind(log);
-    method(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        details: error.details,
-      },
-      error.message,
-    );
-    return reply.code(error.statusCode).send({
-      type: "error",
-      error: {
-        type: error.statusCode >= 500 ? "api_error" : "invalid_request_error",
-        message: error.message,
-      },
-    });
-  }
-
-  const message = toErrorMessage(error);
-  log.error(
-    {
-      requestId,
-      error: message,
-    },
-    "Unhandled gateway error.",
-  );
-  return reply.code(500).send({
-    type: "error",
-    error: {
-      type: "api_error",
-      message,
-    },
-  });
-}
-
-function sendOpenAiError(
-  reply: FastifyReply,
-  error: unknown,
-  log: FastifyReply["log"],
-  requestId?: string,
-): FastifyReply {
-  reply.type("application/json; charset=utf-8");
-
-  if (error instanceof UpstreamHttpError) {
-    log.warn(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        statusText: error.statusText,
-      },
-      "Upstream API request failed.",
-    );
-
-    return reply.code(error.statusCode).send({
-      error: {
-        message: "Upstream request failed.",
-        type: "api_error",
-      },
-    });
-  }
-
-  if (error instanceof ChainInactiveError) {
-    return reply.code(503).send({
-      error: {
-        message: error.message,
-        type: "api_error",
-      },
-    });
-  }
-
-  if (error instanceof ChainExhaustedError) {
-    return reply.code(502).send({
-      error: {
-        message: error.message,
-        type: "api_error",
-      },
-    });
-  }
-
-  if (error instanceof ChainBudgetExceededError) {
-    return reply.code(504).send({
-      error: {
-        message: error.message,
-        type: "api_error",
-      },
-    });
-  }
-
-  if (error instanceof RouteError) {
-    const method = error.statusCode >= 500 ? log.error.bind(log) : log.warn.bind(log);
-    method(
-      {
-        requestId,
-        statusCode: error.statusCode,
-        details: error.details,
-      },
-      error.message,
-    );
-
-    return reply.code(error.statusCode).send({
-      error: {
-        message: error.message,
-        type: error.statusCode >= 500 ? "api_error" : "invalid_request_error",
-      },
-    });
-  }
-
-  const message = toErrorMessage(error);
-  log.error(
-    {
-      requestId,
-      error: message,
-    },
-    "Unhandled gateway error.",
-  );
-
-  return reply.code(500).send({
-    error: {
-      message,
-      type: "api_error",
-    },
-  });
-}
-
 function listUnknownResponsesTopLevelFields(body: unknown): string[] {
   if (!isRecord(body)) {
     return [];
@@ -1723,7 +1453,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         translateChatCompletionResponse(upstreamResponse, translationOptions),
       );
     } catch (error) {
-      return sendError(reply, error, log, request.id);
+      return sendRouteError(reply, error, log, "gateway", request.id);
     }
   };
 
@@ -1991,7 +1721,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         }),
       );
     } catch (error) {
-      return sendAnthropicError(reply, error, log, request.id);
+      return sendRouteError(reply, error, log, "anthropic", request.id);
     }
   };
 
@@ -2167,7 +1897,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       });
       return reply.code(200).send(upstreamResponse);
     } catch (error) {
-      return sendOpenAiError(reply, error, log, request.id);
+      return sendRouteError(reply, error, log, "openai", request.id);
     }
   };
 
@@ -2190,7 +1920,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         input_tokens: estimateAnthropicInputTokens(normalizedRequest),
       });
     } catch (error) {
-      return sendAnthropicError(reply, error, log, request.id);
+      return sendRouteError(reply, error, log, "anthropic", request.id);
     }
   };
 
@@ -2404,12 +2134,4 @@ function isResponseRole(value: unknown): value is ResponseMessageItem["role"] {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function toErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return String(error);
 }
