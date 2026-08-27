@@ -200,6 +200,9 @@ export function applyDatabaseFallbackConfig(
       heartbeatTimeoutMs: gatewayConfig.copilot_proxy_heartbeat_timeout_ms,
       maxInflightPerConnection: gatewayConfig.copilot_proxy_max_inflight_per_connection,
       allowedPrefixes: JSON.parse(gatewayConfig.copilot_proxy_allowed_prefixes) as string[],
+      // The DB gateway_config row does not store a max_tokens column; carry
+      // the cap resolved from YAML/env (default 10,000) through the DB fallback.
+      maxTokens: baseConfig.copilotProxy?.maxTokens ?? 10_000,
     },
     models: [],
     modelChains: [],

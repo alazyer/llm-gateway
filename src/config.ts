@@ -85,6 +85,8 @@ const yamlGatewaySchema = z.object({
   copilot_proxy_heartbeat_timeout_ms: z.coerce.number().int().positive().default(10000),
   copilot_proxy_max_inflight_per_connection: z.coerce.number().int().positive().default(4),
   copilot_proxy_allowed_prefixes: z.array(z.string().trim().min(1)).default(["copilot-"]),
+  copilot_proxy_max_tokens: z.coerce.number().int().positive().default(10_000),
+  rate_limit_rpm: z.coerce.number().int().nonnegative().default(0),
   models: z.array(yamlModelSchema).min(1).optional(),
   model_chains: z.array(yamlModelChainSchema).optional(),
 });
@@ -241,6 +243,7 @@ export interface AppConfig {
   corsOrigin?: string | string[];
   workspace: WorkspaceConfig;
   copilotProxy?: CopilotProxyConfig;
+  rateLimitRpm: number;
   models: GatewayModelConfig[];
   modelChains: ModelChainConfig[];
 }
@@ -253,6 +256,7 @@ export interface CopilotProxyConfig {
   heartbeatTimeoutMs: number;
   maxInflightPerConnection: number;
   allowedPrefixes: string[];
+  maxTokens: number;
 }
 
 export interface ConfigSourcePresence {
@@ -268,6 +272,7 @@ export const DEFAULT_COPILOT_PROXY_CONFIG: CopilotProxyConfig = {
   heartbeatTimeoutMs: 10000,
   maxInflightPerConnection: 4,
   allowedPrefixes: ["copilot-"],
+  maxTokens: 10_000,
 };
 
 type YamlModelConfig = z.infer<typeof yamlModelSchema>;
@@ -418,7 +423,7 @@ function normalizeModelChains(
 function loadYamlConfig(
   configPath: string,
   env: NodeJS.ProcessEnv,
-): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; sourcePresence: ConfigSourcePresence } {
+): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; sourcePresence: ConfigSourcePresence } {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolve(configPath), "utf8");
@@ -468,7 +473,7 @@ function loadYamlConfig(
       );
   const defaultModel = parsed.default_model;
 
-  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; sourcePresence: ConfigSourcePresence } = {
+  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; sourcePresence: ConfigSourcePresence } = {
     models,
     modelChains,
     requestTimeoutMs: parsed.request_timeout_ms,
@@ -486,7 +491,9 @@ function loadYamlConfig(
       heartbeatTimeoutMs: parsed.copilot_proxy_heartbeat_timeout_ms,
       maxInflightPerConnection: parsed.copilot_proxy_max_inflight_per_connection,
       allowedPrefixes: parsed.copilot_proxy_allowed_prefixes,
+      maxTokens: parsed.copilot_proxy_max_tokens,
     },
+    rateLimitRpm: parsed.rate_limit_rpm,
     sourcePresence,
   };
 
@@ -533,6 +540,7 @@ export function loadConfigForRuntime(
     healthProbeEnabled: false,
     workspace: { enabled: false },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
+    rateLimitRpm: 0,
     models: [],
     modelChains: [],
   };
@@ -579,6 +587,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     healthProbeEnabled: configSource.healthProbeEnabled,
     workspace: configSource.workspace,
     copilotProxy: configSource.copilotProxy,
+    rateLimitRpm: configSource.rateLimitRpm,
     models: configSource.models,
     modelChains: configSource.modelChains,
   };

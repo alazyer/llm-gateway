@@ -45,6 +45,7 @@ export function createApp(options: CreateAppOptions) {
   const copilotProxyConfig = getCopilotProxyConfig(config);
   const copilotProxyTokenStore = new CopilotProxyTokenStore({
     tokenTtlSeconds: copilotProxyConfig.tokenTtlSeconds,
+    maxTokens: copilotProxyConfig.maxTokens,
   });
   const copilotProxyRegistry = new CopilotProxyConnectionRegistry({ allowedPrefixes: copilotProxyConfig.allowedPrefixes });
   const workspaceStorage = new InMemoryWorkspaceStorage();
@@ -146,7 +147,20 @@ export function createApp(options: CreateAppOptions) {
       });
     }
 
-    return reply.code(201).send(copilotProxyTokenStore.issueToken());
+    const token = copilotProxyTokenStore.issueToken();
+    if (!token) {
+      return reply
+        .header("Retry-After", "1")
+        .code(429)
+        .send({
+          error: {
+            message: "Proxy token cap reached.",
+            type: "rate_limit_error",
+          },
+        });
+    }
+
+    return reply.code(201).send(token);
   });
 
   app.get("/api/channels", async (_request, reply) => {
