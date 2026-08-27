@@ -41,6 +41,30 @@ The gateway SHALL enforce a configurable request timeout on all upstream Chat Co
 - **WHEN** an initial-fetch upstream timeout occurs on the web `ai-chat` path (`src/routes/ai-chat.ts`), whose `createCompletionStream(upstreamRequest)` call currently passes no options arg
 - **THEN** the gateway SHALL pass `{ timeoutMs, signal }` as the third argument to `createCompletionStream`; the resulting `UpstreamTimeoutError(504)` is an `UpstreamHttpError` whose `statusText` is `"Upstream Timeout"` (not `"APIConnectionTimeoutError"`), so it no longer matches ai-chat's `isConnectionFailure` string gate and SHALL pass through immediately via the `error instanceof UpstreamHttpError && !isConnectionFailure` branch as HTTP 504 (no retry on an initial-fetch timeout). ai-chat's stream consumer is `drainSseStream` (a `while (true)` reader), a distinct emission path from `/responses`'s `Readable.from` consumer, and a stall/abort there SHALL surface as 504 rather than a partial-delta frame.
 
+### Requirement: Streaming responses SHALL abort upstream on client disconnect
+The gateway SHALL detect client disconnect during streaming and abort the upstream connection to release resources. The gateway SHALL create an `AbortController` per streaming upstream call and share its `signal` between the upstream SDK call and the downstream `ReadableStream` consumer. On client disconnect (detected via the Fastify `request.raw` `'close'` event, or the equivalent reply-lifecycle signal), the gateway SHALL invoke `controller.abort()`, which SHALL cancel the upstream `ReadableStream` reader (the consumer's `reader.cancel()` is invoked, not merely `reader.releaseLock()`). This applies to both the non-chain streaming path and the chain streaming execution path.
+
+**Abort-vs-`catch` trace (load-bearing).** When `controller.abort()` fires mid-stream, the in-loop `reader.read()` rejects and the throw propagates out of the SDK stream's async iterator into `createSseReadableStream`'s `for await` loop. On the **non-chain `/responses` path**, that throw is caught by `createSseReadableStream`'s partial-delta-preserving `catch` and is converted into a graceful error frame + `[DONE]` + `controller.close()`. This is **acceptable** for the non-chain path: the client is already gone, so the downstream emission shape is secondary — the abort's primary effect is cancelling the upstream `fetch` so provider tokens stop. The gateway SHALL NOT treat the error-frame close on disconnect as a 504 (it is a clean close, not a timeout). On the **chain path**, the abort-driven throw SHALL surface as a thrown error (not an error frame) so the chain reader's own `catch`/`finally` at `chain-executor.ts` runs `reader.cancel()` and the chain does not advance — the chain `catch` SHALL distinguish an abort from a partial-delta error and re-throw/break rather than emit an SSE error event and continue.
+
+#### Scenario: Client disconnects mid-stream
+- **WHEN** the client connection closes while the upstream is still streaming
+- **THEN** the gateway SHALL abort the upstream `ReadableStream` reader (cancel, not just release the lock) and release all upstream resources promptly
+
+#### Scenario: Non-chain disconnect aborts the upstream fetch; emission shape is secondary
+- **WHEN** the client disconnects mid-stream on the non-chain `/responses` path (consumed via `Readable.from(translateStream(...))`)
+- **THEN** the gateway SHALL abort the upstream `fetch` (provider tokens stop); the abort-driven throw reaching `createSseReadableStream`'s `catch` and closing cleanly is acceptable (the client is gone), and SHALL NOT be surfaced as a 504
+
+#### Scenario: Client stays connected through full stream
+- **WHEN** the client receives the full streaming response
+- **THEN** the gateway SHALL complete the stream normally without premature abort, and the disconnect `AbortController` SHALL never fire
+
+#### Scenario: Chain path aborts the current model's upstream on client disconnect
+- **WHEN** the client disconnects during a chain streaming execution (mid model-attempt)
+- **THEN** the gateway SHALL abort the in-flight model's upstream stream reader (the abort surfaces as a thrown error so the chain `finally` runs `reader.cancel()`) and SHALL NOT advance to the next model in the chain
+
+#### Scenario: Abort on disconnect stops provider token usage
+- **WHEN** the client disconnects and the upstream abort fires
+- **THEN** the upstream `fetch` SHALL be cancelled so the provider stops generating, rather than the gateway continuing to pull and discard chunks until the upstream closes on its own
 ## ADDED Requirements
 
 ### Requirement: A stream-stall watchdog SHALL abort stalled upstream streams
@@ -69,28 +93,3 @@ The watchdog applies **only inside `createSseReadableStream` (the streaming path
 #### Scenario: Watchdog does not fire while chunks arrive within the deadline
 - **WHEN** chunks arrive at intervals each shorter than the resolved timeout
 - **THEN** the gateway SHALL NOT abort the stream and SHALL forward all chunks to the client
-
-### Requirement: Streaming responses SHALL abort upstream on client disconnect
-The gateway SHALL detect client disconnect during streaming and abort the upstream connection to release resources. The gateway SHALL create an `AbortController` per streaming upstream call and share its `signal` between the upstream SDK call and the downstream `ReadableStream` consumer. On client disconnect (detected via the Fastify `request.raw` `'close'` event, or the equivalent reply-lifecycle signal), the gateway SHALL invoke `controller.abort()`, which SHALL cancel the upstream `ReadableStream` reader (the consumer's `reader.cancel()` is invoked, not merely `reader.releaseLock()`). This applies to both the non-chain streaming path and the chain streaming execution path.
-
-**Abort-vs-`catch` trace (load-bearing).** When `controller.abort()` fires mid-stream, the in-loop `reader.read()` rejects and the throw propagates out of the SDK stream's async iterator into `createSseReadableStream`'s `for await` loop. On the **non-chain `/responses` path**, that throw is caught by `createSseReadableStream`'s partial-delta-preserving `catch` and is converted into a graceful error frame + `[DONE]` + `controller.close()`. This is **acceptable** for the non-chain path: the client is already gone, so the downstream emission shape is secondary — the abort's primary effect is cancelling the upstream `fetch` so provider tokens stop. The gateway SHALL NOT treat the error-frame close on disconnect as a 504 (it is a clean close, not a timeout). On the **chain path**, the abort-driven throw SHALL surface as a thrown error (not an error frame) so the chain reader's own `catch`/`finally` at `chain-executor.ts` runs `reader.cancel()` and the chain does not advance — the chain `catch` SHALL distinguish an abort from a partial-delta error and re-throw/break rather than emit an SSE error event and continue.
-
-#### Scenario: Client disconnects mid-stream
-- **WHEN** the client connection closes while the upstream is still streaming
-- **THEN** the gateway SHALL abort the upstream `ReadableStream` reader (cancel, not just release the lock) and release all upstream resources promptly
-
-#### Scenario: Non-chain disconnect aborts the upstream fetch; emission shape is secondary
-- **WHEN** the client disconnects mid-stream on the non-chain `/responses` path (consumed via `Readable.from(translateStream(...))`)
-- **THEN** the gateway SHALL abort the upstream `fetch` (provider tokens stop); the abort-driven throw reaching `createSseReadableStream`'s `catch` and closing cleanly is acceptable (the client is gone), and SHALL NOT be surfaced as a 504
-
-#### Scenario: Client stays connected through full stream
-- **WHEN** the client receives the full streaming response
-- **THEN** the gateway SHALL complete the stream normally without premature abort, and the disconnect `AbortController` SHALL never fire
-
-#### Scenario: Chain path aborts the current model's upstream on client disconnect
-- **WHEN** the client disconnects during a chain streaming execution (mid model-attempt)
-- **THEN** the gateway SHALL abort the in-flight model's upstream stream reader (the abort surfaces as a thrown error so the chain `finally` runs `reader.cancel()`) and SHALL NOT advance to the next model in the chain
-
-#### Scenario: Abort on disconnect stops provider token usage
-- **WHEN** the client disconnects and the upstream abort fires
-- **THEN** the upstream `fetch` SHALL be cancelled so the provider stops generating, rather than the gateway continuing to pull and discard chunks until the upstream closes on its own
