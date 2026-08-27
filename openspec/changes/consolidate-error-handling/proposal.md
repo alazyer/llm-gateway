@@ -18,7 +18,7 @@ All changes are behavior-preserving: the three API error-body shapes, all status
 ### Modified Capabilities
 
 - `unified-error-handling`: Tighten the single-sender requirement to a format-strategy design; add a shared exported `GatewayError` base class requirement that retires the `isRouteError()` structural-detection hack; preserve the unified tools predicate and behavior-preservation requirements.
-- `shared-utilities`: Add a shared `resolveModel`/`ensureModelRuntimeReady` contract (consolidating the `responses.ts` + `ai-chat.ts` duplicates) and a `setSseHeaders` SSE-header helper.
+- `shared-utilities`: Add a shared `resolveModelCore` + thin per-surface `resolveModel` wrappers (consolidating the `responses.ts` + `ai-chat.ts` duplicates while preserving each surface's divergent status codes — 404 vs 503/400 — via a neutral no-match core result), a shared `ensureModelRuntimeReady`, and a `setSseHeaders` SSE-header helper.
 
 ## Impact
 

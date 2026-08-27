@@ -16,11 +16,11 @@
 
 ## 4. Shared model resolution
 
-- [ ] 4.1 Add composable model-resolution primitives (e.g. `findConfiguredModel`, `findChain`, `filterActiveModels`) to a shared module; verify it compiles
+- [ ] 4.1 Add a shared `resolveModelCore` plus primitives (`findConfiguredModel`, `findChain`, `filterActiveModels`) to a shared module; the core SHALL return a neutral match/no-match result (e.g. `undefined` on miss) WITHOUT throwing a surface-specific error; verify it compiles
 - [ ] 4.2 Add a shared `ensureModelRuntimeReady(model)` helper that throws when `baseUrl`/`apiKey` is missing (status 500, existing message); verify it compiles
-- [ ] 4.3 Re-point `src/routes/responses.ts` (`resolveModel` at 749, `ensureModelRuntimeReady` at 800) to import from the shared module, preserving chain support, the 404 `RouteError` throws, and the `GatewayModelConfig | ChainDescriptor` return type; verify Responses/Anthropic/OpenAI route tests pass
-- [ ] 4.4 Re-point `src/routes/ai-chat.ts` (`resolveModel` at 455, `ensureModelRuntimeReady` at 845) to import from the shared module, preserving the active-model filter, session/client precedence, the `{model, stampedModel}` return, and the 503/400 throws; verify ai-chat route tests pass
-- [ ] 4.5 Add unit tests for the shared resolution primitives and `ensureModelRuntimeReady` covering both surfaces' status codes (404 for responses; 503/400 for ai-chat; 500 for runtime-not-ready); verify the tests pass
+- [ ] 4.3 Convert `src/routes/responses.ts` `resolveModel` (at 749) into a thin wrapper over the shared core that, on a no-match, throws `RouteError`/`GatewayError` 404; replace inline `ensureModelRuntimeReady` (at 800) with the shared import; preserve chain support and the `GatewayModelConfig | ChainDescriptor` return; verify Responses/Anthropic/OpenAI route tests pass
+- [ ] 4.4 Convert `src/routes/ai-chat.ts` `resolveModel` (at 455) into a thin wrapper over the shared core that, on no-active-model, throws `AiChatRouteError` 503 and on model-not-available throws 400; replace inline `ensureModelRuntimeReady` (at 845) with the shared import; preserve the active-model filter, session/client precedence, and `{model, stampedModel}` return; verify ai-chat route tests pass
+- [ ] 4.5 Add unit tests for `resolveModelCore`/primitives (returning neutral no-match, not throwing), both surfaces' wrappers (404 for responses; 503/400 for ai-chat), and `ensureModelRuntimeReady` (500 runtime-not-ready); verify the tests pass
 
 ## 5. Unified tools-detection predicate
 
