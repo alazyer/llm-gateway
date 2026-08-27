@@ -14,6 +14,10 @@ import {
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 import { setSseHeaders } from "../shared.js";
+import {
+  filterActiveModels,
+  ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+} from "./model-resolution.js";
 
 import {
   archiveAiChatSession,
@@ -465,7 +469,7 @@ function resolveModel(
   // A model is routable unless it is explicitly inactive. (The production
   // loader defaults to "active"; unnormalized configs/tests may omit the field,
   // so we exclude only explicit "inactive" rather than require "active".)
-  const activeModels = config.models.filter((model) => model.status !== "inactive");
+  const activeModels = filterActiveModels(config);
   if (activeModels.length === 0) {
     throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", "No chat model is configured.");
   }
@@ -846,9 +850,10 @@ function sendRouteError(reply: FastifyReply, error: AiChatRouteError, requestId:
 function ensureModelRuntimeReady(
   model: GatewayModelConfig,
 ): asserts model is GatewayModelConfig & { apiKey: string } {
-  if (!model.baseUrl || !model.apiKey) {
-    throw new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", `Model \`${model.name}\` is missing runtime configuration.`);
-  }
+  ensureModelRuntimeReadyShared(
+    model,
+    (message) => new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", message),
+  );
 }
 
 export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app, options) => {

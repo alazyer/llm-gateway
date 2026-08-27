@@ -50,6 +50,11 @@ import {
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
 import { flattenChatMessageContentToText, setSseHeaders } from "../shared.js";
+import {
+  findChain,
+  findConfiguredModel,
+  ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+} from "./model-resolution.js";
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -743,7 +748,7 @@ function resolveModel(
   if (normalizedModel) {
     if (normalizedModel.startsWith("chain-")) {
       const chainName = normalizedModel.slice("chain-".length);
-      const chain = config.modelChains.find((candidate) => candidate.name === chainName);
+      const chain = findChain(config, chainName);
       if (!chain) {
         throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
       }
@@ -751,7 +756,7 @@ function resolveModel(
       return { type: "chain", chain };
     }
 
-    const configured = config.models.find((model) => model.name === normalizedModel);
+    const configured = findConfiguredModel(config, normalizedModel);
     if (configured) {
       return configured;
     }
@@ -762,7 +767,7 @@ function resolveModel(
   if (config.defaultModel) {
     if (config.defaultModel.startsWith("chain-")) {
       const chainName = config.defaultModel.slice("chain-".length);
-      const chain = config.modelChains.find((candidate) => candidate.name === chainName);
+      const chain = findChain(config, chainName);
       if (!chain) {
         throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
       }
@@ -770,7 +775,7 @@ function resolveModel(
       return { type: "chain", chain };
     }
 
-    const configuredDefault = config.models.find((model) => model.name === config.defaultModel);
+    const configuredDefault = findConfiguredModel(config, config.defaultModel);
     if (configuredDefault) {
       return configuredDefault;
     }
@@ -788,9 +793,7 @@ function resolveModel(
 function ensureModelRuntimeReady(
   model: GatewayModelConfig,
 ): asserts model is GatewayModelConfig & { apiKey: string } {
-  if (!model.baseUrl || !model.apiKey) {
-    throw new RouteError(500, `Model \`${model.name}\` is missing runtime configuration.`);
-  }
+  ensureModelRuntimeReadyShared(model, (message) => new RouteError(500, message));
 }
 
 function ensureModelActive(model: GatewayModelConfig): void {
