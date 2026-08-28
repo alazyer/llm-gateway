@@ -9,6 +9,14 @@ export interface ExtensionConfig {
   reconnectInitialDelayMs: number;
   reconnectMaxDelayMs: number;
   logLevel: LogLevel;
+  // Import path config
+  importEnabled: boolean;
+  importGatewayUrl: string;
+  importAuthToken: string;
+  importModelFilter: string[];
+  importDiscoveryIntervalMs: number;
+  importReconnectInitialDelayMs: number;
+  importReconnectMaxDelayMs: number;
 }
 
 const CONFIG_SECTION = "llmGatewayCopilotProxy";
@@ -33,15 +41,27 @@ export function loadExtensionConfig(): ExtensionConfig {
     reconnectInitialDelayMs: readNumber(config, "reconnectInitialDelayMs", 1000),
     reconnectMaxDelayMs: readNumber(config, "reconnectMaxDelayMs", 30000),
     logLevel: normalizeLogLevel(config.get<string>("logLevel", "info")),
+    importEnabled: config.get<boolean>("importEnabled", false),
+    importGatewayUrl: config.get<string>("importGatewayUrl", "").trim(),
+    importAuthToken: config.get<string>("importAuthToken", "").trim(),
+    importModelFilter: config.get<string[]>("importModelFilter", []),
+    importDiscoveryIntervalMs: readNumber(config, "importDiscoveryIntervalMs", 60000),
+    importReconnectInitialDelayMs: readNumber(config, "importReconnectInitialDelayMs", 1000),
+    importReconnectMaxDelayMs: readNumber(config, "importReconnectMaxDelayMs", 30000),
   };
 }
 
 export function isExtensionConfigComplete(config: ExtensionConfig): boolean {
-  return (
+  const exportComplete =
     config.gatewayUrl.length > 0 &&
     config.modelPrefix.length > 0 &&
-    (!config.enableGatewayAuth || config.proxyToken.length > 0)
-  );
+    (!config.enableGatewayAuth || config.proxyToken.length > 0);
+
+  const importComplete =
+    !config.importEnabled ||
+    (config.importGatewayUrl.length > 0 && config.importAuthToken.length > 0);
+
+  return exportComplete && importComplete;
 }
 
 const RECONNECT_REQUIRED_KEYS = new Set([
@@ -49,6 +69,13 @@ const RECONNECT_REQUIRED_KEYS = new Set([
   "proxyToken",
   "enableGatewayAuth",
   "modelPrefix",
+  "importEnabled",
+  "importGatewayUrl",
+  "importAuthToken",
+  "importModelFilter",
+  "importDiscoveryIntervalMs",
+  "importReconnectInitialDelayMs",
+  "importReconnectMaxDelayMs",
 ]);
 
 export function getChangedSettings(
@@ -63,12 +90,28 @@ export function getChangedSettings(
     "reconnectInitialDelayMs",
     "reconnectMaxDelayMs",
     "logLevel",
+    "importEnabled",
+    "importGatewayUrl",
+    "importAuthToken",
+    "importModelFilter",
+    "importDiscoveryIntervalMs",
+    "importReconnectInitialDelayMs",
+    "importReconnectMaxDelayMs",
   ];
 
   const changedKeys: string[] = [];
 
   for (const key of allKeys) {
-    if (oldConfig[key] !== newConfig[key]) {
+    const oldValue = oldConfig[key];
+    const newValue = newConfig[key];
+    if (Array.isArray(oldValue) && Array.isArray(newValue)) {
+      if (
+        oldValue.length !== newValue.length ||
+        oldValue.some((v, i) => v !== newValue[i])
+      ) {
+        changedKeys.push(key);
+      }
+    } else if (oldValue !== newValue) {
       changedKeys.push(key);
     }
   }

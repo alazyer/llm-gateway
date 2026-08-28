@@ -10,12 +10,18 @@ import { CopilotBridge } from "./copilot-bridge.js";
 import { ExtensionLogger } from "./logger.js";
 import { StatusBarController } from "./status-bar.js";
 import { CopilotProxyWebSocketClient } from "./ws-client.js";
+import { GatewayImportProvider, IMPORT_VENDOR } from "./import-provider.js";
+import { ImportDiscoveryManager } from "./import-discovery.js";
+import type { GatewayImportModelInfo } from "./import-provider.js";
 
 interface RuntimeState {
   logger: ExtensionLogger;
   statusBar: StatusBarController;
   client?: CopilotProxyWebSocketClient;
   config?: ExtensionConfig;
+  importProvider?: GatewayImportProvider;
+  importDiscovery?: ImportDiscoveryManager;
+  importProviderDisposable?: vscode.Disposable;
   disposables: vscode.Disposable[];
 }
 
@@ -81,6 +87,8 @@ export function activate(context: vscode.ExtensionContext): void {
 export function deactivate(): void {
   runtime?.logger.info("Extension deactivated.");
   runtime?.client?.disconnect();
+  runtime?.importDiscovery?.stop();
+  runtime?.importProviderDisposable?.dispose();
   for (const disposable of runtime?.disposables ?? []) {
     disposable.dispose();
   }
@@ -106,6 +114,8 @@ function startProxy(logger: ExtensionLogger, statusBar: StatusBarController): vo
       config.gatewayUrl ? undefined : "gatewayUrl",
       config.modelPrefix ? undefined : "modelPrefix",
       !config.enableGatewayAuth || config.proxyToken ? undefined : "proxyToken",
+      !config.importEnabled || config.importGatewayUrl ? undefined : "importGatewayUrl",
+      !config.importEnabled || config.importAuthToken ? undefined : "importAuthToken",
     ].filter((value): value is string => value !== undefined);
     statusBar.setStatus("disconnected");
     logger.warn(
@@ -120,6 +130,10 @@ function startProxy(logger: ExtensionLogger, statusBar: StatusBarController): vo
     return;
   }
 
+  // --- Import path ---
+  startImportPath(config, logger, statusBar);
+
+  // --- Export path ---
   if (runtime.client) {
     logger.info("Replacing existing gateway WebSocket client before reconnecting.");
     runtime.client.disconnect();
@@ -188,4 +202,79 @@ function startProxy(logger: ExtensionLogger, statusBar: StatusBarController): vo
     },
   });
   runtime.client.connect();
+}
+
+function startImportPath(
+  config: ExtensionConfig,
+  logger: ExtensionLogger,
+  statusBar: StatusBarController,
+): void {
+  if (!runtime) {
+    return;
+  }
+
+  // Clean up previous import path resources
+  runtime.importDiscovery?.stop();
+  runtime.importProviderDisposable?.dispose();
+
+  if (!config.importEnabled) {
+    statusBar.setImportStatus("disabled");
+    logger.info("Import path is disabled.");
+    return;
+  }
+
+  if (!config.importAuthToken) {
+    statusBar.setImportStatus("error");
+    vscode.window.showErrorMessage(
+      'LLM Gateway: Reverse-import is enabled but "llmGatewayCopilotProxy.importAuthToken" is not set. ' +
+      "Discovery and registration will not be attempted.",
+    );
+    logger.warn("Import path not started: missing importAuthToken.");
+    return;
+  }
+
+  logger.info(
+    `Import path enabled: gatewayUrl=${config.importGatewayUrl}, discoveryIntervalMs=${config.importDiscoveryIntervalMs}.`,
+  );
+
+  const provider = new GatewayImportProvider({
+    gatewayBaseUrl: config.importGatewayUrl,
+    authToken: config.importAuthToken,
+    logger,
+  });
+  runtime.importProvider = provider;
+
+  runtime.importProviderDisposable = vscode.lm.registerLanguageModelChatProvider(
+    IMPORT_VENDOR,
+    provider,
+  );
+  logger.info(`Registered language model chat provider for vendor "${IMPORT_VENDOR}".`);
+
+  const discoveryManager = new ImportDiscoveryManager({
+    gatewayBaseUrl: config.importGatewayUrl,
+    authToken: config.importAuthToken,
+    exportPrefixes: config.importModelFilter.length > 0 ? config.importModelFilter : [config.modelPrefix],
+    discoveryIntervalMs: config.importDiscoveryIntervalMs,
+    reconnectInitialDelayMs: config.importReconnectInitialDelayMs,
+    reconnectMaxDelayMs: config.importReconnectMaxDelayMs,
+    logger,
+    onChange: (models: GatewayImportModelInfo[]) => {
+      logger.info(`Import model list changed: ${models.length} model(s).`);
+      provider.updateModels(models);
+      statusBar.setImportStatus(models.length > 0 ? "connected" : "disconnected");
+    },
+    onError: (error: Error) => {
+      logger.warn(`Import discovery error: ${error.message}.`);
+      statusBar.setImportStatus("error");
+    },
+  });
+  runtime.importDiscovery = discoveryManager;
+
+  // start() schedules its own bounded-backoff retries on discovery failure.
+  // This catch only covers unexpected errors outside the normal poll path.
+  discoveryManager.start().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn(`Import discovery failed to start: ${message}.`);
+    statusBar.setImportStatus("disconnected");
+  });
 }
