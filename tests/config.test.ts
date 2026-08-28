@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 
 import { describe, expect, it } from "vitest";
 
-import { loadConfig } from "../src/config.js";
+import { loadConfig, loadConfigForRuntime } from "../src/config.js";
 
 describe("loadConfig", () => {
   it("loads a multi-provider YAML catalog and resolves api_key_env references", () => {
@@ -211,5 +211,73 @@ copilot_import_model_filter:
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("loadConfigForRuntime", () => {
+  it("reads copilot_import_enabled from YAML (not stubbed to the disabled default)", () => {
+    // Regression: copilotImport is yaml-only (not DB-backed, no env override).
+    // loadConfigForRuntime previously hardcoded DEFAULT_COPILOT_IMPORT_CONFIG
+    // (enabled: false), so `copilot_import_enabled: true` in gateway.yaml never
+    // reached app.ts route registration and GET /v1/copilot-import/models 404'd.
+    const tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-runtime-"));
+    const configPath = join(tempDir, "gateway.config.yaml");
+
+    writeFileSync(
+      configPath,
+      `copilot_import_enabled: true
+copilot_import_model_filter:
+  include:
+    - glm-*
+  exclude:
+    - copilot-*
+`,
+      "utf8",
+    );
+
+    try {
+      const { config } = loadConfigForRuntime({
+        HOST: "127.0.0.1",
+        PORT: "4000",
+        GATEWAY_CONFIG_PATH: configPath,
+      });
+
+      expect(config.copilotImport).toEqual({
+        enabled: true,
+        modelFilter: {
+          include: ["glm-*"],
+          exclude: ["copilot-*"],
+        },
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the disabled default when no GATEWAY_CONFIG_PATH is set", () => {
+    const { config } = loadConfigForRuntime({
+      HOST: "127.0.0.1",
+      PORT: "4000",
+    });
+
+    expect(config.copilotImport).toEqual({
+      enabled: false,
+      modelFilter: {},
+    });
+  });
+
+  it("deferred model/chain loading to the runtime DB fallback", () => {
+    // Models + chains are DB-authoritative at runtime; loadConfigForRuntime must
+    // leave them empty so applyDatabaseFallbackConfig can populate them, rather
+    // than eagerly loading (and failing on) a model-less YAML catalog.
+    const { config, sourcePresence } = loadConfigForRuntime({
+      HOST: "127.0.0.1",
+      PORT: "4000",
+    });
+
+    expect(config.models).toEqual([]);
+    expect(config.modelChains).toEqual([]);
+    expect(sourcePresence.missingModels).toBe(true);
+    expect(sourcePresence.missingModelChains).toBe(true);
   });
 });

@@ -557,6 +557,17 @@ export function loadConfigForRuntime(
   env: NodeJS.ProcessEnv = process.env,
 ): RuntimeConfigLoadResult {
   const parsed = envSchema.parse(env);
+
+  // `copilotImport` is yaml-only: it is not backed by the gateway_config DB row
+  // (unlike copilotProxy / timeouts, which applyDatabaseFallbackConfig refreshes
+  // from the DB) and has no env override. Read it straight from the YAML source
+  // so `copilot_import_enabled: true` actually reaches app.ts route registration
+  // instead of being silently stubbed to the disabled default.
+  let copilotImport: CopilotImportConfig = DEFAULT_COPILOT_IMPORT_CONFIG;
+  if (parsed.GATEWAY_CONFIG_PATH) {
+    copilotImport = loadYamlConfig(parsed.GATEWAY_CONFIG_PATH, env).copilotImport;
+  }
+
   const config: AppConfig = {
     host: parsed.HOST,
     port: parsed.PORT,
@@ -569,7 +580,7 @@ export function loadConfigForRuntime(
     workspace: { enabled: false },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
     rateLimitRpm: 0,
-    copilotImport: DEFAULT_COPILOT_IMPORT_CONFIG,
+    copilotImport,
     models: [],
     modelChains: [],
   };
