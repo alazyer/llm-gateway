@@ -162,6 +162,44 @@ export { RouteError, GatewayError } from "../errors.js";
 import { RouteError } from "../errors.js";
 
 /**
+ * Create a disconnect `AbortController` for a streaming upstream call, and
+ * return an `arm()` function that wires it to the client-disconnect signal.
+ *
+ * `arm()` MUST be called only after the upstream stream is established (i.e.
+ * after `await client.createCompletionStream(...)` resolves). In Fastify,
+ * `request.raw`'s `'close'` event can fire early — once the request body is
+ * consumed, before the upstream stream is set up. Registering the listener
+ * before the `await` would forward that spurious early `'close'` and abort the
+ * controller before the OpenAI SDK even makes the upstream call; the SDK sees
+ * `signal.aborted === true` at call time and throws `APIUserAbortError`
+ * (mapped to a 502). By deferring `arm()` until the stream exists, only a
+ * genuine mid-stream client disconnect aborts the upstream fetch, and the
+ * in-stream watchdog/consumer in `createSseReadableStream` still observes the
+ * abort via the same controller. This mirrors the per-attempt controller
+ * pattern already used by `executeChainStream`.
+ */
+function createUpstreamDisconnectController(request: FastifyRequest): {
+  controller: AbortController;
+  arm: () => void;
+} {
+  const controller = new AbortController();
+  let armed = false;
+  return {
+    controller,
+    arm: () => {
+      if (armed) {
+        return;
+      }
+      armed = true;
+      // Idempotent: `once` fires at most once, and `abort()` is a no-op after
+      // the first call. On normal stream completion the controller is untouched
+      // (close fires after the stream is already drained).
+      request.raw.once("close", () => controller.abort());
+    },
+  };
+}
+
+/**
  * Intersect a chain's per-member modality lists: a modality is advertised only
  * when every member declares it. `text` is always present (every model accepts
  * text). Preserves the first member's declared order for stable output.
@@ -1414,11 +1452,14 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         );
         // Shared AbortController so a client disconnect aborts the upstream
         // fetch (via the SDK RequestOptions.signal) AND is observed by the
-        // in-stream watchdog / consumer loop. The `'close'` event also fires
-        // on normal completion, but by then the stream is already closed and
-        // `controller.abort()` is an idempotent no-op.
-        const disconnectController = new AbortController();
-        request.raw.once("close", () => disconnectController.abort());
+        // in-stream watchdog / consumer loop. The disconnect listener is armed
+        // only AFTER the upstream stream is established (see
+        // `createUpstreamDisconnectController`): arming before the `await`
+        // forwards Fastify's spurious early `request.raw` 'close' (fired once
+        // the request body is consumed) and aborts the SDK call before it
+        // starts — surfacing as `APIUserAbortError` → 502.
+        const { controller: disconnectController, arm: armDisconnect } =
+          createUpstreamDisconnectController(request);
         const upstreamStream = await client.createCompletionStream(
           upstreamRequest,
           request.id,
@@ -1428,6 +1469,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             abortController: disconnectController,
           },
         );
+        armDisconnect();
 
         setSseHeaders(reply.code(200))
           .header("cache-control", "no-cache, no-transform")
@@ -1644,10 +1686,15 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           "Proxying streaming Anthropic request upstream.",
         );
 
-        // Shared across the streaming attempt and the 406-fallback non-stream
-        // call so a client disconnect during either aborts the upstream fetch.
-        const disconnectController = new AbortController();
-        request.raw.once("close", () => disconnectController.abort());
+        // AbortController shared across the streaming attempt (and available
+        // to the 406-fallback path). The disconnect listener is armed only
+        // AFTER the upstream stream is established: arming before the `await`
+        // forwards Fastify's spurious early `request.raw` 'close' (fired once
+        // the request body is consumed) and aborts the SDK call before it
+        // starts — `APIUserAbortError` → 502. See
+        // `createUpstreamDisconnectController`.
+        const { controller: disconnectController, arm: armDisconnect } =
+          createUpstreamDisconnectController(request);
         try {
           const upstreamStream = await client.createCompletionStream(
             upstreamRequest,
@@ -1658,6 +1705,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
               abortController: disconnectController,
             },
           );
+          armDisconnect();
 
           setSseHeaders(reply.code(200))
             .header("cache-control", "no-cache, no-transform")
@@ -1865,8 +1913,12 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
           "Proxying streaming chat completions request upstream.",
         );
-        const disconnectController = new AbortController();
-        request.raw.once("close", () => disconnectController.abort());
+        // Disconnect listener armed after the upstream stream is established —
+        // see `createUpstreamDisconnectController`. Arming before the `await`
+        // forwards Fastify's spurious early `request.raw` 'close' and aborts
+        // the SDK call before it starts (`APIUserAbortError` → 502).
+        const { controller: disconnectController, arm: armDisconnect } =
+          createUpstreamDisconnectController(request);
         const upstreamStream = await client.createCompletionStream(
           upstreamRequest,
           request.id,
@@ -1876,6 +1928,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             abortController: disconnectController,
           },
         );
+        armDisconnect();
 
         setSseHeaders(reply.code(200))
           .header("cache-control", "no-cache, no-transform")
