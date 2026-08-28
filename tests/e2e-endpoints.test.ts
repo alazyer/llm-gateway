@@ -51,11 +51,14 @@ const ENDPOINTS: ReadonlyArray<EndpointSpec> = [
   },
   {
     endpoint: "/v1/messages",
+    // max_tokens kept low (128) so the longer "List all files" prompt returns
+    // faster and the live suite is less latency-sensitive. The Anthropic-style
+    // shape requires max_tokens, but the gateway only forwards it upstream.
     buildBody: (prompt) =>
       JSON.stringify({
         model: MODEL,
         messages: [{ role: "user", content: prompt }],
-        max_tokens: 512,
+        max_tokens: 128,
         stream: false,
       }),
     contentMarker: /stop_reason|content/,
@@ -81,15 +84,24 @@ async function post(endpoint: string, body: string): Promise<Response> {
 }
 
 describe.each(ENDPOINTS)("e2e $endpoint", ({ endpoint, buildBody, contentMarker }) => {
-  itLive.each(PROMPTS)("responds 200 with content for prompt: %s", async (prompt) => {
-    const response = await post(endpoint, buildBody(prompt));
+  itLive.each(PROMPTS)(
+    "responds 200 with content for prompt: %s",
+    { timeout: 60_000 },
+    async (prompt) => {
+      // Live LLM latency for the longer "List all files" prompt lands at ~4s,
+      // uncomfortably close to vitest's default 5000ms per-test budget. Raise
+      // the per-test timeout well above observed latency (and under the 120s
+      // fetch AbortSignal ceiling in post()) so a slow upstream draw doesn't
+      // abort a healthy request. See COM-434 verifier finding.
+      const response = await post(endpoint, buildBody(prompt));
 
-    expect(response.status, `expected 200 for ${endpoint} prompt=${prompt}`).toBe(200);
+      expect(response.status, `expected 200 for ${endpoint} prompt=${prompt}`).toBe(200);
 
-    const text = await response.text();
-    expect(
-      text.length > 0 && contentMarker.test(text),
-      `empty or marker-less body for ${endpoint} prompt=${prompt}: ${text.slice(0, 200)}`,
-    ).toBe(true);
-  });
+      const text = await response.text();
+      expect(
+        text.length > 0 && contentMarker.test(text),
+        `empty or marker-less body for ${endpoint} prompt=${prompt}: ${text.slice(0, 200)}`,
+      ).toBe(true);
+    },
+  );
 });
