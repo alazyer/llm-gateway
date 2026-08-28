@@ -402,6 +402,9 @@ export class CopilotProxyConnectionRegistry {
         status_reason: "Copilot proxy registered",
         status_changed_at: now,
         capabilities_json: JSON.stringify(model.capabilities),
+        // Copilot proxy registrations do not carry a context window today; NULL
+        // means "unknown" and the field is omitted from import discovery.
+        max_input_tokens: null,
         updated_at: now,
       };
 

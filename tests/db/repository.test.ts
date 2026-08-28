@@ -52,6 +52,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     output_modalities: overrides.output_modalities ?? "text",
     unknown_field_mode: overrides.unknown_field_mode ?? "warn",
     unknown_field_window_requests: overrides.unknown_field_window_requests ?? 100,
+    max_input_tokens: overrides.max_input_tokens ?? null,
     source: overrides.source ?? null,
     source_prefix: overrides.source_prefix ?? null,
     connection_id: overrides.connection_id ?? null,

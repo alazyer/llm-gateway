@@ -93,6 +93,7 @@ export function seedFromConfig(config: AppConfig): void {
         status_reason: "Seeded from gateway.config.yaml",
         status_changed_at: now,
         capabilities_json: null,
+        max_input_tokens: model.maxInputTokens,
         updated_at: now,
       };
       insertModel(row);

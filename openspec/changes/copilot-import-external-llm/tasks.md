@@ -55,3 +55,17 @@
 - [x] 9.1 Run `pnpm test` across all packages and verify no regressions in existing export-path tests
 - [x] 9.2 Run `pnpm run typecheck` across all packages and verify no type errors
 - [x] 9.3 Run `openspec validate copilot-import-external-llm` and verify the change passes validation
+
+## 10. Context Window Data Source
+
+Tasks 1.1 and 3.1 declared `max_input_tokens` on the shared type and discovery
+shape, but the gateway never populated it — no per-model field existed, so every
+imported model silently fell back to the extension's hardcoded 8192. This section
+wires the data source end-to-end.
+
+- [x] 10.1 Add a nullable `max_input_tokens` column to the `models` table (migration 008) and register it in `src/db/migrations/all.ts`
+- [x] 10.2 Add `maxInputTokens: number | null` to `GatewayModelConfig` (`src/config.ts`) and `max_input_tokens` to `ModelRow` (`src/db/types.ts`)
+- [x] 10.3 Accept `max_input_tokens` in the YAML model schema and map it through `normalizeModelEntry`; verify a config test confirms it flows into `GatewayModelConfig` (null when omitted)
+- [x] 10.4 Persist `max_input_tokens` through `insertModel`, the admin create/update schemas and handlers, `seedFromConfig`, and `mapDbModelToGatewayModel`; surface it in `AdminModelDetail`
+- [x] 10.5 Populate `max_input_tokens` in `toImportModel` (`src/copilot-import/routes.ts`) only when known (omit when null); verify a discovery test asserts the field is present when set and absent when null
+- [x] 10.6 Verify the full round-trip live: `PUT /admin/models/:name {max_input_tokens}` → `GET /v1/copilot-import/models` emits it for that model and omits it for others

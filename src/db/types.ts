@@ -29,6 +29,8 @@ export interface ModelRow {
   status_reason: string | null;
   status_changed_at: number | null;
   capabilities_json: string | null;
+  /** Maximum input context window in tokens, or NULL when unknown. */
+  max_input_tokens: number | null;
   updated_at: number;
 }
 

@@ -142,6 +142,43 @@ outputModalities: ["text"],
     }
   });
 
+  it("reads max_input_tokens from the YAML catalog (null when omitted)", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-config-"));
+    const configPath = join(tempDir, "gateway.config.yaml");
+
+    writeFileSync(
+      configPath,
+      `models:
+  - name: glm-5.1
+    base_url: https://provider-a.example/v1
+    api_key_env: GLM_API_KEY
+    owned_by: zhipu
+    max_input_tokens: 131072
+  - name: gpt-5
+    base_url: https://provider-b.example/v1
+    api_key_env: GPT_API_KEY
+    owned_by: custom-provider
+`,
+      "utf8",
+    );
+
+    try {
+      const config = loadConfig({
+        HOST: "127.0.0.1",
+        PORT: "4000",
+        GATEWAY_CONFIG_PATH: configPath,
+        GLM_API_KEY: "api-key-a",
+        GPT_API_KEY: "api-key-b",
+      });
+
+      expect(config.models[0]?.maxInputTokens).toBe(131_072);
+      // Omitted in YAML → null (unknown), not a fake default.
+      expect(config.models[1]?.maxInputTokens).toBeNull();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("defaults copilot_import_enabled to false and model_filter to empty", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-config-"));
     const configPath = join(tempDir, "gateway.config.yaml");

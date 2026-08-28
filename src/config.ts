@@ -33,6 +33,7 @@ const yamlModelSchema = z
     output_modalities: z.array(z.enum(["text", "image"])).default(["text"]),
     unknown_field_mode: z.enum(["warn", "enforce"]).default("warn"),
     unknown_field_window_requests: z.coerce.number().int().positive().default(100),
+    max_input_tokens: z.coerce.number().int().positive().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.api_key) {
@@ -224,6 +225,11 @@ export interface GatewayModelConfig {
   outputModalities: OutputModality[];
   unknownFieldMode: "warn" | "enforce";
   unknownFieldWindowRequests: number;
+  /**
+   * Maximum input context window in tokens, or null when unknown. Surfaced to
+   * the reverse-import discovery endpoint as `max_input_tokens` when known.
+   */
+  maxInputTokens: number | null;
   status: "active" | "inactive";
   statusReason: string | null;
   statusChangedAt: number | null;
@@ -335,6 +341,7 @@ function normalizeModelEntry(
     outputModalities: normalizeModalities(value.output_modalities, OUTPUT_MODALITY_VALUES),
     unknownFieldMode: value.unknown_field_mode,
     unknownFieldWindowRequests: value.unknown_field_window_requests,
+    maxInputTokens: value.max_input_tokens ?? null,
     status: "active",
     statusReason: "Configured from gateway config.",
     statusChangedAt: getCurrentTimestamp(),

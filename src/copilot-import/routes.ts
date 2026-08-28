@@ -58,6 +58,11 @@ function toImportModel(model: GatewayModelConfig): CopilotImportModel {
     supports_tools: model.supportsTools,
     input_modalities: model.inputModalities,
   };
+  // Only surface the context window when actually known; omitting it lets the
+  // extension apply its own default (spec: "max input tokens where available").
+  if (model.maxInputTokens !== null && model.maxInputTokens !== undefined) {
+    result.max_input_tokens = model.maxInputTokens;
+  }
   return result;
 }
 

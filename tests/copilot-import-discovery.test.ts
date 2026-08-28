@@ -18,6 +18,7 @@ function makeModel(overrides: Partial<GatewayModelConfig> = {}): GatewayModelCon
     outputModalities: ["text"],
     unknownFieldMode: "warn",
     unknownFieldWindowRequests: 100,
+    maxInputTokens: null,
     status: "active",
     statusReason: "Loaded from config",
     statusChangedAt: 1_718_000_000,
@@ -230,6 +231,56 @@ describe("GET /v1/copilot-import/models", () => {
       });
 
       expect(response.statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("surfaces max_input_tokens when a model declares a context window", async () => {
+    const model = makeModel({ name: "glm-5.1", maxInputTokens: 131_072 });
+    const config = makeConfig([model], {
+      copilotImport: { enabled: true, modelFilter: {} },
+      gatewayAuthToken: "secret",
+    });
+
+    const app = createApp({ config, fetchFn: vi.fn() as typeof fetch });
+
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/copilot-import/models",
+        headers: { authorization: "Bearer secret" },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const data = response.json();
+      expect(data.models[0]).toMatchObject({ id: "glm-5.1", max_input_tokens: 131_072 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("omits max_input_tokens when the context window is unknown", async () => {
+    // null = "where available" is not satisfied; the extension applies its own default.
+    const model = makeModel({ name: "glm-5.1", maxInputTokens: null });
+    const config = makeConfig([model], {
+      copilotImport: { enabled: true, modelFilter: {} },
+      gatewayAuthToken: "secret",
+    });
+
+    const app = createApp({ config, fetchFn: vi.fn() as typeof fetch });
+
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/copilot-import/models",
+        headers: { authorization: "Bearer secret" },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const data = response.json();
+      expect(data.models[0].id).toBe("glm-5.1");
+      expect(data.models[0]).not.toHaveProperty("max_input_tokens");
     } finally {
       await app.close();
     }

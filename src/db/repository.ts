@@ -80,12 +80,12 @@ export function insertModel(model: ModelRow): void {
        name, upstream_model, base_url, api_key_env, owned_by, created,
        supports_tools, supports_streaming, input_modalities, output_modalities, unknown_field_mode,
        unknown_field_window_requests, source, source_prefix, connection_id,
-       status, status_reason, status_changed_at, capabilities_json, updated_at
+       status, status_reason, status_changed_at, capabilities_json, max_input_tokens, updated_at
      ) VALUES (
        ?, ?, ?, ?, ?, ?,
        ?, ?, ?, ?, ?,
        ?, ?, ?, ?,
-       ?, ?, ?, ?, ?
+       ?, ?, ?, ?, ?, ?
      )`,
   ).run(
     model.name,
@@ -107,6 +107,9 @@ export function insertModel(model: ModelRow): void {
     model.status_reason,
     model.status_changed_at,
     model.capabilities_json,
+    // Coerce undefined → null; node:sqlite rejects undefined but accepts null,
+    // and the column is nullable (NULL = "context window unknown").
+    model.max_input_tokens ?? null,
     model.updated_at,
   );
 }
@@ -413,6 +416,7 @@ export function updateModel(
     "status_reason",
     "status_changed_at",
     "capabilities_json",
+    "max_input_tokens",
     "updated_at",
   ];
 

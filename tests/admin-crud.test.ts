@@ -195,6 +195,52 @@ describe("POST /admin/models", () => {
     }
   });
 
+  it("persists max_input_tokens through create and update", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      // Create with a declared context window.
+      const created = await app.inject({
+        method: "POST",
+        url: "/admin/models",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "ctx-model",
+          upstream_model: "ctx-model-v1",
+          base_url: "https://ctx.example.com",
+          api_key_env: "CTX_KEY",
+          max_input_tokens: 200_000,
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.json().model.max_input_tokens).toBe(200_000);
+      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(200_000);
+
+      // Update to a different window.
+      const updated = await app.inject({
+        method: "PUT",
+        url: "/admin/models/ctx-model",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: { max_input_tokens: 64_000 },
+      });
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json().model.max_input_tokens).toBe(64_000);
+      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(64_000);
+
+      // Clear it back to unknown (null).
+      const cleared = await app.inject({
+        method: "PUT",
+        url: "/admin/models/ctx-model",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: { max_input_tokens: null },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().model.max_input_tokens).toBeNull();
+      expect(getModelByName("ctx-model")!.max_input_tokens).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
   it("returns 400 when required fields are missing", async () => {
     const app = createApp({ config: baseConfig() });
     try {
