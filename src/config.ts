@@ -87,6 +87,11 @@ const yamlGatewaySchema = z.object({
   copilot_proxy_allowed_prefixes: z.array(z.string().trim().min(1)).default(["copilot-"]),
   copilot_proxy_max_tokens: z.coerce.number().int().positive().default(10_000),
   rate_limit_rpm: z.coerce.number().int().nonnegative().default(0),
+  copilot_import_enabled: z.boolean().default(false),
+  copilot_import_model_filter: z.object({
+    include: z.array(z.string().trim().min(1)).optional(),
+    exclude: z.array(z.string().trim().min(1)).optional(),
+  }).default({}),
   models: z.array(yamlModelSchema).min(1).optional(),
   model_chains: z.array(yamlModelChainSchema).optional(),
 });
@@ -244,6 +249,7 @@ export interface AppConfig {
   workspace: WorkspaceConfig;
   copilotProxy?: CopilotProxyConfig;
   rateLimitRpm: number;
+  copilotImport?: CopilotImportConfig;
   models: GatewayModelConfig[];
   modelChains: ModelChainConfig[];
 }
@@ -257,6 +263,16 @@ export interface CopilotProxyConfig {
   maxInflightPerConnection: number;
   allowedPrefixes: string[];
   maxTokens: number;
+}
+
+export interface CopilotImportModelFilter {
+  include?: string[];
+  exclude?: string[];
+}
+
+export interface CopilotImportConfig {
+  enabled: boolean;
+  modelFilter: CopilotImportModelFilter;
 }
 
 export interface ConfigSourcePresence {
@@ -273,6 +289,11 @@ export const DEFAULT_COPILOT_PROXY_CONFIG: CopilotProxyConfig = {
   maxInflightPerConnection: 4,
   allowedPrefixes: ["copilot-"],
   maxTokens: 10_000,
+};
+
+export const DEFAULT_COPILOT_IMPORT_CONFIG: CopilotImportConfig = {
+  enabled: false,
+  modelFilter: {},
 };
 
 type YamlModelConfig = z.infer<typeof yamlModelSchema>;
@@ -423,7 +444,7 @@ function normalizeModelChains(
 function loadYamlConfig(
   configPath: string,
   env: NodeJS.ProcessEnv,
-): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; sourcePresence: ConfigSourcePresence } {
+): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolve(configPath), "utf8");
@@ -473,7 +494,7 @@ function loadYamlConfig(
       );
   const defaultModel = parsed.default_model;
 
-  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; sourcePresence: ConfigSourcePresence } = {
+  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
     models,
     modelChains,
     requestTimeoutMs: parsed.request_timeout_ms,
@@ -494,6 +515,13 @@ function loadYamlConfig(
       maxTokens: parsed.copilot_proxy_max_tokens,
     },
     rateLimitRpm: parsed.rate_limit_rpm,
+    copilotImport: {
+      enabled: parsed.copilot_import_enabled,
+      modelFilter: {
+        ...(parsed.copilot_import_model_filter.include ? { include: parsed.copilot_import_model_filter.include } : {}),
+        ...(parsed.copilot_import_model_filter.exclude ? { exclude: parsed.copilot_import_model_filter.exclude } : {}),
+      },
+    },
     sourcePresence,
   };
 
@@ -541,6 +569,7 @@ export function loadConfigForRuntime(
     workspace: { enabled: false },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
     rateLimitRpm: 0,
+    copilotImport: DEFAULT_COPILOT_IMPORT_CONFIG,
     models: [],
     modelChains: [],
   };
@@ -588,6 +617,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     workspace: configSource.workspace,
     copilotProxy: configSource.copilotProxy,
     rateLimitRpm: configSource.rateLimitRpm,
+    copilotImport: configSource.copilotImport,
     models: configSource.models,
     modelChains: configSource.modelChains,
   };

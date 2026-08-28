@@ -226,3 +226,33 @@ export type CopilotProxyExtensionMessage =
 export type CopilotProxyMessage =
   | CopilotProxyGatewayMessage
   | CopilotProxyExtensionMessage;
+
+// ============================================================================
+// Copilot Import Types (reverse-import path: gateway → VS Code Copilot Chat)
+// ============================================================================
+
+/**
+ * Model metadata returned by the gateway's import discovery endpoint.
+ * Used by the VS Code extension to register gateway models as VS Code language models.
+ */
+export interface CopilotImportModel {
+  /** Model ID as known to the gateway */
+  id: string;
+  /** Human-readable model name */
+  name: string;
+  /** Whether the model supports streaming responses */
+  supports_streaming: boolean;
+  /** Whether the model supports tool calls */
+  supports_tools: boolean;
+  /** Maximum input context tokens, if known */
+  max_input_tokens?: number;
+  /** Supported input modalities */
+  input_modalities: ("text" | "image" | "audio" | "video")[];
+}
+
+/**
+ * Response shape for GET /v1/copilot-import/models discovery endpoint.
+ */
+export interface CopilotImportDiscoveryResponse {
+  models: CopilotImportModel[];
+}

@@ -23,6 +23,7 @@ import { registerWorkspaceAuth } from "./workspace/auth.js";
 import { registerUsageTracking } from "./workspace/usage.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { aiChatRoutes } from "./routes/ai-chat.js";
+import { copilotImportRoutes } from "./copilot-import/routes.js";
 
 export interface CreateAppOptions {
   config: AppConfig;
@@ -352,6 +353,14 @@ export function createApp(options: CreateAppOptions) {
   };
   void app.register(aiChatRoutes, aiChatRouteOptions);
   void app.register(adminRoutes, { config });
+
+  if (config.copilotImport?.enabled) {
+    void app.register(copilotImportRoutes, {
+      config,
+      copilotProxyRegistry,
+      allowedPrefixes: copilotProxyConfig.allowedPrefixes,
+    });
+  }
 
   if (config.workspace.enabled) {
     void app.register(adminWorkspacesRoutes, {

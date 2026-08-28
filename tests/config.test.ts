@@ -141,4 +141,75 @@ outputModalities: ["text"],
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("defaults copilot_import_enabled to false and model_filter to empty", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-config-"));
+    const configPath = join(tempDir, "gateway.config.yaml");
+
+    writeFileSync(
+      configPath,
+      `models:
+  - name: glm-5.1
+    base_url: https://provider-a.example/v1
+    api_key_env: GLM_API_KEY
+`,
+      "utf8",
+    );
+
+    try {
+      const config = loadConfig({
+        HOST: "127.0.0.1",
+        PORT: "4000",
+        GATEWAY_CONFIG_PATH: configPath,
+        GLM_API_KEY: "api-key-a",
+      });
+
+      expect(config.copilotImport).toEqual({
+        enabled: false,
+        modelFilter: {},
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads copilot_import_enabled and model_filter from YAML", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-config-"));
+    const configPath = join(tempDir, "gateway.config.yaml");
+
+    writeFileSync(
+      configPath,
+      `models:
+  - name: glm-5.1
+    base_url: https://provider-a.example/v1
+    api_key_env: GLM_API_KEY
+copilot_import_enabled: true
+copilot_import_model_filter:
+  include:
+    - glm-5.1
+  exclude:
+    - copilot-*
+`,
+      "utf8",
+    );
+
+    try {
+      const config = loadConfig({
+        HOST: "127.0.0.1",
+        PORT: "4000",
+        GATEWAY_CONFIG_PATH: configPath,
+        GLM_API_KEY: "api-key-a",
+      });
+
+      expect(config.copilotImport).toEqual({
+        enabled: true,
+        modelFilter: {
+          include: ["glm-5.1"],
+          exclude: ["copilot-*"],
+        },
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
