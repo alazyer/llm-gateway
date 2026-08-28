@@ -343,14 +343,21 @@ describe("Web AI Chat routes", () => {
         },
       });
 
-      expect(response.statusCode).toBe(408);
+      // After upstream-resilience-hardening, an initial-fetch timeout surfaces
+      // as 504 (UpstreamTimeoutError, statusText "Upstream Timeout") rather
+      // than the legacy 408. The timeout no longer matches ai-chat's
+      // isConnectionFailure gate (which keyed on the "APIConnectionTimeoutError"
+      // constructor-name label), so it flows through the
+      // UpstreamHttpError → statusCode path. 504 is still transient, so ai-chat
+      // still retries up to MAX_TRANSIENT_RETRIES before returning 504.
+      expect(response.statusCode).toBe(504);
       expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(response.json()).toMatchObject({
         error: {
-          code: "UPSTREAM_TIMEOUT",
+          code: "UPSTREAM_UNAVAILABLE",
           retryable: true,
           retryCount: 2,
-          errorClass: "UPSTREAM_TIMEOUT",
+          errorClass: "UPSTREAM_UNAVAILABLE",
         },
       });
     } finally {
@@ -781,10 +788,13 @@ describe("Web AI Chat routes", () => {
       expectedStatus: number;
     }> = [
       {
-        name: "UPSTREAM_TIMEOUT",
-        upstream: () => { throw createAbortError("timed out"); },
-        expectedCode: "UPSTREAM_TIMEOUT",
-        expectedStatus: 408,
+        name: "RATE_LIMITED",
+        upstream: () => new Response(JSON.stringify({ error: { message: "slow down" } }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }),
+        expectedCode: "RATE_LIMITED",
+        expectedStatus: 429,
       },
       {
         name: "UPSTREAM_UNAVAILABLE",

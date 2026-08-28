@@ -209,4 +209,133 @@ describe("Copilot proxy auth", () => {
     expect(extractProxyTokenFromUrl("/ws/copilot-proxy")).toBeUndefined();
     expect(extractProxyTokenFromUrl("/ws/copilot-proxy?token=")).toBeUndefined();
   });
+
+  describe("token cap (maxTokens)", () => {
+    it("issues until the cap is reached, then returns undefined", () => {
+      const store = new CopilotProxyTokenStore({ tokenTtlSeconds: 60, maxTokens: 2 });
+      const now = new Date("2026-06-26T00:00:00.000Z");
+
+      const first = store.issueToken(now);
+      const second = store.issueToken(now);
+      const third = store.issueToken(now);
+
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+      expect(third).toBeUndefined();
+    });
+
+    it("defaults to a 10,000 cap when maxTokens is not provided", () => {
+      const store = new CopilotProxyTokenStore({ tokenTtlSeconds: 60 });
+      const now = new Date("2026-06-26T00:00:00.000Z");
+
+      // Issue 10,000 tokens — the 10,001st must be undefined.
+      let last;
+      for (let i = 0; i < 10_000; i++) {
+        last = store.issueToken(now);
+        if (!last) {
+          throw new Error(`issuance failed prematurely at index ${i}`);
+        }
+      }
+      expect(store.issueToken(now)).toBeUndefined();
+    });
+
+    it("reclaims expired tokens before the cap check, freeing a slot", () => {
+      const store = new CopilotProxyStoreWithCap();
+      const issuedAt = new Date("2026-06-26T00:00:00.000Z");
+      // ttl is 1s; cap is 2. Fill the store at t0.
+      expect(store.issueToken(issuedAt)).toBeDefined();
+      expect(store.issueToken(issuedAt)).toBeDefined();
+      expect(store.issueToken(issuedAt)).toBeUndefined(); // at cap
+
+      // Advance past TTL: pruneExpired runs first in issueToken, freeing both.
+      const later = new Date("2026-06-26T00:00:02.000Z");
+      const afterExpiry = store.issueToken(later);
+      expect(afterExpiry).toBeDefined();
+    });
+  });
+
+  it("returns 429 with Retry-After: 1 when the proxy-token cap is reached", async () => {
+    const app = createApp({
+      config: {
+        ...baseConfig,
+        gatewayAuthToken: "gateway-token",
+        copilotProxy: {
+          ...baseConfig.copilotProxy!,
+          maxTokens: 1,
+        },
+      },
+    });
+
+    try {
+      // First issuance succeeds (201).
+      const first = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: { "x-api-key": "gateway-token" },
+      });
+      expect(first.statusCode).toBe(201);
+
+      // Second issuance is at cap → 429 + Retry-After: 1.
+      const second = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: { "x-api-key": "gateway-token" },
+      });
+      expect(second.statusCode).toBe(429);
+      expect(second.headers["retry-after"]).toBe("1");
+      expect(second.json()).toEqual({
+        error: {
+          message: "Proxy token cap reached.",
+          type: "rate_limit_error",
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("honors a custom maxTokens from the copilot proxy config", async () => {
+    // Custom cap of 2 — third request must be 429.
+    const app = createApp({
+      config: {
+        ...baseConfig,
+        gatewayAuthToken: "gateway-token",
+        copilotProxy: {
+          ...baseConfig.copilotProxy!,
+          maxTokens: 2,
+        },
+      },
+    });
+
+    try {
+      const r1 = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: { "x-api-key": "gateway-token" },
+      });
+      const r2 = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: { "x-api-key": "gateway-token" },
+      });
+      const r3 = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: { "x-api-key": "gateway-token" },
+      });
+      expect(r1.statusCode).toBe(201);
+      expect(r2.statusCode).toBe(201);
+      expect(r3.statusCode).toBe(429);
+      expect(r3.headers["retry-after"]).toBe("1");
+    } finally {
+      await app.close();
+    }
+  });
 });
+
+// Small helper subclass to give the "expired frees a slot" test a readable name.
+class CopilotProxyStoreWithCap extends CopilotProxyTokenStore {
+  public constructor() {
+    super({ tokenTtlSeconds: 1, maxTokens: 2 });
+  }
+}

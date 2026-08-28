@@ -491,10 +491,21 @@ describe("Chat session lifecycle — ownership / auth (6.5)", () => {
       expect(found).toBeDefined();
       expect(found?.archived).toBe(false);
 
-      // Each denied action recorded an audit event with `denied` outcome.
-      expect(auditEventsFor(sessionId, "archive").every((a) => a.outcome === "denied")).toBe(true);
-      expect(auditEventsFor(sessionId, "clear").every((a) => a.outcome === "denied")).toBe(true);
-      expect(auditEventsFor(sessionId, "delete").every((a) => a.outcome === "denied")).toBe(true);
+      // Each denied action recorded an audit event with `denied` outcome. These
+      // assertions are non-vacuous: they require a row to exist (an empty result
+      // would fail), guarding against the bug where the PATCH ownership-failure
+      // path recorded `action: "rename"` instead of the intended `archive`.
+      const archiveDenied = auditEventsFor(sessionId, "archive").filter((a) => a.outcome === "denied");
+      expect(archiveDenied).toHaveLength(1);
+      expect(archiveDenied[0]?.actor).toBe("intruder-b");
+      const clearDenied = auditEventsFor(sessionId, "clear").filter((a) => a.outcome === "denied");
+      expect(clearDenied).toHaveLength(1);
+      expect(clearDenied[0]?.actor).toBe("intruder-b");
+      const deleteDenied = auditEventsFor(sessionId, "delete").filter((a) => a.outcome === "denied");
+      expect(deleteDenied).toHaveLength(1);
+      expect(deleteDenied[0]?.actor).toBe("intruder-b");
+      // The archive attempt did NOT record a spurious denied `rename`.
+      expect(auditEventsFor(sessionId, "rename")).toEqual([]);
     } finally {
       await app.close();
     }
@@ -568,6 +579,20 @@ describe("Chat session lifecycle — ownership / auth (6.5)", () => {
       });
       const body = list.json() as { data: Array<{ sessionId: string }> };
       expect(body.data.find((s) => s.sessionId === sessionId)).toBeDefined();
+
+      // Each unauthenticated lifecycle request recorded a denied audit event
+      // with an anonymous actor — not silently dropped. Queried directly by
+      // actor (the rows use session_id 'unknown', so they are not reachable via
+      // auditEventsFor(sessionId)). Non-vacuous: each action's row must exist.
+      const anonymousRows = getDatabase().prepare(
+        `SELECT action, outcome, actor, session_id
+         FROM ai_chat_audit_events WHERE actor = 'anonymous' ORDER BY timestamp ASC`,
+      ).all() as Array<{ action: string; outcome: string; actor: string; session_id: string }>;
+      const deny = (action: string) =>
+        expect(anonymousRows.find((r) => r.action === action && r.outcome === "denied" && r.session_id === "unknown")).toBeDefined();
+      deny("archive");
+      deny("delete");
+      deny("clear");
     } finally {
       await app.close();
     }

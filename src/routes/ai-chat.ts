@@ -9,9 +9,15 @@ import {
   ChatCompletionsClient,
   UpstreamHttpError,
   type ChatCompletionsTransport,
+  type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
+import { setSseHeaders } from "../shared.js";
+import {
+  filterActiveModels,
+  ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+} from "./model-resolution.js";
 
 import {
   archiveAiChatSession,
@@ -463,7 +469,7 @@ function resolveModel(
   // A model is routable unless it is explicitly inactive. (The production
   // loader defaults to "active"; unnormalized configs/tests may omit the field,
   // so we exclude only explicit "inactive" rather than require "active".)
-  const activeModels = config.models.filter((model) => model.status !== "inactive");
+  const activeModels = filterActiveModels(config);
   if (activeModels.length === 0) {
     throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", "No chat model is configured.");
   }
@@ -617,6 +623,8 @@ async function callChatCompletionsWithRetry(
   payload: Record<string, unknown>,
   model: GatewayModelConfig,
   client: ChatCompletionsTransport,
+  requestTimeoutMs: number,
+  disconnectSignal?: AbortSignal,
 ): Promise<UpstreamCallResult> {
   let lastStatusCode = 502;
   let lastBody = "";
@@ -630,10 +638,18 @@ async function callChatCompletionsWithRetry(
   } as ChatCompletionRequest;
   const isStream = payload.stream === true;
 
+  // Per-call options: the gateway timeout always applies; the disconnect
+  // signal is forwarded only when provided (so a buffered ai-chat call can
+  // abort the upstream fetch on client disconnect).
+  const perCallOptions: PerRequestOptions = { timeoutMs: requestTimeoutMs };
+  if (disconnectSignal) {
+    perCallOptions.signal = disconnectSignal;
+  }
+
   for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
     try {
       if (isStream) {
-        const stream = await client.createCompletionStream(upstreamRequest);
+        const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
         const body = await drainSseStream(stream);
         lastStatusCode = 200;
         lastBody = body;
@@ -647,7 +663,7 @@ async function callChatCompletionsWithRetry(
         };
       }
 
-      const response = await client.createCompletion(upstreamRequest);
+      const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
       const body = JSON.stringify(response);
       lastStatusCode = 200;
       lastBody = body;
@@ -834,9 +850,10 @@ function sendRouteError(reply: FastifyReply, error: AiChatRouteError, requestId:
 function ensureModelRuntimeReady(
   model: GatewayModelConfig,
 ): asserts model is GatewayModelConfig & { apiKey: string } {
-  if (!model.baseUrl || !model.apiKey) {
-    throw new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", `Model \`${model.name}\` is missing runtime configuration.`);
-  }
+  ensureModelRuntimeReadyShared(
+    model,
+    (message) => new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", message),
+  );
 }
 
 export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app, options) => {
@@ -1035,10 +1052,16 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const requestStartedAt = nowMillis();
       let upstream;
       try {
+        // Abort the upstream fetch if the client disconnects while the gateway
+        // is buffering the response (ai-chat drains the full stream before
+        // replying, so a disconnect here would otherwise waste provider
+        // tokens until the provider itself closes).
+        const disconnectController = new AbortController();
+        request.raw.once("close", () => disconnectController.abort());
         upstream = await callChatCompletionsWithRetry(request, {
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-        }, routedModel.model, getClient(routedModel.model));
+        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
           writeAuditEvent(request, {
@@ -1186,10 +1209,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestStartedAt = nowMillis();
     let upstream;
     try {
+      const disconnectController = new AbortController();
+      request.raw.once("close", () => disconnectController.abort());
       upstream = await callChatCompletionsWithRetry(request, {
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-      }, routedModel.model, getClient(routedModel.model));
+      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         upstream = {
@@ -1281,9 +1306,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         streamInterrupted: streamResult.deltas.length > 0,
       });
 
-      reply
-        .code(200)
-        .type("text/event-stream; charset=utf-8")
+      setSseHeaders(reply.code(200))
         .header("cache-control", "no-cache, no-transform")
         .header("connection", "keep-alive");
 
@@ -1349,9 +1372,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       streamInterrupted: false,
     });
 
-    reply
-      .code(200)
-      .type("text/event-stream; charset=utf-8")
+    setSseHeaders(reply.code(200))
       .header("cache-control", "no-cache, no-transform")
       .header("connection", "keep-alive");
 
@@ -1434,7 +1455,28 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No session or
+      // message state changes. The action reflects the caller's intent (archive
+      // / unarchive when an `archived` field is present, else rename) inferred
+      // from the raw body — full validation happens after auth, but the audit
+      // records what the caller was trying to do.
+      const body = request.body as Record<string, unknown> | null;
+      const intendedAction: "archive" | "unarchive" | "rename" =
+        body && typeof body.archived === "boolean"
+          ? body.archived ? "archive" : "unarchive"
+          : "rename";
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: intendedAction,
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };
@@ -1443,13 +1485,38 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
     const sessionId = params.sessionId;
 
+    // Parse the body before the ownership check so a denied audit event on
+    // ownership failure records the action the caller actually intended
+    // (`archive`/`unarchive` when `archived` is present, else `rename`) rather
+    // than a hardcoded `rename`. A malformed body still fails 400 below before
+    // ownership is considered.
+    const bodyResult = updateSessionBodySchema.safeParse(request.body);
+    const intendedAction: "archive" | "unarchive" | "rename" =
+      bodyResult.success && bodyResult.data.archived !== undefined
+        ? bodyResult.data.archived ? "archive" : "unarchive"
+        : "rename";
+
+    if (!bodyResult.success) {
+      const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
+      writeAuditEvent(request, {
+        actor: userId,
+        action: intendedAction,
+        requestId,
+        sessionId,
+        outcome: "failed",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
+    }
+
     try {
       ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         writeAuditEvent(request, {
           actor: userId,
-          action: "rename",
+          action: intendedAction,
           requestId,
           sessionId,
           outcome: "denied",
@@ -1459,21 +1526,6 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         return sendRouteError(reply, error, requestId);
       }
       throw error;
-    }
-
-    const bodyResult = updateSessionBodySchema.safeParse(request.body);
-    if (!bodyResult.success) {
-      const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
-        actor: userId,
-        action: "rename",
-        requestId,
-        sessionId: params.sessionId,
-        outcome: "failed",
-        retryCount: 0,
-        errorClass: error.errorClass,
-      });
-      return sendRouteError(reply, error, requestId);
     }
 
     const updatedAt = nowMillis();
@@ -1564,7 +1616,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No state changes.
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: "delete",
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };
@@ -1611,7 +1675,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      // Unauthenticated: record a denied audit event with an anonymous actor,
+      // mirroring the send route's 401 convention, then reject. No state changes.
+      const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
+      writeAuditEvent(request, {
+        actor: "anonymous",
+        action: "clear",
+        requestId,
+        sessionId: "unknown",
+        outcome: "denied",
+        retryCount: 0,
+        errorClass: error.errorClass,
+      });
+      return sendRouteError(reply, error, requestId);
     }
 
     const params = request.params as { sessionId?: string };

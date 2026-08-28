@@ -381,7 +381,9 @@ describe("Workspace Admin API", () => {
         url: "/admin/workspaces",
       });
 
-      expect(response.statusCode).toBe(401);
+      // Token configured + missing caller token → 403 (fail-closed admin guard
+      // now covers /admin/* including /admin/workspaces).
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }

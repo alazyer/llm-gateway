@@ -1,6 +1,7 @@
 import type { ChatCompletionRequest, ChatCompletionResponse, ModelChainConfig, ChainModelEntry } from "./contracts.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { UpstreamHttpError } from "./upstream/chat-completions-client.js";
+import { GatewayError } from "./errors.js";
 import { toErrorMessage } from "./shared.js";
 
 // ---------------------------------------------------------------------------
@@ -93,8 +94,10 @@ export function isRetryableForChain(error: unknown): boolean {
     );
   }
 
-  // RouteError is always non-retryable regardless of status code
-  if (isRouteError(error)) {
+  // RouteError (and any GatewayError subclass) is always non-retryable
+  // regardless of status code. RouteError is now exported from src/errors.ts,
+  // so we classify via instanceof instead of structural duck-typing.
+  if (error instanceof GatewayError) {
     return false;
   }
 
@@ -320,6 +323,16 @@ export interface ExecuteChainStreamParams {
   transportFactory: (model: ChainModelEntry, settings: { timeoutMs: number; maxRetries: number }) => ChatCompletionsTransport;
   gatewayTimeoutMs: number;
   gatewayMaxRetries: number;
+  /**
+   * Optional signal that aborts when the downstream client disconnects. When
+   * provided, each model-attempt creates its own `AbortController` linked to
+   * this signal: aborting forwards to the SDK `RequestOptions.signal` (cancels
+   * the upstream fetch) AND to `createSseReadableStream` (the watchdog /
+   * consumer loop observes abort). On disconnect the reader is cancelled
+   * (`reader.cancel()` in the `finally`) and the chain does NOT advance to the
+   * next model.
+   */
+  disconnectSignal?: AbortSignal;
   logger: LoggerLike;
 }
 
@@ -337,7 +350,7 @@ export interface ExecuteChainStreamParams {
 export async function* executeChainStream(
   params: ExecuteChainStreamParams,
 ): AsyncGenerator<string> {
-  const { descriptor, upstreamRequest, transportFactory, gatewayTimeoutMs, gatewayMaxRetries, logger } = params;
+  const { descriptor, upstreamRequest, transportFactory, gatewayTimeoutMs, gatewayMaxRetries, disconnectSignal, logger } = params;
   const chain = descriptor.chain;
 
   // Filter inactive models before execution
@@ -387,9 +400,28 @@ export async function* executeChainStream(
       stream: true,
     };
 
+    // Per-attempt AbortController linked to the downstream disconnect signal.
+    // On client disconnect this aborts the upstream fetch (via the SDK
+    // RequestOptions.signal) and unblocks the in-loop reader.read() so the
+    // `finally` can `reader.cancel()` and the chain does NOT advance.
+    let attemptController: AbortController | undefined;
+    if (disconnectSignal) {
+      attemptController = new AbortController();
+      if (disconnectSignal.aborted) {
+        attemptController.abort();
+      } else {
+        disconnectSignal.addEventListener("abort", () => attemptController!.abort(), {
+          once: true,
+        });
+      }
+    }
+    const attemptOptions = attemptController
+      ? { signal: attemptController.signal, abortController: attemptController }
+      : undefined;
+
     let upstreamStream: ReadableStream<Uint8Array>;
     try {
-      upstreamStream = await client.createCompletionStream(requestForModel);
+      upstreamStream = await client.createCompletionStream(requestForModel, undefined, attemptOptions);
     } catch (error) {
       const retryable = isRetryableForChain(error);
 
@@ -489,7 +521,20 @@ export async function* executeChainStream(
       }
 
       // Error after first chunk — we are committed to this model.
-      // Emit SSE error event and stop. Do NOT attempt fallback.
+      // A client disconnect (disconnectSignal aborted) is NOT a provider
+      // failure: the client is gone, so do NOT emit an SSE error event or
+      // advance to the next model — just stop. The `finally` cancels the
+      // upstream reader so provider tokens stop.
+      if (disconnectSignal?.aborted) {
+        logger.info(
+          { chain: chain.name, model: entry.name, attemptIndex, outcome: "client-disconnect" },
+          "Chain streaming model aborted after first chunk — downstream client disconnected.",
+        );
+        return;
+      }
+
+      // Genuine mid-stream provider failure — emit SSE error event and stop.
+      // Do NOT attempt fallback.
       const errorMessage = toErrorMessage(error);
       logger.error(
         {
@@ -504,7 +549,13 @@ export async function* executeChainStream(
       yield formatSseErrorEvent(chain.name, entry.name, errorMessage);
       return;
     } finally {
-      reader.releaseLock();
+      // `reader.cancel()` (not just `releaseLock()`) so the upstream
+      // ReadableStream — and thus the provider connection — is released
+      // promptly on every exit (normal completion, error, or disconnect
+      // abort). On a disconnect the watchdog's abort already parked the
+      // SDK iterator; cancelling the reader unblocks it. `cancel()` also
+      // releases the lock, so no separate `releaseLock()` is needed.
+      await reader.cancel();
     }
   }
 
@@ -515,19 +566,6 @@ export async function* executeChainStream(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Detects a RouteError by checking for the `name` property and `statusCode`.
- * RouteError is defined locally in responses.ts and not exported, so we
- * detect it structurally.
- */
-function isRouteError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error as { name?: unknown }).name === "RouteError" &&
-    typeof (error as { statusCode?: unknown }).statusCode === "number"
-  );
-}
 
 /**
  * Formats an SSE error event for mid-stream failures in chain execution.

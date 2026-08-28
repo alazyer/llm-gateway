@@ -7,11 +7,13 @@
   ],
   "scripts": {
     "test": "vitest run",
+    "test:all": "pnpm test && pnpm -r --if-present test",
+    "test:watch": "vitest",
     "build": "pnpm --filter @llm-gateway/shared build && pnpm build:gateway && pnpm --filter llm-gateway-copilot-proxy build",
     "build:gateway": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx watch src/server.ts",
-    "start": "node dist/server.js",
-    "test:watch": "vitest"
+    "start": "node dist/server.js"
   },
   "keywords": [],
   "author": "",

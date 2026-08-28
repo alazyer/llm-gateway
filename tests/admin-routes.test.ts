@@ -172,81 +172,85 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("Admin routes — authentication", () => {
-  it("requires auth for GET /admin/models", async () => {
+  // baseConfig() has a gateway auth token configured. Per the fail-closed
+  // admin guard (incoming-auth spec), a missing/wrong token when a token IS
+  // configured returns 403 (forbidden) — distinct from the 401 returned when
+  // no token is configured at all (see the dedicated 401-vs-403 tests below).
+  it("rejects missing token for GET /admin/models with 403 (token configured)", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/models" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for GET /admin/models/:name", async () => {
+  it("rejects missing token for GET /admin/models/:name with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/models/glm-5" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for POST /admin/models/:name/activate", async () => {
+  it("rejects missing token for POST /admin/models/:name/activate with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "POST", url: "/admin/models/offline-model/activate" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for POST /admin/models/:name/deactivate", async () => {
+  it("rejects missing token for POST /admin/models/:name/deactivate with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "POST", url: "/admin/models/glm-5/deactivate" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for GET /admin/chains", async () => {
+  it("rejects missing token for GET /admin/chains with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/chains" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for GET /admin/chains/:name", async () => {
+  it("rejects missing token for GET /admin/chains/:name with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/chains/fallback" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for GET /admin/status", async () => {
+  it("rejects missing token for GET /admin/status with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/status" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
   });
 
-  it("requires auth for GET /admin/database", async () => {
+  it("rejects missing token for GET /admin/database with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/database" });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
@@ -280,7 +284,7 @@ describe("Admin routes — authentication", () => {
     }
   });
 
-  it("rejects invalid token for admin routes", async () => {
+  it("rejects invalid token for admin routes with 403", async () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({
@@ -288,7 +292,7 @@ describe("Admin routes — authentication", () => {
         url: "/admin/models",
         headers: { "x-api-key": "wrong-token" },
       });
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }

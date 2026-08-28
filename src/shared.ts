@@ -3,6 +3,8 @@
  * Each function is identical to its former inline version.
  */
 
+import type { FastifyReply } from "fastify";
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -53,6 +55,43 @@ export function extractDataFrame(frame: string): string | null {
   }
 
   return dataLines.length > 0 ? dataLines.join("\n") : null;
+}
+
+/**
+ * Set the Server-Sent Events content-type on a Fastify reply. Consolidates the
+ * previously duplicated inline `reply.type("text/event-stream; charset=utf-8")`
+ * calls. Returns the reply so it can participate in a fluent header-setting
+ * chain (e.g. `setSseHeaders(reply.code(200)).header(...)`).
+ */
+export function setSseHeaders(reply: FastifyReply): FastifyReply {
+  return reply.type("text/event-stream; charset=utf-8");
+}
+
+/**
+ * Unified tools-detection predicate for the Responses, Anthropic, and OpenAI
+ * Chat Completions request surfaces. Returns `true` when the request has a
+ * non-empty `tools` array, OR `tool_choice` is present and is neither
+ * `undefined` nor the string `"none"` (objects and other non-`"none"` strings
+ * count as `true`). Replaces the three former per-surface `*RequestUsesTools`
+ * functions, which converged on this exact behavior.
+ */
+export function requestUsesTools(request: {
+  tools?: unknown[];
+  tool_choice?: unknown;
+}): boolean {
+  if (Array.isArray(request.tools) && request.tools.length > 0) {
+    return true;
+  }
+
+  if (request.tool_choice === undefined) {
+    return false;
+  }
+
+  if (typeof request.tool_choice === "string") {
+    return request.tool_choice !== "none";
+  }
+
+  return true;
 }
 
 import type { ChatMessage } from "./contracts.js";

@@ -171,7 +171,8 @@ describe("Admin routes - authentication", () => {
     const app = createApp({ config: baseConfig() });
     try {
       const response = await app.inject({ method: "GET", url: "/admin/models" });
-      expect(response.statusCode).toBe(401);
+      // Token configured + missing caller token → 403 (fail-closed admin guard).
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }
@@ -213,7 +214,8 @@ describe("Admin routes - authentication", () => {
         url: "/admin/models",
         headers: { "x-api-key": "wrong-token" },
       });
-      expect(response.statusCode).toBe(401);
+      // Token configured + wrong caller token → 403 (fail-closed admin guard).
+      expect(response.statusCode).toBe(403);
     } finally {
       await app.close();
     }

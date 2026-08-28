@@ -1,5 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 
+import { constantTimeEquals } from "./auth-compare.js";
+
 const SKIP_AUTH_URLS = new Set([
   "/healthz",
   "/models",
@@ -7,7 +9,8 @@ const SKIP_AUTH_URLS = new Set([
   "/ws/copilot-proxy",
 ]);
 
-function isAuthSkippedPath(url: string): boolean {
+/** Single source of truth for the discovery paths that skip auth. */
+export function isAuthSkippedPath(url: string): boolean {
   const path = url.split("?")[0] ?? "";
 
   if (SKIP_AUTH_URLS.has(path)) {
@@ -26,7 +29,7 @@ function isAuthSkippedPath(url: string): boolean {
   return false;
 }
 
-function extractAuthToken(request: FastifyRequest): string | undefined {
+export function extractAuthToken(request: FastifyRequest): string | undefined {
   const xApiKey = request.headers["x-api-key"];
   if (typeof xApiKey === "string" && xApiKey.trim().length > 0) {
     return xApiKey.trim();
@@ -101,7 +104,7 @@ export function registerAuthHook(app: FastifyInstance, gatewayAuthToken: string)
     }
 
     const providedToken = extractAuthToken(request);
-    if (!providedToken || providedToken !== gatewayAuthToken) {
+    if (!providedToken || !constantTimeEquals(providedToken, gatewayAuthToken)) {
       sendAuthError(reply, request);
       return reply;
     }

@@ -4,6 +4,7 @@ import type { CopilotProxyToken } from "@llm-gateway/shared";
 
 interface CopilotProxyTokenStoreOptions {
   tokenTtlSeconds: number;
+  maxTokens?: number;
 }
 
 interface StoredProxyToken {
@@ -25,14 +26,23 @@ export function extractProxyTokenFromUrl(url: string): string | undefined {
 
 export class CopilotProxyTokenStore {
   private readonly tokenTtlMs: number;
+  private readonly maxTokens: number;
   private readonly tokens = new Map<string, StoredProxyToken>();
 
   public constructor(options: CopilotProxyTokenStoreOptions) {
     this.tokenTtlMs = options.tokenTtlSeconds * 1000;
+    this.maxTokens = options.maxTokens ?? 10_000;
   }
 
-  public issueToken(now: Date = new Date()): CopilotProxyToken {
+  public issueToken(now: Date = new Date()): CopilotProxyToken | undefined {
     this.pruneExpired(now);
+
+    // Reject issuance when at the configured cap of active (non-expired)
+    // tokens. Pruning already ran above, so only live tokens count here —
+    // a live token is never silently evicted to make room.
+    if (this.tokens.size >= this.maxTokens) {
+      return undefined;
+    }
 
     const token = createTokenValue();
     const expiresAtMs = now.getTime() + this.tokenTtlMs;
