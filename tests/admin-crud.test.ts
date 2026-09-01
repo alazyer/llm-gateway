@@ -960,6 +960,46 @@ describe("PATCH /admin/database", () => {
     }
   });
 
+  it("updates feature-flag fields and round-trips them through GET", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const patchResponse = await app.inject({
+        method: "PATCH",
+        url: "/admin/database",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          workspace_enabled: true,
+          rate_limit_rpm: 1200,
+          copilot_import_enabled: true,
+          copilot_import_model_filter: { include: ["copilot-"], exclude: ["*-internal"] },
+        },
+      });
+
+      expect(patchResponse.statusCode).toBe(200);
+      const patched = patchResponse.json();
+      expect(patched.gateway_config.workspace_enabled).toBe(true);
+      expect(patched.gateway_config.rate_limit_rpm).toBe(1200);
+      expect(patched.gateway_config.copilot_import_enabled).toBe(true);
+      expect(patched.gateway_config.copilot_import_model_filter).toEqual({
+        include: ["copilot-"],
+        exclude: ["*-internal"],
+      });
+
+      // GET returns the persisted values too.
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/admin/database",
+        headers: authHeaders,
+      });
+      const got = getResponse.json();
+      expect(got.gateway_config.copilot_import_enabled).toBe(true);
+      expect(got.gateway_config.rate_limit_rpm).toBe(1200);
+      expect(got.gateway_config.copilot_import_model_filter.include).toEqual(["copilot-"]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("updates cors_origin with an array", async () => {
     const app = createApp({ config: baseConfig() });
     try {

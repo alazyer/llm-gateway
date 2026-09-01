@@ -104,18 +104,31 @@ interface AdminGatewayStatus {
   uptime_seconds: number;
 }
 
+interface GatewayConfigInfo {
+  id: number;
+  default_model: string | null;
+  request_timeout_ms: number;
+  max_retries: number;
+  max_body_size_kb: number;
+  gateway_auth_token_env: string | null;
+  health_probe_enabled: boolean;
+  cors_origin: string | null;
+  copilot_proxy_enabled: boolean;
+  copilot_proxy_require_token_auth: boolean;
+  copilot_proxy_token_ttl_seconds: number;
+  copilot_proxy_heartbeat_interval_ms: number;
+  copilot_proxy_heartbeat_timeout_ms: number;
+  copilot_proxy_max_inflight_per_connection: number;
+  copilot_proxy_allowed_prefixes: string[];
+  workspace_enabled: boolean;
+  rate_limit_rpm: number;
+  copilot_import_enabled: boolean;
+  copilot_import_model_filter: { include?: string[]; exclude?: string[] };
+}
+
 interface AdminDatabaseInfo {
   type: "sqlite";
-  gateway_config: {
-    id: number;
-    default_model: string | null;
-    request_timeout_ms: number;
-    max_retries: number;
-    max_body_size_kb: number;
-    health_probe_enabled: boolean;
-    cors_origin: string | null;
-    copilot_proxy_enabled: boolean;
-  };
+  gateway_config: GatewayConfigInfo;
   model_count: number;
   chain_count: number;
 }
@@ -197,6 +210,15 @@ const patchGatewayConfigSchema = z.object({
   copilot_proxy_heartbeat_timeout_ms: z.number().int().positive().optional(),
   copilot_proxy_max_inflight_per_connection: z.number().int().positive().optional(),
   copilot_proxy_allowed_prefixes: z.array(z.string()).optional(),
+  workspace_enabled: z.boolean().optional(),
+  rate_limit_rpm: z.number().int().nonnegative().optional(),
+  copilot_import_enabled: z.boolean().optional(),
+  copilot_import_model_filter: z
+    .object({
+      include: z.array(z.string()).optional(),
+      exclude: z.array(z.string()).optional(),
+    })
+    .optional(),
 });
 
 /** Format a Zod error into a single human-readable string (parity with admin-workspaces). */
@@ -348,6 +370,73 @@ function serialiseCorsOrigin(origin: string | string[] | null | undefined): stri
 /** Serialise the copilot-proxy allowed prefixes as a JSON string. */
 function serialisePrefixes(prefixes: string[]): string {
   return JSON.stringify(prefixes);
+}
+
+/** Serialise the copilot-import model filter object as a JSON string. */
+function serialiseModelFilter(filter: {
+  include?: string[] | undefined;
+  exclude?: string[] | undefined;
+}): string {
+  return JSON.stringify(filter);
+}
+
+/** Parse a stored JSON string into a string array (defensive; falls back to []). */
+function parseStringArray(value: string): string[] {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
+      return parsed;
+    }
+  } catch {
+    // Fall through.
+  }
+  return [];
+}
+
+/** Parse a stored model-filter JSON string into the { include?, exclude? } shape. */
+function parseModelFilter(value: string): { include?: string[]; exclude?: string[] } {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const filter: { include?: string[]; exclude?: string[] } = {};
+      if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
+        filter.include = obj.include;
+      }
+      if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
+        filter.exclude = obj.exclude;
+      }
+      return filter;
+    }
+  } catch {
+    // Fall through.
+  }
+  return {};
+}
+
+/** Build the web-facing gateway_config info from a DB row (shared by GET + PATCH). */
+function buildGatewayConfigInfo(row: GatewayConfigRow): GatewayConfigInfo {
+  return {
+    id: row.id,
+    default_model: row.default_model,
+    request_timeout_ms: row.request_timeout_ms,
+    max_retries: row.max_retries,
+    max_body_size_kb: row.max_body_size_kb,
+    gateway_auth_token_env: row.gateway_auth_token_env,
+    health_probe_enabled: row.health_probe_enabled === 1,
+    cors_origin: row.cors_origin,
+    copilot_proxy_enabled: row.copilot_proxy_enabled === 1,
+    copilot_proxy_require_token_auth: row.copilot_proxy_require_token_auth === 1,
+    copilot_proxy_token_ttl_seconds: row.copilot_proxy_token_ttl_seconds,
+    copilot_proxy_heartbeat_interval_ms: row.copilot_proxy_heartbeat_interval_ms,
+    copilot_proxy_heartbeat_timeout_ms: row.copilot_proxy_heartbeat_timeout_ms,
+    copilot_proxy_max_inflight_per_connection: row.copilot_proxy_max_inflight_per_connection,
+    copilot_proxy_allowed_prefixes: parseStringArray(row.copilot_proxy_allowed_prefixes),
+    workspace_enabled: row.workspace_enabled === 1,
+    rate_limit_rpm: row.rate_limit_rpm,
+    copilot_import_enabled: row.copilot_import_enabled === 1,
+    copilot_import_model_filter: parseModelFilter(row.copilot_import_model_filter),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -887,16 +976,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
     const info: AdminDatabaseInfo = {
       type: "sqlite",
-      gateway_config: {
-        id: gatewayConfig.id,
-        default_model: gatewayConfig.default_model,
-        request_timeout_ms: gatewayConfig.request_timeout_ms,
-        max_retries: gatewayConfig.max_retries,
-        max_body_size_kb: gatewayConfig.max_body_size_kb,
-        health_probe_enabled: gatewayConfig.health_probe_enabled === 1,
-        cors_origin: gatewayConfig.cors_origin,
-        copilot_proxy_enabled: gatewayConfig.copilot_proxy_enabled === 1,
-      },
+      gateway_config: buildGatewayConfigInfo(gatewayConfig),
       model_count: models.length,
       chain_count: chains.length,
     };
@@ -965,6 +1045,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     if (body.copilot_proxy_allowed_prefixes !== undefined) {
       partial.copilot_proxy_allowed_prefixes = serialisePrefixes(body.copilot_proxy_allowed_prefixes);
     }
+    if (body.workspace_enabled !== undefined) {
+      partial.workspace_enabled = boolToInt(body.workspace_enabled);
+    }
+    if (body.rate_limit_rpm !== undefined) {
+      partial.rate_limit_rpm = body.rate_limit_rpm;
+    }
+    if (body.copilot_import_enabled !== undefined) {
+      partial.copilot_import_enabled = boolToInt(body.copilot_import_enabled);
+    }
+    if (body.copilot_import_model_filter !== undefined) {
+      partial.copilot_import_model_filter = serialiseModelFilter(body.copilot_import_model_filter);
+    }
 
     if (Object.keys(partial).length === 0) {
       return reply.code(400).send({
@@ -980,16 +1072,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     const updated = getGatewayConfig()!;
     const info: AdminDatabaseInfo = {
       type: "sqlite",
-      gateway_config: {
-        id: updated.id,
-        default_model: updated.default_model,
-        request_timeout_ms: updated.request_timeout_ms,
-        max_retries: updated.max_retries,
-        max_body_size_kb: updated.max_body_size_kb,
-        health_probe_enabled: updated.health_probe_enabled === 1,
-        cors_origin: updated.cors_origin,
-        copilot_proxy_enabled: updated.copilot_proxy_enabled === 1,
-      },
+      gateway_config: buildGatewayConfigInfo(updated),
       model_count: getAllModels().length,
       chain_count: getAllChains().length,
     };
