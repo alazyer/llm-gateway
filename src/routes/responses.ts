@@ -1,15 +1,11 @@
-import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import type {
-  ChatCompletionResponse,
   AnthropicMessagesRequest,
   ChatCompletionRequest,
-  ChatCompletionUsage,
-  ChatToolCallDelta,
   ModelChainConfig,
   ResponseInput,
   ResponseInputItem,
@@ -17,16 +13,10 @@ import type {
   ResponseRequest,
 } from "../contracts.js";
 import type { AppConfig, GatewayModelConfig } from "../config.js";
-import {
-  executeChain,
-  executeChainStream,
-  type ChainDescriptor,
-} from "../chain-executor.js";
 import type {
   CopilotProxyConnectionRegistry,
   CopilotProxyRequestHandle,
   RegisteredCopilotProxyModel,
-  CopilotProxyStreamMessage,
 } from "../copilot-proxy/registry.js";
 import {
   buildChatCompletionRequestFromAnthropic,
@@ -44,15 +34,23 @@ import {
   ChatCompletionsClient,
   type ChatCompletionsTransport,
   type PerRequestOptions,
-  UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
-import { flattenChatMessageContentToText, requestUsesTools, setSseHeaders } from "../shared.js";
-import {
-  findChain,
-  findConfiguredModel,
-  ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
-} from "./model-resolution.js";
+import { setSseHeaders } from "../shared.js";
 import { sendRouteError } from "./error-senders.js";
+import {
+  createRequestPipeline,
+  createCopilotChatCompletionStream,
+  readableStreamToAsyncIterable,
+  handleResponsesUnknownFields,
+  isRecord,
+  normalizeOptionalString,
+  resolveModel,
+  ensureModelRuntimeReady,
+  isChainDescriptor,
+  type Surface,
+  type TranslationOptions,
+  type UnknownFieldCounters,
+} from "./request-pipeline.js";
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -71,20 +69,6 @@ const requestBodySchema = z
     tool_choice: z.unknown().optional(),
   })
   .passthrough();
-
-const RESPONSES_ALLOWED_TOP_LEVEL_FIELDS = new Set([
-  "model",
-  "input",
-  "instructions",
-  "stream",
-  "temperature",
-  "top_p",
-  "max_output_tokens",
-  "metadata",
-  "user",
-  "tools",
-  "tool_choice",
-]);
 
 interface ModelRecord {
   id: string;
@@ -141,12 +125,6 @@ interface ResponsesRoutesOptions {
   allowedPrefixes?: readonly string[];
 }
 
-interface TranslationOptions {
-  temperature?: number;
-  top_p?: number;
-  model?: string;
-}
-
 type ParsedResponseRequest = Omit<ResponseRequest, "model"> & { model?: string };
 type ParsedAnthropicMessagesRequest = Omit<AnthropicMessagesRequest, "model"> & {
   model?: string;
@@ -160,44 +138,6 @@ type ParsedChatCompletionsRequest = Omit<ChatCompletionRequest, "model"> & {
 // longer defined locally; see `src/errors.ts`.
 export { RouteError, GatewayError } from "../errors.js";
 import { RouteError } from "../errors.js";
-
-/**
- * Create a disconnect `AbortController` for a streaming upstream call, and
- * return an `arm()` function that wires it to the client-disconnect signal.
- *
- * `arm()` MUST be called only after the upstream stream is established (i.e.
- * after `await client.createCompletionStream(...)` resolves). In Fastify,
- * `request.raw`'s `'close'` event can fire early — once the request body is
- * consumed, before the upstream stream is set up. Registering the listener
- * before the `await` would forward that spurious early `'close'` and abort the
- * controller before the OpenAI SDK even makes the upstream call; the SDK sees
- * `signal.aborted === true` at call time and throws `APIUserAbortError`
- * (mapped to a 502). By deferring `arm()` until the stream exists, only a
- * genuine mid-stream client disconnect aborts the upstream fetch, and the
- * in-stream watchdog/consumer in `createSseReadableStream` still observes the
- * abort via the same controller. This mirrors the per-attempt controller
- * pattern already used by `executeChainStream`.
- */
-function createUpstreamDisconnectController(request: FastifyRequest): {
-  controller: AbortController;
-  arm: () => void;
-} {
-  const controller = new AbortController();
-  let armed = false;
-  return {
-    controller,
-    arm: () => {
-      if (armed) {
-        return;
-      }
-      armed = true;
-      // Idempotent: `once` fires at most once, and `abort()` is a no-op after
-      // the first call. On normal stream completion the controller is untouched
-      // (close fires after the stream is already drained).
-      request.raw.once("close", () => controller.abort());
-    },
-  };
-}
 
 /**
  * Intersect a chain's per-member modality lists: a modality is advertised only
@@ -430,314 +370,6 @@ function createAnthropicModelsList(
   };
 }
 
-function getAllowedCopilotPrefixes(options: ResponsesRoutesOptions): readonly string[] {
-  return options.allowedPrefixes ?? options.config.copilotProxy?.allowedPrefixes ?? ["copilot-"];
-}
-
-function isAllowedCopilotProxyModel(
-  modelName: string,
-  options: ResponsesRoutesOptions,
-): boolean {
-  return getAllowedCopilotPrefixes(options).some((prefix) => modelName.startsWith(prefix));
-}
-
-function getEffectiveRequestedModel(
-  config: AppConfig,
-  requestedModel?: string,
-): string | undefined {
-  const normalizedModel = normalizeOptionalString(requestedModel);
-  if (normalizedModel) {
-    return normalizedModel;
-  }
-
-  if (config.defaultModel) {
-    return config.defaultModel;
-  }
-
-  if (config.models.length === 1) {
-    return config.models[0]!.name;
-  }
-
-  return undefined;
-}
-
-function getCopilotProxyModelOrThrow(
-  options: ResponsesRoutesOptions,
-  requestedModel?: string,
-): RegisteredCopilotProxyModel | undefined {
-  const effectiveModel = getEffectiveRequestedModel(options.config, requestedModel);
-  if (!effectiveModel || !isAllowedCopilotProxyModel(effectiveModel, options)) {
-    return undefined;
-  }
-
-  const model = options.copilotProxyRegistry?.findModel(effectiveModel);
-  if (!model) {
-    throw new RouteError(
-      503,
-      "Copilot models unavailable — VS Code extension not connected.",
-    );
-  }
-
-  return model;
-}
-
-function normalizeCopilotMaxTokens(value: number | undefined): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  return Math.max(16, value);
-}
-
-function buildCopilotProxyRequest(
-  model: RegisteredCopilotProxyModel,
-  request: ChatCompletionRequest,
-): import("@llm-gateway/shared").CopilotProxyRequestMessage {
-  const proxyRequest: import("@llm-gateway/shared").CopilotProxyRequestMessage = {
-    type: "request",
-    id: randomUUID(),
-    model: model.id,
-    messages: request.messages.map((message) => ({
-      role: message.role,
-      content: flattenChatMessageContentToText(message.content),
-      ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
-      ...(message.tool_calls ? { tool_calls: message.tool_calls } : {}),
-    })),
-  };
-
-  const params: import("@llm-gateway/shared").CopilotProxyRequestParams = {};
-  if (request.stream !== undefined) {
-    params.stream = request.stream;
-  }
-  if (request.temperature !== undefined) {
-    params.temperature = request.temperature;
-  }
-  if (request.top_p !== undefined) {
-    params.top_p = request.top_p;
-  }
-  const maxTokens = normalizeCopilotMaxTokens(request.max_completion_tokens);
-  if (maxTokens !== undefined) {
-    params.max_tokens = maxTokens;
-  }
-  if (request.stop !== undefined) {
-    params.stop = request.stop;
-  }
-  if (request.user !== undefined) {
-    params.user = request.user;
-  }
-  if (request.metadata !== undefined) {
-    params.metadata = request.metadata;
-  }
-  if (request.tool_choice !== undefined) {
-    params.tool_choice = request.tool_choice;
-  }
-
-  if (Object.keys(params).length > 0) {
-    proxyRequest.params = params;
-  }
-
-  if (request.tools !== undefined && request.tools.length > 0) {
-    proxyRequest.tools = request.tools;
-  }
-
-  return proxyRequest;
-}
-
-function dispatchCopilotProxyRequest(
-  options: ResponsesRoutesOptions,
-  model: RegisteredCopilotProxyModel,
-  request: ChatCompletionRequest,
-): CopilotProxyRequestHandle {
-  const handle = options.copilotProxyRegistry?.dispatchRequest(
-    buildCopilotProxyRequest(model, request),
-  );
-
-  if (!handle) {
-    throw new RouteError(
-      503,
-      "Copilot models unavailable — VS Code extension not connected.",
-    );
-  }
-
-  return handle;
-}
-
-function translateCopilotUsage(
-  usage: import("@llm-gateway/shared").CopilotProxyUsage | undefined,
-): ChatCompletionUsage | undefined {
-  if (!usage) {
-    return undefined;
-  }
-
-  return {
-    prompt_tokens: usage.input_tokens,
-    completion_tokens: usage.output_tokens,
-    total_tokens: usage.total_tokens ?? usage.input_tokens + usage.output_tokens,
-  };
-}
-
-function getCopilotErrorStatus(message: CopilotProxyStreamMessage): number {
-  return message.type === "stream_error" && message.error.status
-    ? message.error.status
-    : 502;
-}
-
-async function collectCopilotCompletion(
-  handle: CopilotProxyRequestHandle,
-  modelId: string,
-): Promise<ChatCompletionResponse> {
-  let content = "";
-  let usage: ChatCompletionUsage | undefined;
-  const toolCallStates = new Map<number, ChatToolCallDelta>();
-
-  for await (const message of handle.events) {
-    if (message.type === "stream_delta") {
-      if (message.content_type === "text") {
-        content += message.content;
-      } else if (message.content_type === "tool_call") {
-        const existing = toolCallStates.get(message.content.index) ?? {
-          index: message.content.index,
-        };
-        if (message.content.id !== undefined) {
-          existing.id = message.content.id;
-        }
-        if (message.content.type !== undefined) {
-          existing.type = message.content.type;
-        }
-        if (message.content.function !== undefined) {
-          existing.function = {
-            name: `${existing.function?.name ?? ""}${message.content.function.name ?? ""}`,
-            arguments: `${existing.function?.arguments ?? ""}${message.content.function.arguments ?? ""}`,
-          };
-        }
-        toolCallStates.set(message.content.index, existing);
-      } else if (message.content_type === "usage") {
-        usage = translateCopilotUsage(message.content);
-      }
-      continue;
-    }
-
-    if (message.type === "stream_done") {
-      usage = translateCopilotUsage(message.usage) ?? usage;
-      const toolCalls = [...toolCallStates.values()]
-        .sort((left, right) => left.index - right.index)
-        .map((toolCall, index) => ({
-          id: toolCall.id ?? `call_${index}`,
-          type: "function" as const,
-          function: {
-            name: toolCall.function?.name ?? "tool",
-            arguments: toolCall.function?.arguments ?? "{}",
-          },
-        }));
-
-      return {
-        id: `chatcmpl_${randomUUID()}`,
-        object: "chat.completion",
-        created: Math.floor(Date.now() / 1000),
-        model: modelId,
-        choices: [
-          {
-            index: 0,
-            finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
-            message: {
-              role: "assistant",
-              content: content.length > 0 ? content : null,
-              ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-            },
-          },
-        ],
-        ...(usage ? { usage } : {}),
-      };
-    }
-
-    throw new RouteError(getCopilotErrorStatus(message), message.error.message);
-  }
-
-  throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
-}
-
-function createCopilotChatCompletionChunk(
-  modelId: string,
-  message: CopilotProxyStreamMessage,
-  streamId: string,
-  created: number,
-): ChatCompletionResponse {
-  const base = {
-    id: streamId,
-    object: "chat.completion.chunk",
-    created,
-    model: modelId,
-  };
-
-  if (message.type === "stream_done") {
-    const usage = translateCopilotUsage(message.usage);
-    return {
-      ...base,
-      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      ...(usage ? { usage } : {}),
-    };
-  }
-
-  if (message.type === "stream_error") {
-    throw new RouteError(getCopilotErrorStatus(message), message.error.message);
-  }
-
-  if (message.content_type === "text") {
-    return {
-      ...base,
-      choices: [
-        {
-          index: 0,
-          delta: { content: message.content },
-          finish_reason: null,
-        },
-      ],
-    };
-  }
-
-  if (message.content_type === "tool_call") {
-    return {
-      ...base,
-      choices: [
-        {
-          index: 0,
-          delta: { tool_calls: [message.content] },
-          finish_reason: null,
-        },
-      ],
-    };
-  }
-
-  return {
-    ...base,
-    choices: [{ index: 0, delta: {}, finish_reason: null }],
-  };
-}
-
-async function* createCopilotChatCompletionStream(
-  handle: CopilotProxyRequestHandle,
-  modelId: string,
-): AsyncGenerator<string> {
-  const streamId = `chatcmpl_${randomUUID()}`;
-  const created = Math.floor(Date.now() / 1000);
-
-  for await (const message of handle.events) {
-    if (message.type === "stream_delta" && (message.content_type === "usage" || message.content_type === "progress")) {
-      continue;
-    }
-
-    const chunk = createCopilotChatCompletionChunk(modelId, message, streamId, created);
-    yield `data: ${JSON.stringify(chunk)}\n\n`;
-
-    if (message.type === "stream_done") {
-      yield "data: [DONE]\n\n";
-      return;
-    }
-  }
-
-  throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
-}
-
 async function* translateCopilotResponseStream(
   handle: CopilotProxyRequestHandle,
   publicModel: string,
@@ -768,136 +400,6 @@ async function* translateCopilotAnthropicStream(
 
   for (const event of translator.flush()) {
     yield event;
-  }
-}
-
-function isChainDescriptor(result: GatewayModelConfig | ChainDescriptor): result is ChainDescriptor {
-  return typeof result === "object" && result !== null && (result as { type?: unknown }).type === "chain";
-}
-
-function resolveModel(
-  config: AppConfig,
-  requestedModel?: string,
-): GatewayModelConfig | ChainDescriptor {
-  const normalizedModel = normalizeOptionalString(requestedModel);
-
-  if (normalizedModel) {
-    if (normalizedModel.startsWith("chain-")) {
-      const chainName = normalizedModel.slice("chain-".length);
-      const chain = findChain(config, chainName);
-      if (!chain) {
-        throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
-      }
-
-      return { type: "chain", chain };
-    }
-
-    const configured = findConfiguredModel(config, normalizedModel);
-    if (configured) {
-      return configured;
-    }
-
-    throw new RouteError(404, `Model \`${normalizedModel}\` is not configured.`);
-  }
-
-  if (config.defaultModel) {
-    if (config.defaultModel.startsWith("chain-")) {
-      const chainName = config.defaultModel.slice("chain-".length);
-      const chain = findChain(config, chainName);
-      if (!chain) {
-        throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
-      }
-
-      return { type: "chain", chain };
-    }
-
-    const configuredDefault = findConfiguredModel(config, config.defaultModel);
-    if (configuredDefault) {
-      return configuredDefault;
-    }
-
-    throw new RouteError(404, `Model \`${config.defaultModel}\` is not configured.`);
-  }
-
-  if (config.models.length === 1) {
-    return config.models[0]!;
-  }
-
-  throw new RouteError(404, "No model is configured for this request.");
-}
-
-function ensureModelRuntimeReady(
-  model: GatewayModelConfig,
-): asserts model is GatewayModelConfig & { apiKey: string } {
-  ensureModelRuntimeReadyShared(model, (message) => new RouteError(500, message));
-}
-
-function ensureModelActive(model: GatewayModelConfig): void {
-  if (model.status === "inactive") {
-    const reason = model.statusReason ?? `Model \`${model.name}\` is inactive.`;
-    throw new RouteError(503, reason);
-  }
-}
-
-function ensureChainRuntimeReady(chain: ModelChainConfig): void {
-  for (const entry of chain.models) {
-    if (!entry.modelConfig.baseUrl || !entry.modelConfig.apiKey) {
-      throw new RouteError(
-        500,
-        `Chain \`${chain.name}\` references model \`${entry.name}\` that is missing runtime configuration.`,
-      );
-    }
-  }
-}
-
-function ensureChainRequestCompatibility(
-  chain: ModelChainConfig,
-  stream: boolean,
-  usesTools: boolean,
-): void {
-  const activeModels = chain.models.filter((entry) => entry.modelConfig.status === "active");
-
-  if (stream) {
-    const unsupported = activeModels.find((entry) => !entry.modelConfig.supportsStreaming);
-    if (unsupported) {
-      throw new RouteError(400, `Model \`${unsupported.name}\` does not support streaming.`);
-    }
-  }
-
-  if (usesTools) {
-    const unsupported = activeModels.find((entry) => !entry.modelConfig.supportsTools);
-    if (unsupported) {
-      throw new RouteError(400, `Model \`${unsupported.name}\` does not support tools.`);
-    }
-  }
-}
-
-function createReadableStreamFromAsyncIterable(
-  iterable: AsyncIterable<string>,
-): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  const iterator = iterable[Symbol.asyncIterator]();
-
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const { value, done } = await iterator.next();
-      if (done) {
-        controller.close();
-        return;
-      }
-
-      controller.enqueue(encoder.encode(value));
-    },
-    async cancel() {
-      await iterator.return?.();
-    },
-  });
-}
-
-function setChainResponseHeaders(reply: FastifyReply, chain: ModelChainConfig): void {
-  reply.header("x-chain-model", `chain-${chain.name}`);
-  if (chain.status !== "active") {
-    reply.header("x-chain-status", chain.status);
   }
 }
 
@@ -1081,11 +583,9 @@ async function* translateStream(
 
 async function* translateAnthropicStream(
   upstreamStream: ReadableStream<Uint8Array>,
-  publicModel: string,
+  opts: TranslationOptions,
 ): AsyncGenerator<string> {
-  const translator = createAnthropicMessageStreamTranslator({
-    model: publicModel,
-  });
+  const translator = createAnthropicMessageStreamTranslator(opts);
 
   for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
     for (const frame of translator.push(chunk)) {
@@ -1096,35 +596,6 @@ async function* translateAnthropicStream(
   for (const frame of translator.flush()) {
     yield frame;
   }
-}
-
-async function* readableStreamToAsyncIterable(
-  stream: ReadableStream<Uint8Array>,
-): AsyncGenerator<Uint8Array> {
-  const reader = stream.getReader();
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        return;
-      }
-
-      yield value;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function listUnknownResponsesTopLevelFields(body: unknown): string[] {
-  if (!isRecord(body)) {
-    return [];
-  }
-
-  return Object.keys(body)
-    .filter((field) => !RESPONSES_ALLOWED_TOP_LEVEL_FIELDS.has(field))
-    .sort();
 }
 
 /**
@@ -1168,17 +639,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
 ) => {
   const log = app.log.child({ component: "responses-routes" });
   const clientCache = new Map<string, ChatCompletionsTransport>();
-  const unknownFieldCounters = new Map<string, { warn: number; enforce: number }>();
-
-  const incrementUnknownFieldCounter = (
-    publicModel: string,
-    mode: "warn" | "enforce",
-  ): number => {
-    const existing = unknownFieldCounters.get(publicModel) ?? { warn: 0, enforce: 0 };
-    existing[mode] += 1;
-    unknownFieldCounters.set(publicModel, existing);
-    return existing[mode];
-  };
+  const unknownFieldCounters = new Map<string, UnknownFieldCounters>();
 
   // Per-call timeout/retry settings threaded from the chain executor's
   // `resolveEffectiveSettings` (chain path) or `options.config.requestTimeoutMs`
@@ -1257,702 +718,110 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     return configured;
   };
 
-  const responsesHandler = async (
-    request: FastifyRequest<{ Body: unknown }>,
-    reply: FastifyReply,
-  ) => {
-    try {
-      const parsedRequest = parseResponseRequest(request.body);
-      log.info(
-        {
-          requestId: request.id,
-          path: request.url,
-          stream: parsedRequest.stream ?? false,
-          requestedModel: parsedRequest.model ?? null,
-        },
-        "Handling /responses request.",
-      );
-      const copilotModel = getCopilotProxyModelOrThrow(options, parsedRequest.model);
-      if (copilotModel) {
-        if (parsedRequest.stream && !copilotModel.capabilities.supports_streaming) {
-          throw new RouteError(
-            400,
-            `Model \`${copilotModel.id}\` does not support streaming.`,
-          );
-        }
+  // --- Request pipeline ----------------------------------------------------
+  // The shared copilot-proxy → chain → direct-model control flow lives in
+  // `request-pipeline.ts` behind a `Surface` strategy. Each handler below is a
+  // one-line delegation; the three surfaces supply the per-surface parsers and
+  // translators. See `src/routes/request-pipeline.ts` for the rationale and
+  // `CONTEXT.md` for the canonical-surface / pivot vocabulary.
+  const pipeline = createRequestPipeline({
+    config: options.config,
+    log,
+    ...(options.copilotProxyRegistry !== undefined
+      ? { copilotProxyRegistry: options.copilotProxyRegistry }
+      : {}),
+    ...(options.allowedPrefixes !== undefined
+      ? { allowedPrefixes: options.allowedPrefixes }
+      : {}),
+    getClient,
+    unknownFieldCounters,
+  });
 
-        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
-          throw new RouteError(
-            400,
-            `Model \`${copilotModel.id}\` does not support tools.`,
-          );
-        }
-
-        const upstreamRequest = buildChatCompletionRequest({
-          ...parsedRequest,
-          model: copilotModel.native_id,
-        });
-        const handle = dispatchCopilotProxyRequest(options, copilotModel, upstreamRequest);
-        const translationOptions = buildTranslationOptions(parsedRequest, copilotModel.id);
-
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          return reply.send(
-            Readable.from(translateCopilotResponseStream(handle, copilotModel.id, translationOptions)),
-          );
-        }
-
-        const copilotResponse = await collectCopilotCompletion(handle, copilotModel.id);
-        return reply.code(200).send(
-          translateChatCompletionResponse(copilotResponse, translationOptions),
-        );
-      }
-
-      const selectedTarget = resolveModel(options.config, parsedRequest.model);
-      if (isChainDescriptor(selectedTarget)) {
-        const chain = selectedTarget.chain;
-        ensureChainRuntimeReady(chain);
-        ensureChainRequestCompatibility(
-          chain,
-          parsedRequest.stream ?? false,
-          requestUsesTools(parsedRequest),
-        );
-
-        const upstreamRequest = buildChatCompletionRequest({
-          ...parsedRequest,
-          model: chain.name,
-        });
-        const translationOptions = buildTranslationOptions(
-          parsedRequest,
-          `chain-${chain.name}`,
-        );
-
-        setChainResponseHeaders(reply, chain);
-
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          const disconnectController = new AbortController();
-          request.raw.once("close", () => disconnectController.abort());
-          return reply.send(
-            Readable.from(
-              translateStream(
-                createReadableStreamFromAsyncIterable(
-                  executeChainStream({
-                    descriptor: selectedTarget,
-                    upstreamRequest,
-                    transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-                    gatewayTimeoutMs: options.config.requestTimeoutMs,
-                    gatewayMaxRetries: options.config.maxRetries,
-                    disconnectSignal: disconnectController.signal,
-                    logger: log,
-                  }),
-                ),
-                translationOptions,
-              ),
-            ),
-          );
-        }
-
-        const upstreamResponse = await executeChain({
-          descriptor: selectedTarget,
-          upstreamRequest,
-          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-          gatewayTimeoutMs: options.config.requestTimeoutMs,
-          gatewayMaxRetries: options.config.maxRetries,
-          logger: log,
-        });
-        return reply.code(200).send(
-          translateChatCompletionResponse(upstreamResponse, translationOptions),
-        );
-      }
-
-      const selectedModel = selectedTarget;
-      ensureModelRuntimeReady(selectedModel);
-      ensureModelActive(selectedModel);
-
-      const supportsStreaming = selectedModel.supportsStreaming;
-      const supportsTools = selectedModel.supportsTools;
-      const unknownFieldMode = selectedModel.unknownFieldMode;
-      const unknownTopLevelFields = listUnknownResponsesTopLevelFields(request.body);
-
-      if (unknownTopLevelFields.length > 0) {
-        const unknownFieldModeCount = incrementUnknownFieldCounter(
-          selectedModel.name,
-          unknownFieldMode,
-        );
-
-        log.warn(
-          {
-            requestId: request.id,
-            publicModel: selectedModel.name,
-            unknownFieldMode,
-            unknownFields: unknownTopLevelFields,
-            unknownFieldCount: unknownTopLevelFields.length,
-            unknownFieldModeCount,
-          },
-          "Detected unknown top-level /responses request fields.",
-        );
-
-        if (unknownFieldMode === "enforce") {
-          throw new RouteError(400, "Unknown /responses fields.", {
-            unknown_fields: unknownTopLevelFields,
-          });
-        }
-      }
-
-      if (parsedRequest.stream && !supportsStreaming) {
-        throw new RouteError(
-          400,
-          `Model \`${selectedModel.name}\` does not support streaming.`,
-        );
-      }
-
-      if (requestUsesTools(parsedRequest) && !supportsTools) {
-        throw new RouteError(
-          400,
-          `Model \`${selectedModel.name}\` does not support tools.`,
-        );
-      }
-
-      log.debug(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-          upstreamModel: selectedModel.upstreamModel,
-          upstreamBaseUrl: selectedModel.baseUrl,
-        },
-        "Selected upstream target for request.",
-      );
-      const upstreamRequest = buildChatCompletionRequest({
-        ...parsedRequest,
-        model: selectedModel.upstreamModel,
-      });
-      const translationOptions = buildTranslationOptions(
-        parsedRequest,
-        selectedModel.name,
-      );
-      const client = getClient(selectedModel);
-      const timeoutMs = options.config.requestTimeoutMs;
-
-      if (parsedRequest.stream) {
-        log.info(
-          {
-            requestId: request.id,
-            publicModel: selectedModel.name,
-          },
-          "Proxying streaming response request upstream.",
-        );
-        // Shared AbortController so a client disconnect aborts the upstream
-        // fetch (via the SDK RequestOptions.signal) AND is observed by the
-        // in-stream watchdog / consumer loop. The disconnect listener is armed
-        // only AFTER the upstream stream is established (see
-        // `createUpstreamDisconnectController`): arming before the `await`
-        // forwards Fastify's spurious early `request.raw` 'close' (fired once
-        // the request body is consumed) and aborts the SDK call before it
-        // starts — surfacing as `APIUserAbortError` → 502.
-        const { controller: disconnectController, arm: armDisconnect } =
-          createUpstreamDisconnectController(request);
-        const upstreamStream = await client.createCompletionStream(
-          upstreamRequest,
-          request.id,
-          {
-            timeoutMs,
-            signal: disconnectController.signal,
-            abortController: disconnectController,
-          },
-        );
-        armDisconnect();
-
-        setSseHeaders(reply.code(200))
-          .header("cache-control", "no-cache, no-transform")
-          .header("connection", "keep-alive")
-          .header("x-accel-buffering", "no");
-
-        return reply.send(
-          Readable.from(translateStream(upstreamStream, translationOptions)),
-        );
-      }
-
-      log.info(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-        },
-        "Proxying non-stream response request upstream.",
-      );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
-        timeoutMs,
-      });
-      return reply.code(200).send(
-        translateChatCompletionResponse(upstreamResponse, translationOptions),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error, log, "gateway", request.id);
-    }
+  // Responses surface: translates the Responses API to/from Chat Completions
+  // (the canonical pivot). Carries the Responses-only unknown-field policy and
+  // the per-surface copilot stream / exit translators.
+  const responsesSurface: Surface<ParsedResponseRequest> = {
+    format: "gateway",
+    parse: (body) => parseResponseRequest(body),
+    translatorsFor: () => ({
+      requestToCanonical: (parsed, upstreamModel) =>
+        buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
+      responseFromCanonical: (response, opts) =>
+        translateChatCompletionResponse(response, opts),
+      streamFromCanonical: (upstream, opts) =>
+        translateStream(upstream, opts),
+    }),
+    buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel),
+    copilotStreamTranslator: (handle, model, opts) =>
+      translateCopilotResponseStream(handle, model, opts ?? { model }),
+    handleUnknownFields: handleResponsesUnknownFields,
   };
 
-  const anthropicMessagesHandler = async (
-    request: FastifyRequest<{ Body: unknown }>,
-    reply: FastifyReply,
-  ) => {
-    try {
-      const parsedRequest = parseAnthropicMessagesRequest(request.body);
-      log.info(
-        {
-          requestId: request.id,
-          path: request.url,
-          stream: parsedRequest.stream ?? false,
-          requestedModel: parsedRequest.model ?? null,
-        },
-        "Handling /v1/messages request.",
-      );
-      const copilotModel = getCopilotProxyModelOrThrow(options, parsedRequest.model);
-      if (copilotModel) {
-        if (parsedRequest.stream && !copilotModel.capabilities.supports_streaming) {
-          throw new RouteError(
-            400,
-            `Model \`${copilotModel.id}\` does not support streaming.`,
-          );
-        }
-
-        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
-          throw new RouteError(
-            400,
-            `Model \`${copilotModel.id}\` does not support tools.`,
-          );
-        }
-
-        let upstreamRequest: ChatCompletionRequest;
+  // Anthropic surface: translates the Anthropic Messages API to/from Chat
+  // Completions. Carries the Anthropic-only 406 streaming fallback.
+  const anthropicSurface: Surface<ParsedAnthropicMessagesRequest> = {
+    format: "anthropic",
+    parse: (body) => parseAnthropicMessagesRequest(body),
+    translatorsFor: () => ({
+      requestToCanonical: (parsed, upstreamModel) => {
         try {
-          upstreamRequest = buildChatCompletionRequestFromAnthropic({
-            ...parsedRequest,
-            model: copilotModel.native_id,
-          });
+          return buildChatCompletionRequestFromAnthropic({ ...parsed, model: upstreamModel });
         } catch (error) {
-          throw new RouteError(
-            400,
-            error instanceof Error ? error.message : String(error),
-          );
+          throw new RouteError(400, error instanceof Error ? error.message : String(error));
         }
-
-        const handle = dispatchCopilotProxyRequest(options, copilotModel, upstreamRequest);
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          return reply.send(
-            Readable.from(translateCopilotAnthropicStream(handle, copilotModel.id)),
-          );
-        }
-
-        const copilotResponse = await collectCopilotCompletion(handle, copilotModel.id);
-        return reply.code(200).send(
-          translateChatCompletionResponseToAnthropic(copilotResponse, {
-            model: copilotModel.id,
-          }),
-        );
-      }
-
-      const selectedTarget = resolveModel(options.config, parsedRequest.model);
-      if (isChainDescriptor(selectedTarget)) {
-        const chain = selectedTarget.chain;
-        ensureChainRuntimeReady(chain);
-        ensureChainRequestCompatibility(
-          chain,
-          parsedRequest.stream ?? false,
-          requestUsesTools(parsedRequest),
-        );
-
-        let upstreamRequest: ChatCompletionRequest;
-        try {
-          upstreamRequest = buildChatCompletionRequestFromAnthropic({
-            ...parsedRequest,
-            model: chain.name,
-          });
-        } catch (error) {
-          throw new RouteError(
-            400,
-            error instanceof Error ? error.message : String(error),
-          );
-        }
-
-        setChainResponseHeaders(reply, chain);
-
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          const disconnectController = new AbortController();
-          request.raw.once("close", () => disconnectController.abort());
-          return reply.send(
-            Readable.from(
-              translateAnthropicStream(
-                createReadableStreamFromAsyncIterable(
-                  executeChainStream({
-                    descriptor: selectedTarget,
-                    upstreamRequest,
-                    transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-                    gatewayTimeoutMs: options.config.requestTimeoutMs,
-                    gatewayMaxRetries: options.config.maxRetries,
-                    disconnectSignal: disconnectController.signal,
-                    logger: log,
-                  }),
-                ),
-                `chain-${chain.name}`,
-              ),
-            ),
-          );
-        }
-
-        const upstreamResponse = await executeChain({
-          descriptor: selectedTarget,
-          upstreamRequest,
-          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-          gatewayTimeoutMs: options.config.requestTimeoutMs,
-          gatewayMaxRetries: options.config.maxRetries,
-          logger: log,
-        });
-        return reply.code(200).send(
-          translateChatCompletionResponseToAnthropic(upstreamResponse, {
-            model: `chain-${chain.name}`,
-          }),
-        );
-      }
-
-      const selectedModel = selectedTarget;
-      ensureModelRuntimeReady(selectedModel);
-      ensureModelActive(selectedModel);
-      const supportsStreaming = selectedModel.supportsStreaming;
-      const supportsTools = selectedModel.supportsTools;
-
-      if (parsedRequest.stream && !supportsStreaming) {
-        throw new RouteError(
-          400,
-          `Model \`${selectedModel.name}\` does not support streaming.`,
-        );
-      }
-
-      if (requestUsesTools(parsedRequest) && !supportsTools) {
-        throw new RouteError(
-          400,
-          `Model \`${selectedModel.name}\` does not support tools.`,
-        );
-      }
-
-      log.debug(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-          upstreamModel: selectedModel.upstreamModel,
-          upstreamBaseUrl: selectedModel.baseUrl,
-        },
-        "Selected upstream target for Anthropic request.",
-      );
-
-      let upstreamRequest: ChatCompletionRequest;
-      try {
-        upstreamRequest = buildChatCompletionRequestFromAnthropic({
-          ...parsedRequest,
-          model: selectedModel.upstreamModel,
-        });
-      } catch (error) {
-        throw new RouteError(
-          400,
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-
-      const client = getClient(selectedModel);
-      const timeoutMs = options.config.requestTimeoutMs;
-
-      if (parsedRequest.stream) {
-        log.info(
-          {
-            requestId: request.id,
-            publicModel: selectedModel.name,
-          },
-          "Proxying streaming Anthropic request upstream.",
-        );
-
-        // AbortController shared across the streaming attempt (and available
-        // to the 406-fallback path). The disconnect listener is armed only
-        // AFTER the upstream stream is established: arming before the `await`
-        // forwards Fastify's spurious early `request.raw` 'close' (fired once
-        // the request body is consumed) and aborts the SDK call before it
-        // starts — `APIUserAbortError` → 502. See
-        // `createUpstreamDisconnectController`.
-        const { controller: disconnectController, arm: armDisconnect } =
-          createUpstreamDisconnectController(request);
-        try {
-          const upstreamStream = await client.createCompletionStream(
-            upstreamRequest,
-            request.id,
-            {
-              timeoutMs,
-              signal: disconnectController.signal,
-              abortController: disconnectController,
-            },
-          );
-          armDisconnect();
-
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          return reply.send(
-            Readable.from(
-              translateAnthropicStream(upstreamStream, selectedModel.name),
-            ),
-          );
-        } catch (error) {
-          if (!(error instanceof UpstreamHttpError) || error.statusCode !== 406) {
-            throw error;
-          }
-
-          log.info(
-            {
-              requestId: request.id,
-              publicModel: selectedModel.name,
-              upstreamStatusCode: error.statusCode,
-            },
-            "Upstream rejected streaming Accept header; falling back to non-stream completion for Anthropic request.",
-          );
-
-          const { stream: _stream, ...nonStreamingUpstreamRequest } = upstreamRequest;
-          const upstreamResponse = await client.createCompletion(nonStreamingUpstreamRequest, request.id, {
-            timeoutMs,
-          });
-          const anthropicResponse = translateChatCompletionResponseToAnthropic(
-            upstreamResponse,
-            {
-              model: selectedModel.name,
-            },
-          );
-
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          return reply.send(
-            Readable.from(createAnthropicMessageResponseStream(anthropicResponse)),
-          );
-        }
-      }
-
-      log.info(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-        },
-        "Proxying non-stream Anthropic request upstream.",
-      );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
+      },
+      responseFromCanonical: (response, ctx) =>
+        translateChatCompletionResponseToAnthropic(response, ctx),
+      streamFromCanonical: (upstream, ctx) =>
+        translateAnthropicStream(upstream, ctx),
+    }),
+    copilotStreamTranslator: (handle, model) =>
+      translateCopilotAnthropicStream(handle, model),
+    onStream406: async ({ client, upstreamRequest, requestId, model, timeoutMs, reply }) => {
+      const { stream: _stream, ...nonStreamingUpstreamRequest } = upstreamRequest;
+      const upstreamResponse = await client.createCompletion(nonStreamingUpstreamRequest, requestId, {
         timeoutMs,
       });
-      return reply.code(200).send(
-        translateChatCompletionResponseToAnthropic(upstreamResponse, {
-          model: selectedModel.name,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error, log, "anthropic", request.id);
-    }
+      const anthropicResponse = translateChatCompletionResponseToAnthropic(upstreamResponse, {
+        model,
+      });
+
+      setSseHeaders(reply.code(200))
+        .header("cache-control", "no-cache, no-transform")
+        .header("connection", "keep-alive")
+        .header("x-accel-buffering", "no");
+
+      return reply.send(Readable.from(createAnthropicMessageResponseStream(anthropicResponse)));
+    },
   };
 
-  const chatCompletionsHandler = async (
+  // Chat Completions surface: speaks the canonical pivot natively. Identity
+  // translators (no transform in either direction); the upstream stream is
+  // forwarded byte-for-byte.
+  const chatCompletionsSurface: Surface<ParsedChatCompletionsRequest> = {
+    format: "openai",
+    parse: (body) => parseChatCompletionsRequest(body),
+    translatorsFor: () => ({
+      requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
+      responseFromCanonical: (response) => response,
+      streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+    }),
+  };
+
+  const responsesHandler = (
     request: FastifyRequest<{ Body: unknown }>,
     reply: FastifyReply,
-  ) => {
-    try {
-      const parsedRequest = parseChatCompletionsRequest(request.body);
-      log.info(
-        {
-          requestId: request.id,
-          path: request.url,
-          stream: parsedRequest.stream ?? false,
-          requestedModel: parsedRequest.model ?? null,
-        },
-        "Handling /v1/chat/completions request.",
-      );
+  ) => pipeline.handle(responsesSurface, request, reply);
 
-      const copilotModel = getCopilotProxyModelOrThrow(options, parsedRequest.model);
-      if (copilotModel) {
-        if (parsedRequest.stream && !copilotModel.capabilities.supports_streaming) {
-          throw new RouteError(
-            400,
-            `Model \`${copilotModel.id}\` does not support streaming.`,
-          );
-        }
+  const anthropicMessagesHandler = (
+    request: FastifyRequest<{ Body: unknown }>,
+    reply: FastifyReply,
+  ) => pipeline.handle(anthropicSurface, request, reply);
 
-        if (requestUsesTools(parsedRequest) && !copilotModel.capabilities.supports_tools) {
-          throw new RouteError(400, `Model \`${copilotModel.id}\` does not support tools.`);
-        }
-
-        const upstreamRequest: ChatCompletionRequest = {
-          ...parsedRequest,
-          model: copilotModel.native_id,
-        };
-        const handle = dispatchCopilotProxyRequest(options, copilotModel, upstreamRequest);
-
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          return reply.send(
-            Readable.from(createCopilotChatCompletionStream(handle, copilotModel.id)),
-          );
-        }
-
-        const copilotResponse = await collectCopilotCompletion(handle, copilotModel.id);
-        return reply.code(200).send(copilotResponse);
-      }
-
-      const selectedTarget = resolveModel(options.config, parsedRequest.model);
-      if (isChainDescriptor(selectedTarget)) {
-        const chain = selectedTarget.chain;
-        ensureChainRuntimeReady(chain);
-        ensureChainRequestCompatibility(
-          chain,
-          parsedRequest.stream ?? false,
-          requestUsesTools(parsedRequest),
-        );
-
-        const upstreamRequest: ChatCompletionRequest = {
-          ...parsedRequest,
-          model: chain.name,
-        };
-        setChainResponseHeaders(reply, chain);
-
-        if (parsedRequest.stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
-
-          const disconnectController = new AbortController();
-          request.raw.once("close", () => disconnectController.abort());
-          return reply.send(
-            Readable.from(
-              executeChainStream({
-                descriptor: selectedTarget,
-                upstreamRequest,
-                transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-                gatewayTimeoutMs: options.config.requestTimeoutMs,
-                gatewayMaxRetries: options.config.maxRetries,
-                disconnectSignal: disconnectController.signal,
-                logger: log,
-              }),
-            ),
-          );
-        }
-
-        const upstreamResponse = await executeChain({
-          descriptor: selectedTarget,
-          upstreamRequest,
-          transportFactory: (model, settings) => getClient(model.modelConfig, settings),
-          gatewayTimeoutMs: options.config.requestTimeoutMs,
-          gatewayMaxRetries: options.config.maxRetries,
-          logger: log,
-        });
-        return reply.code(200).send(upstreamResponse);
-      }
-
-      const selectedModel = selectedTarget;
-      ensureModelRuntimeReady(selectedModel);
-      ensureModelActive(selectedModel);
-
-      if (parsedRequest.stream && !selectedModel.supportsStreaming) {
-        throw new RouteError(
-          400,
-          `Model \`${selectedModel.name}\` does not support streaming.`,
-        );
-      }
-
-      if (requestUsesTools(parsedRequest) && !selectedModel.supportsTools) {
-        throw new RouteError(400, `Model \`${selectedModel.name}\` does not support tools.`);
-      }
-
-      log.debug(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-          upstreamModel: selectedModel.upstreamModel,
-          upstreamBaseUrl: selectedModel.baseUrl,
-        },
-        "Selected upstream target for chat completions request.",
-      );
-
-      const upstreamRequest: ChatCompletionRequest = {
-        ...parsedRequest,
-        model: selectedModel.upstreamModel,
-      };
-      const client = getClient(selectedModel);
-      const timeoutMs = options.config.requestTimeoutMs;
-
-      if (parsedRequest.stream) {
-        log.info(
-          {
-            requestId: request.id,
-            publicModel: selectedModel.name,
-          },
-          "Proxying streaming chat completions request upstream.",
-        );
-        // Disconnect listener armed after the upstream stream is established —
-        // see `createUpstreamDisconnectController`. Arming before the `await`
-        // forwards Fastify's spurious early `request.raw` 'close' and aborts
-        // the SDK call before it starts (`APIUserAbortError` → 502).
-        const { controller: disconnectController, arm: armDisconnect } =
-          createUpstreamDisconnectController(request);
-        const upstreamStream = await client.createCompletionStream(
-          upstreamRequest,
-          request.id,
-          {
-            timeoutMs,
-            signal: disconnectController.signal,
-            abortController: disconnectController,
-          },
-        );
-        armDisconnect();
-
-        setSseHeaders(reply.code(200))
-          .header("cache-control", "no-cache, no-transform")
-          .header("connection", "keep-alive")
-          .header("x-accel-buffering", "no");
-
-        return reply.send(Readable.from(readableStreamToAsyncIterable(upstreamStream)));
-      }
-
-      log.info(
-        {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-        },
-        "Proxying non-stream chat completions request upstream.",
-      );
-      const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
-        timeoutMs,
-      });
-      return reply.code(200).send(upstreamResponse);
-    } catch (error) {
-      return sendRouteError(reply, error, log, "openai", request.id);
-    }
-  };
+  const chatCompletionsHandler = (
+    request: FastifyRequest<{ Body: unknown }>,
+    reply: FastifyReply,
+  ) => pipeline.handle(chatCompletionsSurface, request, reply);
 
   const anthropicCountTokensHandler = async (
     request: FastifyRequest<{ Body: unknown }>,
@@ -2049,11 +918,6 @@ function hasUsableMessageContent(message: ResponseMessageItem): boolean {
     }
     return part.text.trim().length > 0;
   });
-}
-
-function normalizeOptionalString(value: string | undefined): string | undefined {
-  const normalized = value?.trim();
-  return normalized ? normalized : undefined;
 }
 
 function hasAnthropicVersionHeader(
@@ -2183,8 +1047,4 @@ function isResponseRole(value: unknown): value is ResponseMessageItem["role"] {
     value === "system" ||
     value === "developer"
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
