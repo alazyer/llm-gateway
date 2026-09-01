@@ -612,11 +612,12 @@ export function loadConfigForRuntime(
 ): RuntimeConfigLoadResult {
   const parsed = envSchema.parse(env);
 
-  // `copilotImport` is yaml-only: it is not backed by the gateway_config DB row
-  // (unlike copilotProxy / timeouts, which applyDatabaseFallbackConfig refreshes
-  // from the DB) and has no env override. Read it straight from the YAML source
-  // so `copilot_import_enabled: true` actually reaches app.ts route registration
-  // instead of being silently stubbed to the disabled default.
+  // `copilotImport`, `workspace`, and `rateLimitRpm` are now backed by the
+  // gateway_config DB row (migration 010): `applyDatabaseFallbackConfig` reads
+  // them from the DB and overrides whatever is set here. We still read
+  // `copilotImport` from YAML as the *seed* value so a first boot with
+  // `copilot_import_enabled: true` in the YAML (before any admin write) flows
+  // through — but once the DB row exists, its value wins.
   let copilotImport: CopilotImportConfig = DEFAULT_COPILOT_IMPORT_CONFIG;
   if (parsed.GATEWAY_CONFIG_PATH) {
     copilotImport = loadYamlConfig(parsed.GATEWAY_CONFIG_PATH, env).copilotImport;

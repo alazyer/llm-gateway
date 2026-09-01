@@ -3,7 +3,7 @@ import {
   parseOutputModalities,
   parseUpstreamSurface,
 } from "./config.js";
-import type { AppConfig, ConfigSourcePresence, GatewayModelConfig } from "./config.js";
+import type { AppConfig, ConfigSourcePresence, CopilotImportModelFilter, GatewayModelConfig } from "./config.js";
 import {
   getAllChains,
   getChainModels,
@@ -67,6 +67,31 @@ function parseCorsOrigin(value: string | null): string | string[] | undefined {
   }
 
   return value;
+}
+
+/**
+ * Parse the `copilot_import_model_filter` JSON column into the
+ * `{ include?, exclude? }` shape. Falls back to an empty filter on any parse
+ * error or shape mismatch, mirroring `parseCorsOrigin`'s defensive stance.
+ */
+function parseModelFilter(value: string): CopilotImportModelFilter {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const filter: CopilotImportModelFilter = {};
+      if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
+        filter.include = obj.include;
+      }
+      if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
+        filter.exclude = obj.exclude;
+      }
+      return filter;
+    }
+  } catch {
+    // Fall through to the empty filter.
+  }
+  return {};
 }
 
 function mapDbModelToGatewayModel(row: ModelRow, env: NodeJS.ProcessEnv): GatewayModelConfig {
@@ -212,6 +237,14 @@ export function applyDatabaseFallbackConfig(
       // The DB gateway_config row does not store a max_tokens column; carry
       // the cap resolved from YAML/env (default 10,000) through the DB fallback.
       maxTokens: baseConfig.copilotProxy?.maxTokens ?? 10_000,
+    },
+    workspace: {
+      enabled: gatewayConfig.workspace_enabled === 1,
+    },
+    rateLimitRpm: gatewayConfig.rate_limit_rpm,
+    copilotImport: {
+      enabled: gatewayConfig.copilot_import_enabled === 1,
+      modelFilter: parseModelFilter(gatewayConfig.copilot_import_model_filter),
     },
     models: [],
     modelChains: [],
