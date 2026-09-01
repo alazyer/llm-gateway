@@ -46,6 +46,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     unknown_field_mode: overrides.unknown_field_mode ?? "warn",
     unknown_field_window_requests: overrides.unknown_field_window_requests ?? 100,
     max_input_tokens: overrides.max_input_tokens ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     source: overrides.source ?? null,
     source_prefix: overrides.source_prefix ?? null,
     connection_id: overrides.connection_id ?? null,

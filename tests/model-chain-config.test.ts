@@ -160,6 +160,7 @@ model_chains:
       status_reason: "Copilot proxy registered",
       status_changed_at: 1_718_000_111,
       capabilities_json: null,
+      upstream_surface: "chat-completions",
       updated_at: 1_718_000_111,
     });
 

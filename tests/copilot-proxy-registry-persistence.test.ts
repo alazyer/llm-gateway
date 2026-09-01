@@ -79,6 +79,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     status_reason: overrides.status_reason ?? null,
     status_changed_at: overrides.status_changed_at ?? null,
     capabilities_json: overrides.capabilities_json ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     updated_at: overrides.updated_at ?? Math.floor(Date.now() / 1000),
     ...overrides,
   };

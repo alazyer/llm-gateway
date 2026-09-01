@@ -76,6 +76,7 @@ function bootApp() {
         status: "active",
         statusReason: "Seeded",
         statusChangedAt: 1_718_000_000,
+        upstreamSurface: "chat-completions",
       },
     ],
   });
@@ -256,6 +257,7 @@ describe("refreshRuntimeModels unit", () => {
           status: "active",
           statusReason: "Seeded",
           statusChangedAt: 1_718_000_000,
+        upstreamSurface: "chat-completions",
         },
         {
           name: "gpt-5",
@@ -274,6 +276,7 @@ describe("refreshRuntimeModels unit", () => {
           status: "active",
           statusReason: "Seeded",
           statusChangedAt: 1_718_000_000,
+        upstreamSurface: "chat-completions",
         },
       ],
     });

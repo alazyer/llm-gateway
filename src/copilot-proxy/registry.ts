@@ -405,6 +405,10 @@ export class CopilotProxyConnectionRegistry {
         // Copilot proxy registrations do not carry a context window today; NULL
         // means "unknown" and the field is omitted from import discovery.
         max_input_tokens: null,
+        // Copilot-registered models are reached via the proxy WebSocket, which
+        // speaks Chat Completions internally (the canonical pivot); the
+        // upstream_surface reflects that.
+        upstream_surface: "chat-completions",
         updated_at: now,
       };
 

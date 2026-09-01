@@ -60,6 +60,7 @@ function makeModel(overrides: Partial<GatewayModelConfig> & { name: string }): G
     status: "active",
     statusReason: "Loaded from config",
     statusChangedAt: 1_718_000_000,
+    upstreamSurface: "chat-completions",
     ...overrides,
   };
 }

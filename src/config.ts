@@ -34,6 +34,7 @@ const yamlModelSchema = z
     unknown_field_mode: z.enum(["warn", "enforce"]).default("warn"),
     unknown_field_window_requests: z.coerce.number().int().positive().default(100),
     max_input_tokens: z.coerce.number().int().positive().optional(),
+    upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).default("chat-completions"),
   })
   .superRefine((value, ctx) => {
     if (value.api_key) {
@@ -106,6 +107,49 @@ const yamlGatewaySchema = z.object({
  */
 export type InputModality = "text" | "image" | "audio" | "video";
 export type OutputModality = "text" | "image";
+
+/**
+ * The wire protocol an upstream model speaks natively. A model whose upstream
+ * surface is Chat Completions (today, every model) receives a
+ * `ChatCompletionRequest` and returns a `ChatCompletionResponse` / SSE stream;
+ * future models may speak Responses or Anthropic Messages natively.
+ *
+ * `upstream_surface` is a real, non-null property of a model (stored with a
+ * `DEFAULT 'chat-completions'`), not an "unknown" sentinel: a model always has
+ * one. Enumerated in the YAML schema so an invalid value fails at config load.
+ */
+export type UpstreamSurface = "chat-completions" | "responses" | "anthropic-messages";
+
+/**
+ * The gateway's canonical surface — the internal hub (pivot) that the
+ * Copilot-proxy and chain branches speak on the way in, and that all Responses /
+ * Anthropic exit translation translates *from*. A type alias naming the pivot,
+ * not a separately-configurable runtime surface.
+ */
+export type CanonicalSurface = "chat-completions";
+
+/**
+ * The known `upstream_surface` values, used to validate the YAML enum and the
+ * DB column. Kept in sync with {@link UpstreamSurface}.
+ */
+const UPSTREAM_SURFACE_VALUES: readonly UpstreamSurface[] = [
+  "chat-completions",
+  "responses",
+  "anthropic-messages",
+];
+
+/**
+ * Coerce a raw DB row value into a validated {@link UpstreamSurface}, falling
+ * back to the canonical pivot (`"chat-completions"`) for any unrecognized
+ * value. The column is NOT NULL with a validated default, so the fallback only
+ * guards against manually-edited rows.
+ */
+export function parseUpstreamSurface(raw: string | null | undefined): UpstreamSurface {
+  if (raw && (UPSTREAM_SURFACE_VALUES as readonly string[]).includes(raw)) {
+    return raw as UpstreamSurface;
+  }
+  return "chat-completions";
+}
 
 const INPUT_MODALITY_VALUES: readonly InputModality[] = ["text", "image", "audio", "video"];
 const OUTPUT_MODALITY_VALUES: readonly OutputModality[] = ["text", "image"];
@@ -230,6 +274,8 @@ export interface GatewayModelConfig {
    * the reverse-import discovery endpoint as `max_input_tokens` when known.
    */
   maxInputTokens: number | null;
+  /** Wire protocol the upstream model speaks natively; see {@link UpstreamSurface}. */
+  upstreamSurface: UpstreamSurface;
   status: "active" | "inactive";
   statusReason: string | null;
   statusChangedAt: number | null;
@@ -342,6 +388,7 @@ function normalizeModelEntry(
     unknownFieldMode: value.unknown_field_mode,
     unknownFieldWindowRequests: value.unknown_field_window_requests,
     maxInputTokens: value.max_input_tokens ?? null,
+    upstreamSurface: value.upstream_surface,
     status: "active",
     statusReason: "Configured from gateway config.",
     statusChangedAt: getCurrentTimestamp(),

@@ -31,6 +31,8 @@ export interface ModelRow {
   capabilities_json: string | null;
   /** Maximum input context window in tokens, or NULL when unknown. */
   max_input_tokens: number | null;
+  /** Wire protocol the upstream model speaks natively (e.g. "chat-completions"). */
+  upstream_surface: string;
   updated_at: number;
 }
 

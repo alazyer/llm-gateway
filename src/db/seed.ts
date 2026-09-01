@@ -94,6 +94,7 @@ export function seedFromConfig(config: AppConfig): void {
         status_changed_at: now,
         capabilities_json: null,
         max_input_tokens: model.maxInputTokens,
+        upstream_surface: model.upstreamSurface,
         updated_at: now,
       };
       insertModel(row);

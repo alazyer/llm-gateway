@@ -1,6 +1,7 @@
 import {
   parseInputModalities,
   parseOutputModalities,
+  parseUpstreamSurface,
 } from "./config.js";
 import type { AppConfig, ConfigSourcePresence, GatewayModelConfig } from "./config.js";
 import {
@@ -83,6 +84,7 @@ function mapDbModelToGatewayModel(row: ModelRow, env: NodeJS.ProcessEnv): Gatewa
     unknownFieldMode: row.unknown_field_mode === "enforce" ? "enforce" : "warn",
     unknownFieldWindowRequests: row.unknown_field_window_requests,
     maxInputTokens: row.max_input_tokens,
+    upstreamSurface: parseUpstreamSurface(row.upstream_surface),
     status: row.status === "inactive" ? "inactive" : "active",
     statusReason: row.status_reason,
     statusChangedAt: row.status_changed_at,
@@ -106,6 +108,7 @@ function createBrokenModelConfig(modelName: string): GatewayModelConfig {
     unknownFieldMode: "warn",
     unknownFieldWindowRequests: 100,
     maxInputTokens: null,
+    upstreamSurface: "chat-completions",
     status: "inactive",
     statusReason: "Missing model row in database.",
     statusChangedAt: now,

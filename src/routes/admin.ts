@@ -65,6 +65,7 @@ interface AdminModelDetail extends AdminModelSummary {
   unknown_field_mode: string;
   unknown_field_window_requests: number;
   max_input_tokens: number | null;
+  upstream_surface: string;
   source: string | null;
   source_prefix: string | null;
   connection_id: string | null;
@@ -136,6 +137,7 @@ const createModelSchema = z.object({
   unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
   unknown_field_window_requests: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().nullable().optional(),
+  upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).optional(),
   source: z.string().optional(),
   source_prefix: z.string().nullable().optional(),
 });
@@ -152,6 +154,7 @@ const updateModelSchema = z.object({
   unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
   unknown_field_window_requests: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().nullable().optional(),
+  upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).optional(),
   source: z.string().optional(),
   source_prefix: z.string().nullable().optional(),
   status: z.enum(["active", "inactive"]).optional(),
@@ -254,6 +257,7 @@ function modelRowToDetail(row: ModelRow): AdminModelDetail {
     unknown_field_mode: row.unknown_field_mode,
     unknown_field_window_requests: row.unknown_field_window_requests,
     max_input_tokens: row.max_input_tokens,
+    upstream_surface: row.upstream_surface,
     source: row.source,
     source_prefix: row.source_prefix,
     connection_id: row.connection_id,
@@ -434,6 +438,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       unknown_field_mode: body.unknown_field_mode ?? "warn",
       unknown_field_window_requests: body.unknown_field_window_requests ?? 100,
       max_input_tokens: body.max_input_tokens ?? null,
+      upstream_surface: body.upstream_surface ?? "chat-completions",
       source: body.source ?? "static",
       source_prefix: body.source_prefix ?? null,
       connection_id: null,
@@ -481,6 +486,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     if (body.unknown_field_mode !== undefined) partial.unknown_field_mode = body.unknown_field_mode;
     if (body.unknown_field_window_requests !== undefined) partial.unknown_field_window_requests = body.unknown_field_window_requests;
     if (body.max_input_tokens !== undefined) partial.max_input_tokens = body.max_input_tokens;
+    if (body.upstream_surface !== undefined) partial.upstream_surface = body.upstream_surface;
     if (body.source !== undefined) partial.source = body.source;
     if (body.source_prefix !== undefined) partial.source_prefix = body.source_prefix ?? null;
 
