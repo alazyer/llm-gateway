@@ -171,6 +171,34 @@ Validation behavior:
 curl http://localhost:3000/healthz
 ```
 
+## End-to-end verification
+
+Two reusable helpers codify the post-merge acceptance matrix (2 prompts × 3
+endpoints = 6 request/response pairs, all non-streaming). They talk to a
+**live** gateway, so start one on a non-default port first:
+
+```bash
+PORT=3002 pnpm dev
+```
+
+**Shell script** — prints a Go/No-Go table, no `jq`/`node` required:
+
+```bash
+E2E_BASE_URL=http://localhost:3002 E2E_MODEL=glm-5.1 E2E_AUTH=<token> ./scripts/e2e-verify.sh
+```
+
+Set `E2E_AUTH` only when gateway auth (`gateway_auth_token_env`) is configured.
+Exits `0` on 6/6 pass, `1` otherwise.
+
+**Vitest suite** — same matrix, integrated into the test runner. It is opt-in:
+set `E2E_BASE_URL` to run it, otherwise it skips so `pnpm test` stays green in
+CI without a gateway.
+
+```bash
+E2E_BASE_URL=http://localhost:3002 E2E_MODEL=glm-5.1 E2E_AUTH=<token> pnpm test e2e-endpoints
+```
+
+
 ## Logging
 
 The gateway logs:
