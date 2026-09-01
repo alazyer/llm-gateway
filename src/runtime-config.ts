@@ -34,6 +34,10 @@ function createDefaultGatewayConfigRow(): GatewayConfigRow {
     copilot_proxy_heartbeat_timeout_ms: 10000,
     copilot_proxy_max_inflight_per_connection: 4,
     copilot_proxy_allowed_prefixes: "[\"copilot-\"]",
+    workspace_enabled: 0,
+    rate_limit_rpm: 0,
+    copilot_import_enabled: 0,
+    copilot_import_model_filter: "{}",
   };
 }
 

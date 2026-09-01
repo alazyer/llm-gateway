@@ -8,7 +8,7 @@
  * in a single transaction so that a partial seed never persists.
  */
 
-import type { AppConfig } from "../config.js";
+import type { AppConfig, CopilotImportModelFilter } from "../config.js";
 import type {
   ModelRow,
   ModelChainRow,
@@ -48,6 +48,11 @@ function serialiseCorsOrigin(origin: string | string[] | undefined): string | nu
 /** Serialise the copilot-proxy allowed prefixes as a JSON string. */
 function serialisePrefixes(prefixes: string[]): string {
   return JSON.stringify(prefixes);
+}
+
+/** Serialise the copilot-import model filter object as a JSON string. */
+function serialiseModelFilter(filter: CopilotImportModelFilter): string {
+  return JSON.stringify(filter);
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +150,10 @@ export function seedFromConfig(config: AppConfig): void {
       copilot_proxy_heartbeat_timeout_ms: config.copilotProxy?.heartbeatTimeoutMs ?? 10000,
       copilot_proxy_max_inflight_per_connection: config.copilotProxy?.maxInflightPerConnection ?? 4,
       copilot_proxy_allowed_prefixes: serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? ["copilot-"]),
+      workspace_enabled: boolToInt(config.workspace.enabled),
+      rate_limit_rpm: config.rateLimitRpm,
+      copilot_import_enabled: boolToInt(config.copilotImport?.enabled ?? false),
+      copilot_import_model_filter: serialiseModelFilter(config.copilotImport?.modelFilter ?? {}),
     };
     insertGatewayConfig(gatewayConfigRow);
 

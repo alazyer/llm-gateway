@@ -113,6 +113,8 @@ describe("Seeding from YAML", () => {
       maxRetries: 0,
       maxBodySizeKb: 1024,
       healthProbeEnabled: false,
+      workspace: { enabled: false },
+      rateLimitRpm: 0,
       models: [
         {
           name: "glm-5",
@@ -180,6 +182,8 @@ outputModalities: ["text"],
       maxRetries: 0,
       maxBodySizeKb: 1024,
       healthProbeEnabled: false,
+      workspace: { enabled: false },
+      rateLimitRpm: 0,
       models: [
         {
           name: "glm-5",
@@ -265,6 +269,8 @@ outputModalities: ["text"],
       maxRetries: 2,
       maxBodySizeKb: 2048,
       healthProbeEnabled: true,
+      workspace: { enabled: false },
+      rateLimitRpm: 0,
       gatewayAuthToken: "test-token",
       gatewayAuthTokenEnv: "GW_TOKEN",
       corsOrigin: "*",
@@ -380,6 +386,8 @@ describe("Idempotent seeding", () => {
       maxRetries: 0,
       maxBodySizeKb: 1024,
       healthProbeEnabled: false,
+      workspace: { enabled: false },
+      rateLimitRpm: 0,
       models: [
         {
           name: "glm-5",
@@ -420,6 +428,8 @@ outputModalities: ["text"],
       maxRetries: 0,
       maxBodySizeKb: 1024,
       healthProbeEnabled: false,
+      workspace: { enabled: false },
+      rateLimitRpm: 0,
       models: [
         {
           name: "glm-5",

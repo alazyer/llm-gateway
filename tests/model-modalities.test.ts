@@ -83,6 +83,7 @@ function makeConfig(
     maxBodySizeKb: 1024,
     healthProbeEnabled: false,
     workspace: { enabled: false },
+    rateLimitRpm: 0,
     gatewayAuthToken: GATEWAY_AUTH_TOKEN,
     models,
     modelChains: chains.length > 0 ? chains : undefined,

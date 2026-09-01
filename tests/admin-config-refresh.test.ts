@@ -43,6 +43,7 @@ function baseConfig(): AppConfig {
     maxBodySizeKb: 1024,
     healthProbeEnabled: false,
     workspace: { enabled: false },
+    rateLimitRpm: 0,
     gatewayAuthToken: GATEWAY_AUTH_TOKEN,
     // Empty: the DB is the source of truth (mirrors server.ts using DB fallback).
     models: [],

@@ -636,8 +636,10 @@ export function insertGatewayConfig(config: GatewayConfigRow): void {
        copilot_proxy_token_ttl_seconds, copilot_proxy_heartbeat_interval_ms,
        copilot_proxy_heartbeat_timeout_ms,
        copilot_proxy_max_inflight_per_connection,
-       copilot_proxy_allowed_prefixes
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       copilot_proxy_allowed_prefixes,
+       workspace_enabled, rate_limit_rpm,
+       copilot_import_enabled, copilot_import_model_filter
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     config.id,
     config.default_model,
@@ -654,6 +656,10 @@ export function insertGatewayConfig(config: GatewayConfigRow): void {
     config.copilot_proxy_heartbeat_timeout_ms,
     config.copilot_proxy_max_inflight_per_connection,
     config.copilot_proxy_allowed_prefixes,
+    config.workspace_enabled,
+    config.rate_limit_rpm,
+    config.copilot_import_enabled,
+    config.copilot_import_model_filter,
   );
 }
 
@@ -681,6 +687,10 @@ export function updateGatewayConfig(
     "copilot_proxy_heartbeat_timeout_ms",
     "copilot_proxy_max_inflight_per_connection",
     "copilot_proxy_allowed_prefixes",
+    "workspace_enabled",
+    "rate_limit_rpm",
+    "copilot_import_enabled",
+    "copilot_import_model_filter",
   ];
 
   const setClauses: string[] = [];

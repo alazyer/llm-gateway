@@ -96,6 +96,10 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     copilot_proxy_heartbeat_timeout_ms: overrides?.copilot_proxy_heartbeat_timeout_ms ?? 10000,
     copilot_proxy_max_inflight_per_connection: overrides?.copilot_proxy_max_inflight_per_connection ?? 4,
     copilot_proxy_allowed_prefixes: overrides?.copilot_proxy_allowed_prefixes ?? '["copilot-"]',
+    workspace_enabled: overrides?.workspace_enabled ?? 0,
+    rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
+    copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
+    copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
   };
 }
 
