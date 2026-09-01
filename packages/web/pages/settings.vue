@@ -23,6 +23,9 @@
         <div class="flex flex-col gap-1">
           <h2 class="font-semibold text-slate-950 dark:text-white">Gateway configuration</h2>
           <p class="text-sm text-slate-500 dark:text-slate-400">Changes are persisted through the admin database API.</p>
+          <p class="mt-1 text-xs text-amber-600 dark:text-amber-400">
+            Gateway-level settings (auth, rate limit, workspace, copilot import, copilot proxy, CORS) apply on the next gateway restart.
+          </p>
         </div>
       </template>
 
@@ -79,6 +82,30 @@
           <UInput v-model="editForm.copilot_proxy_allowed_prefixes" placeholder="copilot-" />
         </UFormField>
 
+        <UFormField label="Gateway Auth Token Env Var" name="gateway_auth_token_env" class="lg:col-span-2">
+          <UInput v-model="editForm.gateway_auth_token_env" placeholder="e.g. GATEWAY_AUTH_TOKEN (leave empty to disable auth)" />
+        </UFormField>
+
+        <UFormField label="Workspace Mode Enabled" name="workspace_enabled">
+          <USwitch v-model="editForm.workspace_enabled" />
+        </UFormField>
+
+        <UFormField label="Rate Limit (requests per minute, 0 = off)" name="rate_limit_rpm">
+          <UInput v-model.number="editForm.rate_limit_rpm" type="number" />
+        </UFormField>
+
+        <UFormField label="Copilot Import Enabled" name="copilot_import_enabled">
+          <USwitch v-model="editForm.copilot_import_enabled" />
+        </UFormField>
+
+        <UFormField label="Copilot Import Filter — Include (comma-separated globs)" name="copilot_import_filter_include" class="lg:col-span-2">
+          <UInput v-model="editForm.copilot_import_filter_include" placeholder="e.g. copilot-,u0047928- (empty = all)" />
+        </UFormField>
+
+        <UFormField label="Copilot Import Filter — Exclude (comma-separated globs)" name="copilot_import_filter_exclude" class="lg:col-span-2">
+          <UInput v-model="editForm.copilot_import_filter_exclude" placeholder="e.g. *-internal (empty = none)" />
+        </UFormField>
+
         <div class="flex items-center gap-3 lg:col-span-2">
           <UButton type="submit" icon="i-lucide-save" :loading="saving">Save configuration</UButton>
           <template v-if="saved">
@@ -115,6 +142,12 @@ const editForm = reactive({
   copilot_proxy_heartbeat_timeout_ms: 10000,
   copilot_proxy_max_inflight_per_connection: 4,
   copilot_proxy_allowed_prefixes: "copilot-",
+  gateway_auth_token_env: "",
+  workspace_enabled: false,
+  rate_limit_rpm: 0,
+  copilot_import_enabled: false,
+  copilot_import_filter_include: "",
+  copilot_import_filter_exclude: "",
 });
 
 async function loadConfig() {
@@ -136,7 +169,16 @@ async function loadConfig() {
     editForm.copilot_proxy_heartbeat_interval_ms = Number(res.gateway_config.copilot_proxy_heartbeat_interval_ms ?? 30000);
     editForm.copilot_proxy_heartbeat_timeout_ms = Number(res.gateway_config.copilot_proxy_heartbeat_timeout_ms ?? 10000);
     editForm.copilot_proxy_max_inflight_per_connection = Number(res.gateway_config.copilot_proxy_max_inflight_per_connection ?? 4);
-    editForm.copilot_proxy_allowed_prefixes = String(res.gateway_config.copilot_proxy_allowed_prefixes ?? "copilot-");
+    editForm.copilot_proxy_allowed_prefixes = Array.isArray(res.gateway_config.copilot_proxy_allowed_prefixes)
+      ? res.gateway_config.copilot_proxy_allowed_prefixes.join(", ")
+      : String(res.gateway_config.copilot_proxy_allowed_prefixes ?? "copilot-");
+    editForm.gateway_auth_token_env = String(res.gateway_config.gateway_auth_token_env ?? "");
+    editForm.workspace_enabled = !!res.gateway_config.workspace_enabled;
+    editForm.rate_limit_rpm = Number(res.gateway_config.rate_limit_rpm ?? 0);
+    editForm.copilot_import_enabled = !!res.gateway_config.copilot_import_enabled;
+    const filter = res.gateway_config.copilot_import_model_filter ?? {};
+    editForm.copilot_import_filter_include = Array.isArray(filter.include) ? filter.include.join(", ") : "";
+    editForm.copilot_import_filter_exclude = Array.isArray(filter.exclude) ? filter.exclude.join(", ") : "";
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : "Unexpected error while loading gateway configuration.";
   } finally {
@@ -165,6 +207,20 @@ async function onSave() {
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      gateway_auth_token_env: editForm.gateway_auth_token_env.trim() || null,
+      workspace_enabled: editForm.workspace_enabled,
+      rate_limit_rpm: editForm.rate_limit_rpm,
+      copilot_import_enabled: editForm.copilot_import_enabled,
+      copilot_import_model_filter: {
+        include: editForm.copilot_import_filter_include
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        exclude: editForm.copilot_import_filter_exclude
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      },
     };
     await api.patchGatewayConfig(payload);
     saved.value = true;
