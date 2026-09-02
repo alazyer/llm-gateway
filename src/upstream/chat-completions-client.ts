@@ -1,12 +1,28 @@
 import type { ChatCompletionRequest, ChatCompletionResponse } from "../contracts.js";
 import OpenAI, { APIError, APIConnectionTimeoutError } from "openai";
 
-interface LoggerLike {
-  debug(context: unknown, message?: string): void;
-  info(context: unknown, message?: string): void;
-  warn(context: unknown, message?: string): void;
-  error(context: unknown, message?: string): void;
-}
+import {
+  type LoggerLike,
+  type PerRequestOptions,
+  type UpstreamTransport,
+  UpstreamHttpError,
+  UpstreamTimeoutError,
+  createSseReadableStream,
+  ensureTrailingSlash,
+  toErrorMessage,
+} from "./transport.js";
+
+// Re-export the shared helpers so existing import sites
+// (`app.ts`, `chain-executor.ts`, `ai-chat.ts`, `error-senders.ts`) continue to
+// resolve them from this module — behavior-preserving. The canonical home is now
+// `transport.ts`; these re-exports keep the import path stable.
+export {
+  type PerRequestOptions,
+  UpstreamHttpError,
+  UpstreamTimeoutError,
+  type LoggerLike,
+  createSseReadableStream,
+};
 
 export interface ChatCompletionsClientOptions {
   baseUrl: string;
@@ -28,70 +44,16 @@ export interface ChatCompletionsClientOptions {
 }
 
 /**
- * Per-call overrides applied to a single `createCompletion` /
- * `createCompletionStream` invocation. A field that is `undefined` falls back
- * to the client's instance-level default; if that is also unset, the OpenAI
- * SDK's built-in default applies.
+ * The chat-completions specialization of {@link UpstreamTransport}. Kept as a
+ * named alias (NOT renamed to `UpstreamTransport`) so its 5 existing import
+ * sites — `app.ts`, `chain-executor.ts`, `ai-chat.ts`, `responses.ts`,
+ * `request-pipeline.ts` — compile unchanged. Only `ctx.getClient` widens its
+ * return type to the generalized `UpstreamTransport`.
  */
-export interface PerRequestOptions {
-  timeoutMs?: number;
-  maxRetries?: number;
-  /**
-   * Optional `AbortSignal` forwarded to the OpenAI SDK `RequestOptions.signal`
-   * (aborting the upstream `fetch`) and into `createSseReadableStream` (so the
-   * watchdog and consumer loop observe abort). Used to abort upstream when the
-   * downstream client disconnects.
-   */
-  signal?: AbortSignal;
-  /**
-   * The `AbortController` owning `signal`. Provided ONLY on streaming calls so
-   * the in-stream watchdog can `abort()` the upstream fetch to unblock a true
-   * stall (a `for await` parked in `.next()` with no chunk arriving is only
-   * unblockable by aborting the underlying fetch). Not forwarded to the SDK —
-   * `signal` already is. Optional: a route may pass `signal` alone; then the
-   * watchdog still surfaces 504 via `controller.error()` but cannot release the
-   * parked input iterator until the stream ends naturally.
-   */
-  abortController?: AbortController;
-}
-
-export interface ChatCompletionsTransport {
-  createCompletion(request: ChatCompletionRequest, requestId?: string, options?: PerRequestOptions): Promise<ChatCompletionResponse>;
-  createCompletionStream(request: ChatCompletionRequest, requestId?: string, options?: PerRequestOptions): Promise<ReadableStream<Uint8Array>>;
-}
-
-export class UpstreamHttpError extends Error {
-  public readonly statusCode: number;
-  public readonly statusText: string;
-  public readonly body: string;
-
-  public constructor(statusCode: number, statusText: string, body: string) {
-    super(`Upstream /chat/completions request failed with ${statusCode} ${statusText}.`);
-    this.name = "UpstreamHttpError";
-    this.statusCode = statusCode;
-    this.statusText = statusText;
-    this.body = body;
-  }
-}
-
-/**
- * Raised when an upstream request times out — either the OpenAI SDK's
- * per-call `timeout` fires on the initial fetch
- * (`APIConnectionTimeoutError`), or the in-stream watchdog detects a
- * first-chunk / inter-chunk stall. A subclass of `UpstreamHttpError` so the
- * existing `sendError` / `sendAnthropicError` / `sendOpenAiError` branches
- * (which render `error.statusCode`) produce a 504 response with no per-route
- * error-path changes. The `statusText` is the stable label
- * `"Upstream Timeout"` (NOT the SDK's `constructor.name`), which is what
- * ai-chat's `isConnectionFailure` string gate keys off — after this change a
- * timeout no longer matches that gate and passes through as 504.
- */
-export class UpstreamTimeoutError extends UpstreamHttpError {
-  public constructor(body: string) {
-    super(504, "Upstream Timeout", body);
-    this.name = "UpstreamTimeoutError";
-  }
-}
+export type ChatCompletionsTransport = UpstreamTransport<
+  ChatCompletionRequest,
+  ChatCompletionResponse
+>;
 
 export class ChatCompletionsClient implements ChatCompletionsTransport {
   private readonly client: OpenAI;
@@ -290,157 +252,4 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
       `Failed to reach upstream /chat/completions endpoint: ${toErrorMessage(error)}`,
     );
   }
-}
-
-function createSseReadableStream(
-  stream: AsyncIterable<unknown>,
-  opts?: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController },
-): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  const timeoutMs = opts?.timeoutMs;
-  const abortSignal = opts?.abortSignal;
-  const abortController = opts?.abortController;
-
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      // Stream-stall watchdog (streaming-only). Arms a `setTimeout` deadline
-      // before the loop (first-chunk deadline) and resets it on each received
-      // chunk (inter-chunk stall detector).
-      let watchdog: ReturnType<typeof setTimeout> | undefined;
-      // Set by the watchdog timer when the deadline fires. Guards the
-      // partial-delta `catch` below so a late abort-driven throw (after the
-      // watchdog already aborted the fetch to unblock `.next()`) is NOT
-      // converted into a graceful error frame — 504 has already surfaced.
-      let stalled = false;
-      // True once the controller has been errored or closed, so the timer
-      // and abort listener are idempotent and never touch a finished stream.
-      let finished = false;
-
-      const clearWatchdog = (): void => {
-        if (watchdog !== undefined) {
-          clearTimeout(watchdog);
-          watchdog = undefined;
-        }
-      };
-
-      const armWatchdog = (): void => {
-        if (timeoutMs === undefined) {
-          return;
-        }
-        clearWatchdog();
-        watchdog = setTimeout(() => {
-          if (finished) {
-            return;
-          }
-          // LOAD-BEARING control-flow ordering (spec D2): the stall MUST
-          // surface as a `ReadableStream` error that the route's `catch`
-          // receives and routes through `sendError` → 504. Calling
-          // `controller.error(...)` here — directly from the timer callback,
-          // OUTSIDE the partial-delta `try/catch` below — bypasses the catch
-          // that would otherwise swallow the stall into a graceful error
-          // frame + `[DONE]` + `controller.close()` and never surface 504.
-          stalled = true;
-          finished = true;
-          controller.error(
-            new UpstreamTimeoutError(
-              JSON.stringify({ message: "Stream stalled: no chunk received within the timeout." }),
-            ),
-          );
-          // Abort the upstream fetch so the SDK iterator's pending `.next()`
-          // rejects and the `for await` unblocks into the catch (which sees
-          // `stalled === true` and does NOT emit a partial-delta frame on top
-          // of the already-surfaced 504). A true stall leaves the loop parked
-          // in `.next()` with no chunk arriving; aborting the fetch is the only
-          // way to release it. If no controller is available the output stream
-          // is already errored, so the downstream consumer observes 504 on its
-          // next read regardless — but the parked input iterator lingers.
-          if (abortController && !abortController.signal.aborted) {
-            abortController.abort();
-          }
-        }, timeoutMs);
-      };
-
-      // Observe client-disconnect abort: clear the watchdog so we don't
-      // double-fire. A disconnect is NOT a timeout — it MUST NOT surface 504.
-      // The abort unblocks `.next()` into the catch, which closes cleanly.
-      const onAbort = (): void => {
-        clearWatchdog();
-      };
-      if (abortSignal) {
-        if (abortSignal.aborted) {
-          controller.close();
-          return;
-        }
-        abortSignal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      try {
-        armWatchdog();
-        for await (const chunk of stream) {
-          if (stalled) {
-            break;
-          }
-          // Received a chunk — reset the inter-chunk stall deadline.
-          clearWatchdog();
-          if (abortSignal?.aborted) {
-            break;
-          }
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-          armWatchdog();
-        }
-
-        if (stalled || finished) {
-          // Already errored by the watchdog — do not enqueue `[DONE]`/close.
-          return;
-        }
-
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        finished = true;
-        controller.close();
-      } catch (error) {
-        if (stalled || finished) {
-          // The watchdog already surfaced 504 via `controller.error` — a late
-          // abort-driven throw reaching here must NOT be converted into a
-          // partial-delta error frame (that would mask the 504).
-          return;
-        }
-        // Genuine mid-stream SDK throw (e.g. a chunk carrying an `error`
-        // object, or an abort-driven throw from a client disconnect). For a
-        // client disconnect this is acceptable — the client is gone, the
-        // upstream fetch is already aborted; closing cleanly here is fine and
-        // MUST NOT surface as 504.
-        const errorFrame = toStreamErrorFrame(error);
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorFrame)}\n\n`));
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        finished = true;
-        controller.close();
-      } finally {
-        clearWatchdog();
-        if (abortSignal) {
-          abortSignal.removeEventListener("abort", onAbort);
-        }
-      }
-    },
-  });
-}
-
-function toStreamErrorFrame(error: unknown): { error: { code: string; message: string } } {
-  if (error instanceof APIError) {
-    const message = (error.error as { message?: string } | undefined)?.message ?? error.message;
-    return { error: { code: "UPSTREAM_UNAVAILABLE", message } };
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return { error: { code: "UPSTREAM_UNAVAILABLE", message } };
-}
-
-function ensureTrailingSlash(url: string): string {
-  return url.endsWith("/") ? url : `${url}/`;
-}
-
-function toErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return String(error);
 }
