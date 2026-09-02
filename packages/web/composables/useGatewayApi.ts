@@ -1127,6 +1127,7 @@ export function useGatewayApi() {
         output_modalities: string[];
         unknown_field_mode: string;
         unknown_field_window_requests: number;
+        upstream_surface: string;
         source: string | null;
         source_prefix: string | null;
         connection_id: string | null;
@@ -1148,6 +1149,7 @@ export function useGatewayApi() {
     output_modalities?: string[];
     unknown_field_mode?: string;
     unknown_field_window_requests?: number;
+    upstream_surface?: string;
     source?: string;
   }) {
     return request<{ model: Record<string, unknown> }>("/admin/models", {
@@ -1169,6 +1171,7 @@ export function useGatewayApi() {
       output_modalities?: string[];
       unknown_field_mode?: string;
       unknown_field_window_requests?: number;
+      upstream_surface?: string;
       status?: string;
       status_reason?: string;
     },

@@ -133,6 +133,10 @@
               <UInput v-model.number="editForm.unknown_field_window_requests" type="number" />
             </UFormField>
 
+            <UFormField label="Upstream Surface" name="upstream_surface" hint="API surface routed to">
+              <USelect v-model="editForm.upstream_surface" :items="upstreamSurfaceOptions" />
+            </UFormField>
+
             <div class="grid gap-4 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/5 sm:col-span-2 sm:grid-cols-2">
               <UFormField label="Supports Tools" name="supports_tools">
                 <USwitch v-model="editForm.supports_tools" />
@@ -208,6 +212,7 @@ const editForm = reactive({
   output_modalities: ["text"] as string[],
   unknown_field_mode: "warn" as string,
   unknown_field_window_requests: 100,
+  upstream_surface: "chat-completions" as string,
 });
 
 const inputModalityOptions = [
@@ -220,6 +225,17 @@ const inputModalityOptions = [
 const outputModalityOptions = [
   { label: "Text", value: "text" },
   { label: "Image", value: "image" },
+];
+
+// Upstream API surface the gateway routes a model's requests through.
+// Single source of truth is `UPSTREAM_SURFACE_VALUES` in `src/config.ts:135`,
+// but that constant is not exported and lives in the backend package this web
+// package cannot import. For v1 the values are hardcoded here and kept in
+// sync via the drift-guard test (tests/model-surface-selector.test.ts).
+const upstreamSurfaceOptions = [
+  { label: "Chat Completions", value: "chat-completions" },
+  { label: "Responses", value: "responses" },
+  { label: "Anthropic Messages", value: "anthropic-messages" },
 ];
 
 const statusDescription = computed(() => {
@@ -329,6 +345,7 @@ function populateForm(source: Record<string, unknown>) {
     : ["text"];
   editForm.unknown_field_mode = String(source.unknown_field_mode ?? "warn");
   editForm.unknown_field_window_requests = Number(source.unknown_field_window_requests ?? 100);
+  editForm.upstream_surface = String(source.upstream_surface ?? "chat-completions");
 }
 
 function resetForm() {
