@@ -64,6 +64,7 @@ import {
   type ChatCompletionsTransport,
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
+import type { UpstreamTransport } from "../upstream/transport.js";
 import { flattenChatMessageContentToText, requestUsesTools, setSseHeaders } from "../shared.js";
 import {
   findChain,
@@ -185,11 +186,19 @@ export interface PipelineContext {
   log: FastifyInstance["log"];
   copilotProxyRegistry?: CopilotProxyConnectionRegistry;
   allowedPrefixes?: readonly string[];
-  /** Resolves a `ChatCompletionsTransport` for a model, with optional per-call settings. */
+  /**
+   * Resolves an `UpstreamTransport` for a model, with optional per-call
+   * settings. The transport is selected by the model's `upstreamSurface`:
+   * `chat-completions` → `ChatCompletionsClient`, `responses` →
+   * `ResponsesClient`, `anthropic-messages` → `MessagesClient`. The Copilot-proxy
+   * and chain branches still receive a Chat-Completions transport (those paths
+   * always speak the pivot); only the direct-model branch selects a non-CC
+   * native transport.
+   */
   getClient: (
     model: GatewayModelConfig,
     settings?: { timeoutMs?: number; maxRetries?: number },
-  ) => ChatCompletionsTransport;
+  ) => UpstreamTransport<unknown, unknown>;
   unknownFieldCounters: Map<string, UnknownFieldCounters>;
 }
 
@@ -907,7 +916,15 @@ export function createRequestPipeline(ctx: PipelineContext): {
                   executeChainStream({
                     descriptor: selectedTarget,
                     upstreamRequest,
-                    transportFactory: (model, settings) => ctx.getClient(model.modelConfig, settings),
+                    // Chains speak the Chat-Completions pivot internally in v1
+                    // (the inter-member handoff is CC-shaped), so the chain
+                    // executor's `transportFactory` is typed
+                    // `=> ChatCompletionsTransport`. `ctx.getClient` is widened to
+                    // `UpstreamTransport`; a chain member's direct upstream call
+                    // uses the member's own surface, but for v1 a chain member
+                    // resolves to a `ChatCompletionsClient` (default surface).
+                    transportFactory: (model, settings) =>
+                      ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
                     gatewayTimeoutMs: ctx.config.requestTimeoutMs,
                     gatewayMaxRetries: ctx.config.maxRetries,
                     disconnectSignal: disconnectController.signal,
@@ -923,7 +940,8 @@ export function createRequestPipeline(ctx: PipelineContext): {
         const upstreamResponse = await executeChain({
           descriptor: selectedTarget,
           upstreamRequest,
-          transportFactory: (model, settings) => ctx.getClient(model.modelConfig, settings),
+          transportFactory: (model, settings) =>
+            ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
           gatewayTimeoutMs: ctx.config.requestTimeoutMs,
           gatewayMaxRetries: ctx.config.maxRetries,
           logger: log,
@@ -1023,8 +1041,18 @@ export function createRequestPipeline(ctx: PipelineContext): {
           );
 
           return surface.onStream406({
-            client,
-            upstreamRequest,
+            // The 406 fallback hook is an Anthropic-client-surface property
+            // that retries non-stream through a Chat-Completions transport and
+            // translates the CC response back to Anthropic. It is only reached
+            // on the chat-completions pivot path (the hook is defined solely on
+            // the Anthropic surface, and a 406 arises from the streaming
+            // `Accept` header the pivot path sends). `ctx.getClient` is widened
+            // to `UpstreamTransport`; cast to the hook's `ChatCompletionsTransport`
+            // type here. Step 4 formalizes this as an explicit
+            // `upstreamSurface === "chat-completions"` guard at this call site,
+            // turning the cast into a provable narrowing.
+            client: client as ChatCompletionsTransport,
+            upstreamRequest: upstreamRequest as ChatCompletionRequest,
             requestId: request.id,
             model: selectedModel.name,
             timeoutMs,
@@ -1043,8 +1071,18 @@ export function createRequestPipeline(ctx: PipelineContext): {
       const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
         timeoutMs,
       });
+      // The pivot-path translators expect a `ChatCompletionResponse`. Today the
+      // direct-model branch always selects a `ChatCompletionsClient` for the
+      // chat-completions surface, so the upstream response IS a
+      // `ChatCompletionResponse`; `ctx.getClient` is widened to
+      // `UpstreamTransport<unknown, unknown>` (returns `unknown`), so cast here.
+      // Step 4's per-surface passthrough/cross-surface translators will type the
+      // native response at the translator seam instead.
       return reply.code(200).send(
-        translators.responseFromCanonical(upstreamResponse, modelOpts),
+        translators.responseFromCanonical(
+          upstreamResponse as ChatCompletionResponse,
+          modelOpts,
+        ),
       );
     } catch (error) {
       return sendRouteError(reply, error, log, surface.format, request.id);

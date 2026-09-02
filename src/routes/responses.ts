@@ -32,9 +32,11 @@ import { translateChatCompletionResponse } from "../translation/response.js";
 import { createChatCompletionStreamTranslator } from "../translation/stream.js";
 import {
   ChatCompletionsClient,
-  type ChatCompletionsTransport,
   type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
+import { MessagesClient } from "../upstream/messages-client.js";
+import { ResponsesClient } from "../upstream/responses-client.js";
+import type { UpstreamTransport } from "../upstream/transport.js";
 import { setSseHeaders } from "../shared.js";
 import { sendRouteError } from "./error-senders.js";
 import {
@@ -119,7 +121,7 @@ interface AnthropicModelRecord {
 
 interface ResponsesRoutesOptions {
   config: AppConfig;
-  client?: ChatCompletionsTransport;
+  client?: UpstreamTransport<unknown, unknown>;
   fetchFn?: typeof fetch;
   copilotProxyRegistry?: CopilotProxyConnectionRegistry;
   allowedPrefixes?: readonly string[];
@@ -599,18 +601,22 @@ async function* translateAnthropicStream(
 }
 
 /**
- * Wraps a `ChatCompletionsTransport` so the resolved per-model/chain `settings`
+ * Wraps an `UpstreamTransport` so the resolved per-model/chain `settings`
  * (timeout, retries) reach the SDK call as per-call `PerRequestOptions`, without
  * folding them into the client cache key. A per-call options object already
  * supplied by the caller (e.g. a streaming handler's `{ signal, abortController }`
  * from Step 4) is merged with the settings' `timeoutMs`/`maxRetries` taking
  * precedence only when the caller did not already specify them — callers that
  * pass an explicit per-request override win over the chain-resolved default.
+ *
+ * Generic over the transport's native request/response types so it wraps any
+ * `UpstreamTransport` (Chat-Completions, Responses, or Anthropic-Messages)
+ * and preserves the input's concrete type.
  */
-function withPerCallSettings(
-  client: ChatCompletionsTransport,
+function withPerCallSettings<P_Req, P_Resp>(
+  client: UpstreamTransport<P_Req, P_Resp>,
   settings: { timeoutMs?: number; maxRetries?: number },
-): ChatCompletionsTransport {
+): UpstreamTransport<P_Req, P_Resp> {
   // Build the merged per-call options, only assigning a field when a value is
   // actually present — required because `exactOptionalPropertyTypes` is on, so
   // assigning `undefined` to an optional property is a type error. A caller's
@@ -638,25 +644,28 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
   options,
 ) => {
   const log = app.log.child({ component: "responses-routes" });
-  const clientCache = new Map<string, ChatCompletionsTransport>();
+  const clientCache = new Map<string, UpstreamTransport<unknown, unknown>>();
   const unknownFieldCounters = new Map<string, UnknownFieldCounters>();
 
   // Per-call timeout/retry settings threaded from the chain executor's
   // `resolveEffectiveSettings` (chain path) or `options.config.requestTimeoutMs`
   // (non-chain path). Applied at the per-call `PerRequestOptions` level — NOT
-  // folded into the client cache key (which stays `${baseUrl}::${apiKey}`) so a
-  // cached client is never pinned to a stale timeout and per-model overrides
-  // can differ between calls to the same `baseUrl::apiKey` tuple.
+  // folded into the client cache key (which is
+  // `${baseUrl}::${apiKey}::${upstreamSurface}`) so a cached client is never
+  // pinned to a stale timeout and per-model overrides can differ between calls
+  // to the same `baseUrl::apiKey` tuple. The surface segment in the cache key
+  // means a provider exposing both Chat-Completions and Messages endpoints under
+  // one `baseUrl::apiKey` yields two distinct cached transports (no collision).
   const getClient = (
     model: GatewayModelConfig,
     settings?: { timeoutMs?: number; maxRetries?: number },
-  ): ChatCompletionsTransport => {
+  ): UpstreamTransport<unknown, unknown> => {
     ensureModelRuntimeReady(model);
     if (options.client) {
       return options.client;
     }
 
-    const cacheKey = `${model.baseUrl}::${model.apiKey}`;
+    const cacheKey = `${model.baseUrl}::${model.apiKey}::${model.upstreamSurface}`;
     const cached = clientCache.get(cacheKey);
     if (cached) {
       return settings ? withPerCallSettings(cached, settings) : cached;
@@ -686,7 +695,28 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       clientOptions.fetchFn = options.fetchFn;
     }
 
-    const client = new ChatCompletionsClient(clientOptions);
+    // Select the native transport by the model's `upstreamSurface`. The
+    // Copilot-proxy and chain branches call `getClient(model.modelConfig,
+    // settings)` and still receive a Chat-Completions transport — those paths
+    // always speak the pivot and the model's surface is `chat-completions`
+    // (copilot path hardcodes it; chains' direct call uses the member's own
+    // surface). Only the direct-model branch selects a non-CC native transport
+    // through `selectedModel.upstreamSurface`; a `chat-completions` model is
+    // unchanged in behavior.
+    // Each native client implements `UpstreamTransport<SurfaceReq, SurfaceResp>`
+    // for its own wire format. The cache is keyed by surface, so a given entry
+    // only ever serves requests of its matching surface — the concrete request
+    // type is paired correctly by the pipeline's `translatorsFor(upstreamSurface)`
+    // seam. Widening to `UpstreamTransport<unknown, unknown>` at the cache
+    // boundary lets one cache hold all three transports; the surface segment in
+    // the cache key prevents a transport from serving the wrong surface.
+    const client = (
+      model.upstreamSurface === "responses"
+        ? new ResponsesClient(clientOptions)
+        : model.upstreamSurface === "anthropic-messages"
+          ? new MessagesClient(clientOptions)
+          : new ChatCompletionsClient(clientOptions)
+    ) as UpstreamTransport<unknown, unknown>;
     clientCache.set(cacheKey, client);
     return settings ? withPerCallSettings(client, settings) : client;
   };
