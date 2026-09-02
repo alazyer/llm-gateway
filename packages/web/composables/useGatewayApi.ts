@@ -108,6 +108,8 @@ export interface AiChatChatModel {
   id: string;
   displayName: string;
   inputModalities: string[];
+  supportsStreaming: boolean;
+  supportsToolCalls: boolean;
 }
 
 export interface AiChatMessageListResponse {
@@ -887,6 +889,8 @@ export function useGatewayApi() {
       inputModalities: Array.isArray(model.capabilities?.input_modalities)
         ? model.capabilities!.input_modalities!
         : ["text"],
+      supportsStreaming: model.capabilities?.supports_streaming !== false,
+      supportsToolCalls: model.capabilities?.supports_tool_calls === true,
     }));
   }
 

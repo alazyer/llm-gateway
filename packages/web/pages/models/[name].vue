@@ -25,7 +25,7 @@
       <section class="overflow-hidden rounded-3xl border border-white/70 bg-white/80 p-6 shadow-xl shadow-slate-950/5 backdrop-blur dark:border-white/10 dark:bg-white/5 sm:p-8">
         <div class="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
           <div class="min-w-0">
-            <h1 class="wrap-break-word text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
+            <h1 class="font-display wrap-break-word text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
               {{ modelName }}
             </h1>
             <p class="mt-3 max-w-3xl text-slate-600 dark:text-slate-300">
@@ -63,7 +63,7 @@
         </div>
       </section>
 
-      <div class="grid gap-4 md:grid-cols-3">
+      <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
         <UCard v-for="card in summaryCards" :key="card.label" class="border-white/70 bg-white/80 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/5">
           <div class="flex items-start justify-between gap-4">
             <div>
@@ -82,8 +82,8 @@
         <UCard class="border-white/70 bg-white/80 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/5">
           <template #header>
             <div>
-              <h2 class="font-semibold text-slate-950 dark:text-white">Model profile</h2>
-              <p class="text-sm text-slate-500 dark:text-slate-400">Read-only runtime details from the admin API.</p>
+              <h2 class="font-display font-semibold text-slate-950 dark:text-white">Runtime &amp; provenance</h2>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Derived, immutable details the edit form can't change.</p>
             </div>
           </template>
 
@@ -249,6 +249,13 @@ const summaryCards = computed(() => {
       iconClass: "rounded-2xl bg-teal-500/10 p-3 text-teal-500",
     },
     {
+      label: "Context window",
+      value: model.value.max_input_tokens ? Number(model.value.max_input_tokens).toLocaleString() : "—",
+      caption: "Max input tokens",
+      icon: "i-lucide-text-cursor-input",
+      iconClass: "rounded-2xl bg-violet-500/10 p-3 text-violet-500",
+    },
+    {
       label: "Updated",
       value: formatTimestamp(model.value.updated_at as number | null),
       caption: "Last persisted metadata change",
@@ -276,18 +283,23 @@ const capabilitySummary = computed(() => {
 const detailFields = computed(() => {
   if (!model.value) return [];
   const m = model.value;
+  // Derived / immutable provenance only — editable identity fields live in
+  // the edit form next door, so they're not duplicated here.
   return [
-    { key: "upstream_model", label: "Upstream Model", value: m.upstream_model },
-    { key: "base_url", label: "Base URL", value: m.base_url },
-    { key: "api_key_env", label: "API Key Env", value: m.api_key_env },
-    { key: "owned_by", label: "Owned By", value: m.owned_by },
+    { key: "status", label: "Status", value: m.status ?? "—" },
     { key: "status_reason", label: "Status Reason", value: m.status_reason ?? "—" },
+    { key: "status_changed_at", label: "Status Changed", value: formatTimestamp(m.status_changed_at as number | null) },
     { key: "source", label: "Source", value: m.source ?? "—" },
+    { key: "source_prefix", label: "Source Prefix", value: m.source_prefix ?? "—" },
+    { key: "connection_id", label: "Connection ID", value: m.connection_id ?? "—" },
+    { key: "upstream_surface", label: "Upstream Surface", value: m.upstream_surface ?? "—" },
+    { key: "max_input_tokens", label: "Max Input Tokens", value: m.max_input_tokens ?? "—" },
     { key: "supports_tools", label: "Tools", value: m.supports_tools ? "Yes" : "No" },
     { key: "supports_streaming", label: "Streaming", value: m.supports_streaming ? "Yes" : "No" },
     { key: "input_modalities", label: "Input Modalities", value: Array.isArray(m.input_modalities) ? m.input_modalities.join(", ") : "—" },
     { key: "output_modalities", label: "Output Modalities", value: Array.isArray(m.output_modalities) ? m.output_modalities.join(", ") : "—" },
-    { key: "unknown_field_mode", label: "Unknown Field Mode", value: m.unknown_field_mode },
+    { key: "unknown_field_mode", label: "Unknown Field Mode", value: m.unknown_field_mode ?? "—" },
+    { key: "created", label: "Created", value: formatTimestamp(m.created as number | null) },
     { key: "updated_at", label: "Last Updated", value: formatTimestamp(m.updated_at as number | null) },
   ];
 });
