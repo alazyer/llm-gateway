@@ -4,7 +4,7 @@
 
     <div class="relative grid w-full max-w-5xl items-center gap-8 lg:grid-cols-[1.05fr_0.95fr]">
       <section class="hidden lg:block">
-        <h1 class="max-w-xl text-5xl font-bold tracking-tight text-slate-950 dark:text-white">
+        <h1 class="font-display max-w-xl text-5xl font-bold tracking-tight text-slate-950 dark:text-white">
           Control your model fleet from one calm cockpit.
         </h1>
         <p class="mt-5 max-w-lg text-lg text-slate-600 dark:text-slate-300">

@@ -10,7 +10,7 @@
               <UIcon name="i-lucide-brain-circuit" class="size-5" />
             </div>
             <div>
-              <p class="text-sm font-semibold uppercase tracking-[0.22em] text-teal-600 dark:text-teal-300">LLM Gateway</p>
+              <p class="font-display text-sm font-semibold uppercase tracking-[0.22em] text-teal-600 dark:text-teal-300">LLM Gateway</p>
               <p class="text-xs text-slate-500 dark:text-slate-400">Admin console</p>
             </div>
           </NuxtLink>
