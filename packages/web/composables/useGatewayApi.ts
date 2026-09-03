@@ -1132,6 +1132,7 @@ export function useGatewayApi() {
         source_prefix: string | null;
         connection_id: string | null;
         capabilities_json: string | null;
+        max_input_tokens: number | null;
         updated_at: number;
       };
     }>(`/admin/models/${encodeURIComponent(name)}`);
@@ -1151,6 +1152,7 @@ export function useGatewayApi() {
     unknown_field_window_requests?: number;
     upstream_surface?: string;
     source?: string;
+    max_input_tokens?: number | null;
   }) {
     return request<{ model: Record<string, unknown> }>("/admin/models", {
       method: "POST",
@@ -1174,6 +1176,7 @@ export function useGatewayApi() {
       upstream_surface?: string;
       status?: string;
       status_reason?: string;
+      max_input_tokens?: number | null;
     },
   ) {
     return request<{ model: Record<string, unknown> }>(
