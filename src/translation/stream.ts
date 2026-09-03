@@ -772,3 +772,264 @@ export async function* translateChatCompletionStream(
     reader.releaseLock();
   }
 }
+
+// ---------------------------------------------------------------------------
+// Reverse direction: Responses API SSE stream → Chat Completions stream.
+//
+// This is the inverse of {@link ChatCompletionStreamTranslator} (Task 5.2): a
+// `responses`-native upstream emits Responses SSE events
+// (`response.created`, `response.output_item.added`, `response.content_part.added`,
+// `response.output_text.delta`, `response.function_call_arguments.delta`,
+// `response.output_item.done`, `response.completed`, `response.failed`), and a
+// `chat-completions` client surface needs `chat.completion.chunk` frames.
+// ---------------------------------------------------------------------------
+
+/** Per-tool-call accumulator while streaming a Responses `function_call` item. */
+interface ResponsesToolCallStreamState {
+  ccIndex: number;
+  id?: string | undefined;
+  name?: string | undefined;
+}
+
+class ResponsesStreamToChatTranslator {
+  private readonly decoder = new TextDecoder();
+  private readonly options: ResponseTranslationOptions;
+  private buffer = "";
+  private terminal = false;
+  private started = false;
+  private responseId = "";
+  private createdAt = 0;
+  private model = "";
+  private nextToolIndex = 0;
+  /** Map Responses output_item index → CC tool-call stream state. */
+  private readonly toolItems = new Map<number, ResponsesToolCallStreamState>();
+  private usage?: ChatCompletionUsage;
+
+  public constructor(options: ResponseTranslationOptions = {}) {
+    this.options = normalizeSamplingOptions(options);
+  }
+
+  public push(chunk: string | Uint8Array): string[] {
+    if (this.terminal) {
+      return [];
+    }
+    this.buffer +=
+      typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
+    this.buffer = this.buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+    const frames: string[] = [];
+    while (true) {
+      const delimiterIndex = this.buffer.indexOf("\n\n");
+      if (delimiterIndex === -1) {
+        break;
+      }
+      const frame = this.buffer.slice(0, delimiterIndex);
+      this.buffer = this.buffer.slice(delimiterIndex + 2);
+      if (frame.trim().length === 0) {
+        continue;
+      }
+      frames.push(...this.translateFrame(frame));
+      if (this.terminal) {
+        this.buffer = "";
+        break;
+      }
+    }
+    return frames;
+  }
+
+  public flush(): string[] {
+    if (this.terminal) {
+      return [];
+    }
+    if (this.buffer.trim().length > 0) {
+      return [this.fail("upstream stream ended with an incomplete SSE frame.")];
+    }
+    if (!this.started) {
+      return [];
+    }
+    return [this.fail("upstream stream ended before the Responses response completed.")];
+  }
+
+  private translateFrame(frame: string): string[] {
+    const data = extractDataFrame(frame);
+    if (data === null) {
+      return [this.fail("upstream SSE frame is missing a data field.")];
+    }
+    if (data === "[DONE]") {
+      return this.complete(null);
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      return [this.fail("upstream SSE data must be valid JSON.")];
+    }
+    if (!isRecord(payload)) {
+      return [this.fail("upstream SSE data must decode to an object.")];
+    }
+
+    if (payload.type === "response.failed" || payload.error !== undefined) {
+      const error = isRecord(payload.error) ? payload.error : {};
+      const type = typeof error.type === "string" ? error.type : "api_error";
+      const message =
+        typeof error.message === "string"
+          ? error.message
+          : "Upstream stream returned an error.";
+      return [this.fail(message, type)];
+    }
+
+    try {
+      return this.handleEvent(payload);
+    } catch (error) {
+      return [this.fail(error instanceof Error ? error.message : String(error))];
+    }
+  }
+
+  private handleEvent(event: Record<string, unknown>): string[] {
+    const type = expectString(event.type, "event.type");
+    switch (type) {
+      case "response.created": {
+        const response = isRecord(event.response) ? event.response : {};
+        this.started = true;
+        this.responseId = expectString(response.id ?? event.id, "response.created.id");
+        this.model = this.options.model ?? expectString(response.model ?? event.model, "response.created.model");
+        this.createdAt = typeof response.created_at === "number"
+          ? response.created_at
+          : Math.floor(Date.now() / 1000);
+        return [this.formatChunk({ delta: { role: "assistant", content: "" }, finishReason: null })];
+      }
+      case "response.output_item.added": {
+        const item = isRecord(event.item) ? event.item : {};
+        if (item.type === "function_call") {
+          const outputIndex = expectNumber(event.output_index, "response.output_item.added.output_index");
+          const state: ResponsesToolCallStreamState = {
+            ccIndex: this.nextToolIndex++,
+            id: typeof item.call_id === "string" ? item.call_id : undefined,
+            name: typeof item.name === "string" ? item.name : undefined,
+          };
+          this.toolItems.set(outputIndex, state);
+          return [
+            this.formatChunk({
+              delta: {
+                tool_calls: [
+                  {
+                    index: state.ccIndex,
+                    ...(state.id !== undefined ? { id: state.id } : {}),
+                    type: "function",
+                    function: {
+                      name: state.name ?? "tool",
+                      arguments: "",
+                    },
+                  },
+                ],
+              },
+              finishReason: null,
+            }),
+          ];
+        }
+        return [];
+      }
+      case "response.output_text.delta": {
+        const text = expectString(event.delta, "response.output_text.delta.delta");
+        return [this.formatChunk({ delta: { content: text }, finishReason: null })];
+      }
+      case "response.function_call_arguments.delta": {
+        const partial = expectString(event.delta, "response.function_call_arguments.delta.delta");
+        const outputIndex = expectNumber(event.output_index, "response.function_call_arguments.delta.output_index");
+        const state = this.toolItems.get(outputIndex);
+        if (!state) {
+          return [this.fail(`function_call_arguments.delta references unknown output_index ${outputIndex}.`)];
+        }
+        return [
+          this.formatChunk({
+            delta: {
+              tool_calls: [
+                {
+                  index: state.ccIndex,
+                  function: { arguments: partial },
+                },
+              ],
+            },
+            finishReason: null,
+          }),
+        ];
+      }
+      case "response.output_text.done":
+      case "response.output_item.done":
+      case "response.content_part.added":
+      case "response.content_part.done":
+      case "response.function_call_arguments.done":
+      case "response.created":
+        return [];
+      case "response.completed": {
+        const response = isRecord(event.response) ? event.response : {};
+        if (isRecord(response.usage)) {
+          this.usage = {
+            prompt_tokens: expectNumber(response.usage.input_tokens, "usage.input_tokens"),
+            completion_tokens: expectNumber(response.usage.output_tokens, "usage.output_tokens"),
+            total_tokens: expectNumber(response.usage.total_tokens ?? 0, "usage.total_tokens"),
+          };
+        }
+        // If any tool calls were streamed, the finish reason is "tool_calls";
+        // otherwise "stop".
+        const finishReason = this.toolItems.size > 0 ? "tool_calls" : "stop";
+        return this.complete(finishReason);
+      }
+      default:
+        return [];
+    }
+  }
+
+  private complete(finishReason: string | null): string[] {
+    if (this.terminal) {
+      return [];
+    }
+    this.terminal = true;
+    return [
+      this.formatChunk({ delta: {}, finishReason: finishReason ?? "stop" }),
+      "data: [DONE]\n\n",
+    ];
+  }
+
+  private formatChunk(opts: {
+    delta: Record<string, unknown>;
+    finishReason: string | null;
+  }): string {
+    const chunk = {
+      id: this.responseId,
+      object: "chat.completion.chunk",
+      created: this.createdAt,
+      model: this.model,
+      choices: [
+        {
+          index: 0,
+          delta: opts.delta,
+          finish_reason: opts.finishReason,
+        },
+      ],
+      ...(this.usage && opts.finishReason !== null ? { usage: this.usage } : {}),
+    };
+    return `data: ${JSON.stringify(chunk)}\n\n`;
+  }
+
+  private fail(message: string, type: string = "api_error"): string {
+    this.terminal = true;
+    return formatSseEvent("error", {
+      type: "error",
+      error: { type, message },
+    });
+  }
+}
+
+/**
+ * Create a Responses SSE → Chat Completions stream translator (the inverse of
+ * {@link createChatCompletionStreamTranslator}). Used when a `responses`-native
+ * upstream model streams a response back to a `chat-completions` client surface.
+ */
+export function createChatCompletionFromResponsesStreamTranslator(
+  options: ResponseTranslationOptions = {},
+): ResponsesStreamToChatTranslator {
+  return new ResponsesStreamToChatTranslator(options);
+}
+

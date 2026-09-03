@@ -8,6 +8,7 @@ import type {
   ChatToolChoice,
   ResponseContentPart,
   ResponseInput,
+  ResponseInputImageContent,
   ResponseInputItem,
   ResponseMessageItem,
   ResponseRequest,
@@ -18,7 +19,7 @@ import type {
   ResponsesTool,
   ResponsesToolChoice,
 } from "../contracts.js";
-import { isRecord, expectString, expectNumber, expectBoolean } from "../shared.js";
+import { isRecord, expectString, expectNumber, expectBoolean, flattenChatMessageContentToText } from "../shared.js";
 
 const SUPPORTED_ROLES = new Set<ResponseRole>([
   "user",
@@ -449,3 +450,185 @@ export function buildChatCompletionRequest(
 
   return payload;
 }
+
+// ---------------------------------------------------------------------------
+// Reverse direction: Chat Completions request → Responses API request.
+//
+// This is the inverse of {@link buildChatCompletionRequest} (Task 5.2): a
+// `chat-completions` client surface calling a `responses`-native upstream
+// model translates the inbound Chat Completions request into the model's native
+// Responses-API wire format (NOT through the Chat-Completions pivot). Best-effort
+// field-level parity: `system`/`developer` messages become the top-level
+// `instructions` string (lossy — the forward direction collapses both to a CC
+// `system` message); user/assistant/tool messages become `input[]` items;
+// assistant `tool_calls` become `function_call` items; `tool`-role messages
+// become `function_call_output` items; multimodal user content becomes a
+// content-parts array (text-only content stays a string).
+// ---------------------------------------------------------------------------
+
+/** Map a CC tool_choice to the Responses API tool_choice shape. */
+function chatToolChoiceToResponses(toolChoice: ChatToolChoice): ResponsesToolChoice {
+  if (toolChoice === "auto" || toolChoice === "none" || toolChoice === "required") {
+    return toolChoice;
+  }
+  // Object form: { type: "function", function: { name } } → { type: "function", name }
+  return { type: "function", name: toolChoice.function.name };
+}
+
+/** Convert a CC message into one or more Responses-API input items. */
+function chatMessageToResponseInputItems(message: ChatMessage): ResponseInputItem[] {
+  if (message.role === "system") {
+    // System messages are extracted into `instructions` by the caller, not
+    // emitted as input items.
+    return [];
+  }
+
+  if (message.role === "tool") {
+    return [
+      {
+        type: "function_call_output",
+        call_id: message.tool_call_id ?? "",
+        output: flattenChatMessageContentToText(message.content),
+      },
+    ];
+  }
+
+  if (message.role === "assistant") {
+    const items: ResponseInputItem[] = [];
+    const text = flattenChatMessageContentToText(message.content);
+    if (text.length > 0) {
+      items.push({
+        type: "message",
+        role: "assistant",
+        content: text,
+      });
+    }
+    if (message.tool_calls) {
+      for (const toolCall of message.tool_calls) {
+        items.push({
+          type: "function_call",
+          id: toolCall.id,
+          call_id: toolCall.id,
+          name: toolCall.function.name,
+          arguments: toolCall.function.arguments,
+        });
+      }
+    }
+    return items;
+  }
+
+  // user
+  const content = message.content;
+  if (typeof content === "string") {
+    return [{ type: "message", role: "user", content }];
+  }
+  if (content === null) {
+    return [{ type: "message", role: "user", content: "" }];
+  }
+  // Multimodal content → content-parts array (CC image_url → Responses input_image).
+  const parts: ResponseContentPart[] = [];
+  for (const part of content) {
+    if (part.type === "text") {
+      parts.push({ type: "input_text", text: part.text });
+    } else {
+      // image_url → input_image (preserve the data URL / object form).
+      const imageUrl = part.image_url;
+      const inputImage: ResponseInputImageContent = {
+        type: "input_image",
+        image_url: imageUrl.url,
+        ...(imageUrl.detail !== undefined ? { detail: imageUrl.detail } : {}),
+      };
+      parts.push(inputImage);
+    }
+  }
+  return [{ type: "message", role: "user", content: parts }];
+}
+
+/**
+ * Build a Responses API request from a Chat Completions request — the inverse
+ * of {@link buildChatCompletionRequest}. Used when a `chat-completions` client
+ * surface targets a `responses`-native upstream model, translating through the
+ * model's native surface.
+ */
+export function buildResponsesRequestFromChatCompletion(
+  request: ChatCompletionRequest,
+): ResponseRequest {
+  if (!isRecord(request)) {
+    throw new Error("request must be an object.");
+  }
+
+  const instructionsParts: string[] = [];
+  const inputItems: ResponseInputItem[] = [];
+  for (const message of request.messages) {
+    if (message.role === "system") {
+      const text = flattenChatMessageContentToText(message.content);
+      if (text.length > 0) {
+        instructionsParts.push(text);
+      }
+      continue;
+    }
+    inputItems.push(...chatMessageToResponseInputItems(message));
+  }
+
+  const payload: ResponseRequest = {
+    model: expectString(request.model, "model"),
+    input: inputItems.length > 0 ? inputItems : "",
+  };
+
+  const instructions = instructionsParts.join("\n");
+  if (instructions.length > 0) {
+    payload.instructions = instructions;
+  }
+
+  if (request.stream !== undefined) {
+    payload.stream = expectBoolean(request.stream, "stream");
+  }
+  if (request.temperature !== undefined) {
+    payload.temperature = expectNumber(request.temperature, "temperature");
+  }
+  if (request.top_p !== undefined) {
+    payload.top_p = expectNumber(request.top_p, "top_p");
+  }
+  if (request.max_completion_tokens !== undefined) {
+    payload.max_output_tokens = expectNumber(request.max_completion_tokens, "max_completion_tokens");
+  }
+  if (request.user !== undefined) {
+    payload.user = expectString(request.user, "user");
+  }
+  if (request.metadata !== undefined) {
+    if (!isRecord(request.metadata)) {
+      throw new Error("metadata must be an object.");
+    }
+    payload.metadata = request.metadata as Record<string, string | number | boolean | null>;
+  }
+
+  if (request.tools !== undefined && request.tools.length > 0) {
+    payload.tools = request.tools.map((tool, index) => {
+      const responsesTool: ResponsesTool = {
+        type: "function",
+        name: expectString(tool.function.name, `tools[${index}].function.name`),
+      };
+      if (tool.function.description !== undefined) {
+        responsesTool.description = expectString(tool.function.description, `tools[${index}].function.description`);
+      }
+      if (tool.function.parameters !== undefined) {
+        if (!isRecord(tool.function.parameters)) {
+          throw new Error(`tools[${index}].function.parameters must be an object.`);
+        }
+        responsesTool.parameters = tool.function.parameters;
+      }
+      return responsesTool;
+    });
+  }
+
+  if (request.tool_choice !== undefined) {
+    payload.tool_choice = chatToolChoiceToResponses(request.tool_choice);
+  }
+
+  if (request.parallel_tool_calls !== undefined) {
+    payload.parallel_tool_calls = expectBoolean(request.parallel_tool_calls, "parallel_tool_calls");
+  }
+
+  return payload;
+}
+
