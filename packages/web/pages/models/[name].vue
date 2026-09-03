@@ -133,6 +133,15 @@
               <UInput v-model.number="editForm.unknown_field_window_requests" type="number" />
             </UFormField>
 
+            <UFormField
+              label="Context Window (Max Input Tokens)"
+              name="max_input_tokens"
+              hint="Max input context window in tokens. Empty = unset/unknown."
+              :error="fieldErrors.max_input_tokens"
+            >
+              <UInput v-model.number="editForm.max_input_tokens" type="number" />
+            </UFormField>
+
             <UFormField label="Upstream Surface" name="upstream_surface" hint="API surface routed to">
               <USelect v-model="editForm.upstream_surface" :items="upstreamSurfaceOptions" />
             </UFormField>
@@ -201,6 +210,9 @@ const error = ref("");
 const saveError = ref("");
 const model = ref<Record<string, unknown> | null>(null);
 
+// Field-level validation errors surfaced through UFormField `:error` props.
+const fieldErrors = reactive({ max_input_tokens: "" });
+
 const editForm = reactive({
   upstream_model: "",
   base_url: "",
@@ -213,6 +225,9 @@ const editForm = reactive({
   unknown_field_mode: "warn" as string,
   unknown_field_window_requests: 100,
   upstream_surface: "chat-completions" as string,
+  // null = unset/unknown; renders as an empty input and sends `null` (clears
+  // the window) to the backend, which accepts nullable integers.
+  max_input_tokens: null as number | null,
 });
 
 const inputModalityOptions = [
@@ -346,11 +361,15 @@ function populateForm(source: Record<string, unknown>) {
   editForm.unknown_field_mode = String(source.unknown_field_mode ?? "warn");
   editForm.unknown_field_window_requests = Number(source.unknown_field_window_requests ?? 100);
   editForm.upstream_surface = String(source.upstream_surface ?? "chat-completions");
+  // null/undefined → null (empty input = unset/unknown). Coerce to a number
+  // when present so the form never holds a string token count.
+  editForm.max_input_tokens = source.max_input_tokens == null ? null : Number(source.max_input_tokens);
 }
 
 function resetForm() {
   if (model.value) populateForm(model.value);
   saveError.value = "";
+  fieldErrors.max_input_tokens = "";
   saved.value = false;
 }
 
@@ -392,6 +411,24 @@ async function onUpdate() {
   saving.value = true;
   saved.value = false;
   saveError.value = "";
+  fieldErrors.max_input_tokens = "";
+
+  // v-model.number yields '' (empty string) on an empty UInput, not null.
+  // Coerce '' → null so the backend's nullable() accepts "clear the window".
+  // Read as unknown first: the declared type is `number | null`, but the
+  // runtime can hold '' until coerced, so a direct `=== ""` would be flagged.
+  const rawTokens = editForm.max_input_tokens as unknown;
+  const tokens = rawTokens === "" || rawTokens == null ? null : Number(rawTokens);
+  editForm.max_input_tokens = tokens;
+
+  // Mirror backend z.number().int().positive().nullable(): null is valid
+  // (clears the window); any non-null value must be a positive integer.
+  if (tokens !== null && !(Number.isInteger(tokens) && tokens > 0)) {
+    fieldErrors.max_input_tokens = "Enter a positive whole number of tokens, or leave empty to clear.";
+    saving.value = false;
+    return;
+  }
+
   try {
     await api.updateModel(modelName, editForm);
     await loadModel();
