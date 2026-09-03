@@ -3,8 +3,8 @@ Define the gateway's translation-fidelity discipline: a request or response fiel
 
 ## ADDED Requirements
 
-### Requirement: Responses request fields with no Chat Completions pivot equivalent SHALL be rejected or dropped, not silently lost
-The gateway SHALL detect `/responses` request fields that have no equivalent on the Chat Completions pivot (`reasoning`, `include`, `store`) when the request is bound for a Chat-Completions-native upstream, and SHALL apply a per-field resolution: reject `reasoning` and `include` with HTTP 400; log-and-drop `store`. The rejection/drop SHALL NOT fire on the Responses-native diagonal passthrough, where these fields already flow through untouched.
+### Requirement: Responses request fields with no target-surface equivalent SHALL be rejected or dropped per target surface, not silently lost
+The gateway SHALL detect `/responses` request fields that have no equivalent on the target surface (`reasoning`, `include`, `store`) and SHALL apply a per-field, per-target-surface resolution. On a **Chat-Completions-native** target: reject `reasoning` and `include` with HTTP 400; log-and-drop `store`. On an **Anthropic-Messages-native** target: log-and-drop `reasoning` (an equivalent — the `thinking` budget — exists, but its mapping is deferred to v2, so it is not 400), `include`, and `store`. The reject-400 SHALL apply only where no equivalent exists on either side. None of these resolutions SHALL fire on the Responses-native diagonal passthrough, where these fields already flow through untouched. Known fields that have no target-surface equivalent are handled by this requirement regardless of `unknown_field_mode`; `unknown_field_mode` governs only fields the parser does not recognize.
 
 #### Scenario: reasoning is rejected on the cross-surface pivot path
 - **WHEN** a `/responses` request includes `reasoning` and the target model's `upstreamSurface` is `chat-completions`
@@ -25,6 +25,24 @@ The gateway SHALL detect `/responses` request fields that have no equivalent on 
 - **WHEN** a `/responses` request includes `store` and the target model's `upstreamSurface` is `chat-completions`
 - **THEN** the gateway SHALL NOT reject the request
 - **AND** SHALL omit `store` from the translated Chat Completions payload
+- **AND** SHALL emit a `log.warn` recording the field name and target surface
+
+#### Scenario: reasoning is logged and dropped on the Anthropic-Messages target
+- **WHEN** a `/responses` request includes `reasoning` and the target model's `upstreamSurface` is `anthropic-messages`
+- **THEN** the gateway SHALL NOT return HTTP 400 (an equivalent — the `thinking` budget — exists)
+- **AND** SHALL omit `reasoning` from the translated Anthropic Messages payload
+- **AND** SHALL emit a `log.warn` recording the field name, target surface, and that mapping is deferred
+
+#### Scenario: include is logged and dropped on the Anthropic-Messages target
+- **WHEN** a `/responses` request includes `include` and the target model's `upstreamSurface` is `anthropic-messages`
+- **THEN** the gateway SHALL NOT return HTTP 400
+- **AND** SHALL omit `include` from the translated Anthropic Messages payload
+- **AND** SHALL emit a `log.warn` recording the field name and target surface
+
+#### Scenario: store is logged and dropped on the Anthropic-Messages target
+- **WHEN** a `/responses` request includes `store` and the target model's `upstreamSurface` is `anthropic-messages`
+- **THEN** the gateway SHALL NOT reject the request
+- **AND** SHALL omit `store` from the translated Anthropic Messages payload
 - **AND** SHALL emit a `log.warn` recording the field name and target surface
 
 #### Scenario: absent pivot-inequivalent fields do not trigger rejection or logging
@@ -50,6 +68,7 @@ The Responses-direction translators SHALL map the upstream `finish_reason` throu
 #### Scenario: reverse Responses→CC maps incomplete to length
 - **WHEN** a Responses-style response has `status: "incomplete"`
 - **THEN** the translated Chat Completions `finish_reason` SHALL be `length`
+- **AND** the gateway SHALL NOT attempt to distinguish `length` from `content_filter` or `stop_sequence` (the forward map is many-to-one; sub-reason distinguishability is deferred to v2 via a future `incomplete_details` field)
 
 #### Scenario: reverse Responses→CC preserves tool_calls when tool calls present
 - **WHEN** a Responses-style response has `status: "completed"` and `function_call` output items
@@ -61,15 +80,16 @@ The Responses-direction translators SHALL map the upstream `finish_reason` throu
 - **AND** the gateway SHALL NOT raise an error
 
 ### Requirement: tool_choice SHALL be threaded through TranslationOptions, not hardcoded
-The Responses output translator SHALL accept the client's requested `tool_choice` through a `TranslationOptions` field and SHALL emit it in the Responses-style output, rather than hardcoding `"auto"`/`"none"`. When the option is absent, the translator SHALL fall back to the prior hardcoded behavior so unthreaded callers are unaffected.
+The Responses output translator SHALL accept the client's requested `tool_choice` through a `TranslationOptions` field and SHALL emit it in the Responses-style output, rather than hardcoding `"auto"`/`"none"`. When the option is absent, the translator SHALL fall back to the prior hardcoded behavior so unthreaded callers are unaffected. The `ResponsesStyleResponse.tool_choice` field SHALL be typed as `ResponsesToolChoice` (the request-side union: string variants plus the `{ type: "function"; name }` object form), so the threaded named-function variant serializes as an object rather than being coerced to a string; the OpenAI Responses API is the authority for this string-or-object output shape.
 
 #### Scenario: required tool_choice is reflected in the output
 - **WHEN** the client `/responses` request specified `tool_choice: "required"` and `options.tool_choice` is threaded
 - **THEN** the Responses-style output `tool_choice` SHALL be `"required"`
 
-#### Scenario: named-function tool_choice is reflected in the output
+#### Scenario: named-function tool_choice is reflected in the output as an object
 - **WHEN** the client `/responses` request specified `tool_choice: { type: "function", name: "lookup" }` and `options.tool_choice` is threaded
-- **THEN** the Responses-style output `tool_choice` SHALL reflect the named function
+- **THEN** the Responses-style output `tool_choice` SHALL be the object `{ type: "function", name: "lookup" }`
+- **AND** SHALL NOT be coerced to a string
 
 #### Scenario: fallback when tool_choice option is absent
 - **WHEN** the response translator is invoked without `options.tool_choice`
