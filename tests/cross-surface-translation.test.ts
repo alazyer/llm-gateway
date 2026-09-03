@@ -15,8 +15,9 @@
  *
  * And no-regression for the four deferred cross-family pairs (Responses-client↔
  * anthropic-messages-upstream, anthropic-messages-client↔responses-upstream):
- * they fall back to the Chat-Completions pivot path SILENTLY in v1 — no
- * response header, log line, or metric signals the native path was skipped.
+ * they fall back to the Chat-Completions pivot path with an OBSERVABLE signal in
+ * v1 — an `x-pivot-fallback: true` response header and a `log.warn` mark the
+ * native path was skipped (§9.1 / §9.2).
  */
 import { describe, expect, it, vi } from "vitest";
 
@@ -332,11 +333,12 @@ describe("CC ↔ Anthropic reverse translators — field-level parity", () => {
 
 // ---------------------------------------------------------------------------
 // No-regression: the four deferred cross-family pairs fall back to the CC pivot
-// SILENTLY (no response-header / log / metric signal).
+// with an OBSERVABLE signal in v1 — an `x-pivot-fallback: true` response header
+// and a `log.warn` (§9.1 / §9.2).
 // ---------------------------------------------------------------------------
 
-describe("cross-family pairs — silent pivot fallback (v1)", () => {
-  it("/v1/responses → anthropic-messages-upstream falls back to the CC pivot silently", async () => {
+describe("cross-family pairs — pivot fallback is observable (v1)", () => {
+  it("/v1/responses → anthropic-messages-upstream falls back to the CC pivot with an observable signal", async () => {
     // The model declares an anthropic-messages upstream, but the client surface
     // is /v1/responses — a cross-family pair with no native translator in v1.
     // The gateway falls back to the CC pivot: Responses → CC request, CC
@@ -361,6 +363,10 @@ describe("cross-family pairs — silent pivot fallback (v1)", () => {
       config: makeConfig([crossModel]),
       fetchFn: fetchMock as unknown as typeof fetch,
     });
+    // §9.1: the pivot fallback emits a `log.warn` carrying the resolved surface
+    // and the model's declared upstream surface (best-effort spy — the
+    // `x-pivot-fallback` header below is the primary asserted signal).
+    const warnSpy = vi.spyOn(app.log, "warn");
 
     try {
       const response = await app.inject({
@@ -374,15 +380,24 @@ describe("cross-family pairs — silent pivot fallback (v1)", () => {
       const body = response.json();
       expect(body.object).toBe("response");
       expect(body.output_text).toBe("pivot ok");
-      // SILENT: no fallback signal in the response headers.
+      // §9.2: the fallback is observable — the pivot-fallback header is set.
       expect(response.headers["x-upstream-surface-used"]).toBeUndefined();
-      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+      expect(response.headers["x-pivot-fallback"]).toBe("true");
+      // §9.1: a warn log marks the native path was skipped.
+      expect(warnSpy).toHaveBeenCalled();
+      const pivotWarn = warnSpy.mock.calls.find(
+        (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
+      );
+      expect(pivotWarn?.[0]).toMatchObject({
+        declaredUpstreamSurface: "anthropic-messages",
+        resolvedSurface: "chat-completions",
+      });
     } finally {
       await app.close();
     }
   });
 
-  it("/v1/messages → responses-upstream falls back to the CC pivot silently", async () => {
+  it("/v1/messages → responses-upstream falls back to the CC pivot with an observable signal", async () => {
     const crossModel = makeModel({
       name: "cross-anth-resp",
       upstreamModel: "cross-anth-resp-upstream",
@@ -403,6 +418,7 @@ describe("cross-family pairs — silent pivot fallback (v1)", () => {
       config: makeConfig([crossModel]),
       fetchFn: fetchMock as unknown as typeof fetch,
     });
+    const warnSpy = vi.spyOn(app.log, "warn");
 
     try {
       const response = await app.inject({
@@ -416,9 +432,18 @@ describe("cross-family pairs — silent pivot fallback (v1)", () => {
       // Served correctly via the pivot (an Anthropic-shaped response).
       expect(body.type).toBe("message");
       expect(body.content[0].text).toBe("pivot ok");
-      // SILENT: no fallback signal.
+      // §9.2: the fallback is observable — the pivot-fallback header is set.
       expect(response.headers["x-upstream-surface-used"]).toBeUndefined();
-      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+      expect(response.headers["x-pivot-fallback"]).toBe("true");
+      // §9.1: a warn log marks the native path was skipped.
+      expect(warnSpy).toHaveBeenCalled();
+      const pivotWarn = warnSpy.mock.calls.find(
+        (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
+      );
+      expect(pivotWarn?.[0]).toMatchObject({
+        declaredUpstreamSurface: "responses",
+        resolvedSurface: "chat-completions",
+      });
     } finally {
       await app.close();
     }
@@ -481,6 +506,10 @@ describe("CC-client → responses-upstream — integration (native, no pivot)", 
       expect(body.choices[0].message.content).toBe("native response");
       expect(body.usage?.prompt_tokens).toBe(2);
       expect(body.usage?.completion_tokens).toBe(3);
+      // §9.2 absence: this is a native CC↔responses pivot (the CC-client
+      // surface against a responses-native model), NOT a cross-family fallback,
+      // so the pivot-fallback signal is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -530,6 +559,9 @@ describe("CC-client → anthropic-messages-upstream — integration (native, no 
       expect(body.choices[0].message.content).toBe("native anthropic response");
       expect(body.usage?.prompt_tokens).toBe(2);
       expect(body.usage?.completion_tokens).toBe(3);
+      // §9.2 absence: native CC↔anthropic-messages pivot, NOT a cross-family
+      // fallback — the pivot-fallback signal is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }

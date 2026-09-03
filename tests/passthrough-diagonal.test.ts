@@ -137,6 +137,8 @@ describe("passthrough diagonal — /v1/chat/completions → chat-completions", (
       // Response side is byte-for-byte: the upstream object is returned
       // unchanged (the identity responseFromCanonical forwards it as-is).
       expect(response.json()).toEqual(upstreamBody);
+      // §9.2 absence: a native chat-completions-diagonal request — no pivot fallback.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -167,6 +169,8 @@ describe("passthrough diagonal — /v1/chat/completions → chat-completions", (
         expect(body).toContain(frame.trim());
       }
       expect(body).toContain("[DONE]");
+      // §9.2 absence: native chat-completions-diagonal stream — no pivot fallback.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -253,6 +257,9 @@ describe("passthrough diagonal — /v1/responses → responses", () => {
       expect(body.model).toBe("resp-model-upstream");
       expect(body.status).toBe("completed");
       expect(body.output[0].content[0].text).toBe("Hi from Responses");
+      // §9.2 absence: a native responses-diagonal request — no cross-family
+      // pivot fallback is taken, so the signal header is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -287,6 +294,8 @@ describe("passthrough diagonal — /v1/responses → responses", () => {
       expect(body).toContain("response.output_text.delta");
       expect(body).toContain('"delta":"Hi"');
       expect(body).toContain("[DONE]");
+      // §9.2 absence: native responses-diagonal stream — no pivot fallback.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -369,6 +378,9 @@ describe("passthrough diagonal — /v1/messages → anthropic-messages", () => {
       expect(response.statusCode).toBe(200);
       // Identity: upstream Anthropic response returned as-is.
       expect(response.json()).toEqual(upstreamBody);
+      // §9.2 absence: a native anthropic-messages-diagonal request — no
+      // cross-family pivot fallback, so the signal header is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -410,6 +422,8 @@ describe("passthrough diagonal — /v1/messages → anthropic-messages", () => {
       expect(body).toContain('"text":"Hi"');
       expect(body).toContain('"type":"message_stop"');
       expect(body).toContain("[DONE]");
+      // §9.2 absence: native anthropic-messages-diagonal stream — no pivot fallback.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -512,6 +526,9 @@ describe("onStream406 gate — Task 4.5", () => {
       expect(response.body).toContain("fallback ok");
       // Two upstream calls: the rejected stream + the non-stream retry.
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      // §9.2 absence: this is a chat-completions-native model (no cross-family
+      // pivot), so the pivot-fallback signal is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -553,6 +570,9 @@ describe("onStream406 gate — Task 4.5", () => {
       expect(response.statusCode).toBe(406);
       // Only the single (rejected) streaming call — no non-stream retry.
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      // §9.2 absence: an anthropic-messages-native diagonal (no cross-family
+      // pivot), so the pivot-fallback signal is absent even on the error path.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }

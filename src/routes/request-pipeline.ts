@@ -1015,12 +1015,34 @@ export function createRequestPipeline(ctx: PipelineContext): {
       );
       const modelOpts = surface.buildTranslationOptions?.(parsedRequest, selectedModel.name) ?? { model: selectedModel.name };
       // Resolve the client surface: the native upstream surface, unless the
-      // surface strategy declares a silent pivot fallback for this
+      // surface strategy declares a pivot fallback for this
       // (client × upstream) pair (the four cross-family pairs in v1), in which
       // case the client is a `ChatCompletionsClient` paired with the pivot
       // translators. `getClient` keys by `upstreamSurface`, so override the
       // model's surface to the resolved one for this call only.
       const clientSurface = surface.resolveClientSurface?.(selectedModel.upstreamSurface) ?? selectedModel.upstreamSurface;
+      // §9.1 / §9.2: a cross-family pivot fallback is taken iff the resolved
+      // client surface differs from the model's declared upstream surface (a
+      // `resolveClientSurface` override fired for a responses/anthropic-messages
+      // model pivoted to chat-completions). The fallback is no longer silent in
+      // v1: emit a `log.warn` and an always-on `x-pivot-fallback: true` response
+      // header so operators can see the native path was skipped. Wired before
+      // the `if (stream)` branch so both the streaming and non-streaming paths
+      // carry the signal. The header going quiet is the v2 migration marker
+      // (cross-family pairs become native once direct translators land).
+      if (clientSurface !== selectedModel.upstreamSurface) {
+        log.warn(
+          {
+            requestId: request.id,
+            clientSurface: surface.format,
+            declaredUpstreamSurface: selectedModel.upstreamSurface,
+            resolvedSurface: clientSurface,
+            publicModel: selectedModel.name,
+          },
+          "Cross-family pivot fallback taken: native path skipped, routing through chat-completions pivot.",
+        );
+        reply.header("x-pivot-fallback", "true");
+      }
       const client = ctx.getClient(
         clientSurface === selectedModel.upstreamSurface
           ? selectedModel
