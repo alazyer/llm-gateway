@@ -117,15 +117,19 @@ export interface ParsedRequest {
  * real translator and a future `"responses"`/`"anthropic-messages"` entry
  * would be identity.
  */
-export interface CanonicalTranslators<P extends ParsedRequest = ParsedRequest> {
-  /** Parsed surface request → Chat Completions request (the pivot). */
-  requestToCanonical: (parsed: P, upstreamModel: string) => ChatCompletionRequest;
-  /** Chat Completions response → surface response shape. */
+export interface CanonicalTranslators<
+  P extends ParsedRequest = ParsedRequest,
+  N_Req = unknown,
+  N_Resp = unknown,
+> {
+  /** Parsed surface request → native upstream request for this pair. */
+  requestToCanonical: (parsed: P, upstreamModel: string) => N_Req;
+  /** Native upstream response → surface response shape. */
   responseFromCanonical: (
-    response: ChatCompletionResponse,
+    response: N_Resp,
     opts: TranslationOptions,
   ) => unknown;
-  /** Chat Completions upstream stream → surface SSE frames. */
+  /** Native upstream stream → surface SSE frames. */
   streamFromCanonical: (
     upstream: ReadableStream<Uint8Array>,
     opts: TranslationOptions,
@@ -144,7 +148,7 @@ export interface Surface<P extends ParsedRequest = ParsedRequest> {
   /** Parse the raw request body into the surface's parsed-request shape. */
   parse: (body: unknown) => P;
   /** Translators keyed by the model's `upstreamSurface`. */
-  translatorsFor: (upstreamSurface: UpstreamSurface) => CanonicalTranslators<P>;
+  translatorsFor: (upstreamSurface: UpstreamSurface) => CanonicalTranslators<P, unknown, unknown>;
   /** Build the per-surface {@link TranslationOptions} for the Responses path. */
   buildTranslationOptions?: (parsed: P, publicModel: string) => TranslationOptions;
   /**
@@ -850,10 +854,13 @@ export function createRequestPipeline(ctx: PipelineContext): {
         }
 
         const translators = surface.translatorsFor("chat-completions");
+        // The copilot-proxy branch always speaks the Chat-Completions pivot, so
+        // the `"chat-completions"` translator entry produces a
+        // `ChatCompletionRequest`; narrow from the widened `unknown` here.
         const upstreamRequest = translators.requestToCanonical(
           { ...parsedRequest, model: copilotModel.native_id },
           copilotModel.native_id,
-        );
+        ) as ChatCompletionRequest;
         const handle = dispatchCopilotProxyRequest(ctx, copilotModel, upstreamRequest);
         const copilotOpts = surface.buildTranslationOptions?.(parsedRequest, copilotModel.id) ?? { model: copilotModel.id };
 
@@ -892,10 +899,14 @@ export function createRequestPipeline(ctx: PipelineContext): {
         ensureChainRequestCompatibility(chain, stream, requestUsesTools(parsedRequest));
 
         const translators = surface.translatorsFor("chat-completions");
+        // Chains speak the Chat-Completions pivot internally in v1 (the
+        // inter-member handoff is CC-shaped), so the `"chat-completions"`
+        // translator entry produces a `ChatCompletionRequest`; narrow from the
+        // widened `unknown` here.
         const upstreamRequest = translators.requestToCanonical(
           { ...parsedRequest, model: chain.name },
           chain.name,
-        );
+        ) as ChatCompletionRequest;
         const chainModel = `chain-${chain.name}`;
         const chainOpts = surface.buildTranslationOptions?.(parsedRequest, chainModel) ?? { model: chainModel };
 
@@ -1031,6 +1042,23 @@ export function createRequestPipeline(ctx: PipelineContext): {
             throw error;
           }
 
+          // Task 4.5: the Anthropic 406 streaming fallback is gated at the call
+          // site on `selectedModel.upstreamSurface === "chat-completions"`. The
+          // hook is an Anthropic-client-surface property that retries non-stream
+          // through a Chat-Completions transport and translates the CC response
+          // back to Anthropic — it only applies when the model's native upstream
+          // IS Chat Completions (a 406 arises from the streaming `Accept` header
+          // the Chat-Completions pivot path sends). For an `anthropic-messages`-
+          // native model the `MessagesClient` does not send that header, so a 406
+          // on that path is a genuine upstream error surfaced as-is — the hook is
+          // never reached. No hook signature change; the guard is the call-site
+          // `if` the spec (D6) mandates, narrowing the cast below to the pivot
+          // path where the transport is provably a `ChatCompletionsTransport` and
+          // the request provably a `ChatCompletionRequest`.
+          if (selectedModel.upstreamSurface !== "chat-completions") {
+            throw error;
+          }
+
           log.info(
             {
               requestId: request.id,
@@ -1041,16 +1069,6 @@ export function createRequestPipeline(ctx: PipelineContext): {
           );
 
           return surface.onStream406({
-            // The 406 fallback hook is an Anthropic-client-surface property
-            // that retries non-stream through a Chat-Completions transport and
-            // translates the CC response back to Anthropic. It is only reached
-            // on the chat-completions pivot path (the hook is defined solely on
-            // the Anthropic surface, and a 406 arises from the streaming
-            // `Accept` header the pivot path sends). `ctx.getClient` is widened
-            // to `UpstreamTransport`; cast to the hook's `ChatCompletionsTransport`
-            // type here. Step 4 formalizes this as an explicit
-            // `upstreamSurface === "chat-completions"` guard at this call site,
-            // turning the cast into a provable narrowing.
             client: client as ChatCompletionsTransport,
             upstreamRequest: upstreamRequest as ChatCompletionRequest,
             requestId: request.id,
@@ -1071,18 +1089,13 @@ export function createRequestPipeline(ctx: PipelineContext): {
       const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
         timeoutMs,
       });
-      // The pivot-path translators expect a `ChatCompletionResponse`. Today the
-      // direct-model branch always selects a `ChatCompletionsClient` for the
-      // chat-completions surface, so the upstream response IS a
-      // `ChatCompletionResponse`; `ctx.getClient` is widened to
-      // `UpstreamTransport<unknown, unknown>` (returns `unknown`), so cast here.
-      // Step 4's per-surface passthrough/cross-surface translators will type the
-      // native response at the translator seam instead.
+      // `upstreamResponse` is `unknown` (the widened cache boundary type). The
+      // surface's `responseFromCanonical` accepts `unknown` and narrows to the
+      // native response shape its translator pair expects — the surface strategy
+      // is the single authority for which native response type pairs with which
+      // `(client × upstream)` cell, so no cast is needed here.
       return reply.code(200).send(
-        translators.responseFromCanonical(
-          upstreamResponse as ChatCompletionResponse,
-          modelOpts,
-        ),
+        translators.responseFromCanonical(upstreamResponse, modelOpts),
       );
     } catch (error) {
       return sendRouteError(reply, error, log, surface.format, request.id);
