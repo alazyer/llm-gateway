@@ -4,8 +4,10 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import type {
+  AnthropicMessageResponse,
   AnthropicMessagesRequest,
   ChatCompletionRequest,
+  ChatCompletionResponse,
   ModelChainConfig,
   ResponseInput,
   ResponseInputItem,
@@ -19,17 +21,29 @@ import type {
   RegisteredCopilotProxyModel,
 } from "../copilot-proxy/registry.js";
 import {
+  buildAnthropicRequestFromChatCompletion,
   buildChatCompletionRequestFromAnthropic,
   estimateAnthropicInputTokens,
 } from "../translation/anthropic/request.js";
-import { translateChatCompletionResponseToAnthropic } from "../translation/anthropic/response.js";
+import {
+  translateAnthropicResponseToChatCompletion,
+  translateChatCompletionResponseToAnthropic,
+} from "../translation/anthropic/response.js";
 import {
   createAnthropicMessageResponseStream,
   createAnthropicMessageStreamTranslator,
+  createChatCompletionFromAnthropicStreamTranslator,
 } from "../translation/anthropic/stream.js";
-import { buildChatCompletionRequest } from "../translation/request.js";
-import { translateChatCompletionResponse } from "../translation/response.js";
-import { createChatCompletionStreamTranslator } from "../translation/stream.js";
+import { buildChatCompletionRequest, buildResponsesRequestFromChatCompletion } from "../translation/request.js";
+import {
+  translateChatCompletionResponse,
+  translateResponsesResponseToChatCompletion,
+  type ResponsesStyleResponse,
+} from "../translation/response.js";
+import {
+  createChatCompletionFromResponsesStreamTranslator,
+  createChatCompletionStreamTranslator,
+} from "../translation/stream.js";
 import {
   ChatCompletionsClient,
   type PerRequestOptions,
@@ -601,6 +615,29 @@ async function* translateAnthropicStream(
 }
 
 /**
+ * Drive a push/flush-style stream translator over an upstream
+ * `ReadableStream<Uint8Array>` and yield its emitted SSE frames. Used by the
+ * reverse stream translators (`createChatCompletionFromResponsesStreamTranslator`,
+ * `createChatCompletionFromAnthropicStreamTranslator`) which share the same
+ * `push(chunk): string[]` / `flush(): string[]` interface as the forward
+ * translators.
+ */
+async function* translateWithStreamTranslator(
+  upstreamStream: ReadableStream<Uint8Array>,
+  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
+): AsyncGenerator<string> {
+  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
+    for (const frame of translator.push(chunk)) {
+      yield frame;
+    }
+  }
+
+  for (const frame of translator.flush()) {
+    yield frame;
+  }
+}
+
+/**
  * Wraps an `UpstreamTransport` so the resolved per-model/chain `settings`
  * (timeout, retries) reach the SDK call as per-call `PerRequestOptions`, without
  * folding them into the client cache key. A per-call options object already
@@ -767,44 +804,130 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     unknownFieldCounters,
   });
 
-  // Responses surface: translates the Responses API to/from Chat Completions
-  // (the canonical pivot). Carries the Responses-only unknown-field policy and
-  // the per-surface copilot stream / exit translators.
+  // Responses surface: `/v1/responses`. Translation matrix by upstreamSurface:
+  //  - `chat-completions`: pivot translators (Responses → CC → Responses).
+  //  - `responses`: identity (passthrough — swap model, forward, return as-is).
+  //  - `anthropic-messages`: silent pivot fallback in v1 (CC pivot path).
+  // Carries the Responses-only unknown-field policy and the per-surface copilot
+  // stream / exit translators.
   const responsesSurface: Surface<ParsedResponseRequest> = {
     format: "gateway",
     parse: (body) => parseResponseRequest(body),
-    translatorsFor: () => ({
-      requestToCanonical: (parsed, upstreamModel) =>
-        buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
-      responseFromCanonical: (response, opts) =>
-        translateChatCompletionResponse(response, opts),
-      streamFromCanonical: (upstream, opts) =>
-        translateStream(upstream, opts),
-    }),
+    translatorsFor: (upstreamSurface) => {
+      // Diagonal: responses-native model from /v1/responses = passthrough. The
+      // request side is parse → swap model → forward (the surface schema
+      // `.passthrough()`es, so unknown fields survive); the response/stream
+      // side is byte-for-byte (forward the upstream object/stream unchanged).
+      if (upstreamSurface === "responses") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
+          responseFromCanonical: (response) => response,
+          streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+        };
+      }
+
+      if (upstreamSurface === "chat-completions") {
+        // Pivot path: Responses → Chat Completions (request) and CC → Responses
+        // (response/stream). The native client is a ChatCompletionsClient, so
+        // the upstream response IS a ChatCompletionResponse — narrow here.
+        return {
+          requestToCanonical: (parsed, upstreamModel) =>
+            buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
+          responseFromCanonical: (response, opts) =>
+            translateChatCompletionResponse(response as ChatCompletionResponse, opts),
+          streamFromCanonical: (upstream, opts) =>
+            translateStream(upstream, opts),
+        };
+      }
+
+      // `anthropic-messages`: cross-family pair (Responses-client ↔
+      // anthropic-messages-upstream) — silent pivot fallback in v1. Fall back
+      // to the chat-completions pivot translators; the client is also CC-shaped
+      // (see resolveClientSurface). No log/metric/header signals the fallback.
+      return {
+        requestToCanonical: (parsed, upstreamModel) =>
+          buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
+        responseFromCanonical: (response, opts) =>
+          translateChatCompletionResponse(response as ChatCompletionResponse, opts),
+        streamFromCanonical: (upstream, opts) =>
+          translateStream(upstream, opts),
+      };
+    },
+    // The cross-family pair (responses-client ↔ anthropic-messages-upstream)
+    // falls back to the chat-completions pivot: both translators AND client are
+    // CC-shaped. The diagonal and chat-completions entries use the model's own
+    // native surface.
+    resolveClientSurface: (upstreamSurface) =>
+      upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface,
     buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel),
     copilotStreamTranslator: (handle, model, opts) =>
       translateCopilotResponseStream(handle, model, opts ?? { model }),
     handleUnknownFields: handleResponsesUnknownFields,
   };
 
-  // Anthropic surface: translates the Anthropic Messages API to/from Chat
-  // Completions. Carries the Anthropic-only 406 streaming fallback.
+  // Anthropic surface: `/v1/messages`. Translation matrix by upstreamSurface:
+  //  - `anthropic-messages`: identity (passthrough — swap model, forward, return as-is).
+  //  - `chat-completions`: pivot translators (Anthropic → CC → Anthropic).
+  //  - `responses`: silent pivot fallback in v1 (CC pivot path).
+  // Carries the Anthropic-only 406 streaming fallback.
   const anthropicSurface: Surface<ParsedAnthropicMessagesRequest> = {
     format: "anthropic",
     parse: (body) => parseAnthropicMessagesRequest(body),
-    translatorsFor: () => ({
-      requestToCanonical: (parsed, upstreamModel) => {
-        try {
-          return buildChatCompletionRequestFromAnthropic({ ...parsed, model: upstreamModel });
-        } catch (error) {
-          throw new RouteError(400, error instanceof Error ? error.message : String(error));
-        }
-      },
-      responseFromCanonical: (response, ctx) =>
-        translateChatCompletionResponseToAnthropic(response, ctx),
-      streamFromCanonical: (upstream, ctx) =>
-        translateAnthropicStream(upstream, ctx),
-    }),
+    translatorsFor: (upstreamSurface) => {
+      // Diagonal: anthropic-messages-native model from /v1/messages = passthrough.
+      // Request side is parse → swap model → forward; response/stream side is
+      // byte-for-byte (forward the upstream object/stream unchanged).
+      if (upstreamSurface === "anthropic-messages") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
+          responseFromCanonical: (response) => response,
+          streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+        };
+      }
+
+      // `chat-completions`: pivot path. The native client is a
+      // ChatCompletionsClient, so the upstream response IS a
+      // ChatCompletionResponse — narrow here.
+      if (upstreamSurface === "chat-completions") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => {
+            try {
+              return buildChatCompletionRequestFromAnthropic({ ...parsed, model: upstreamModel });
+            } catch (error) {
+              throw new RouteError(400, error instanceof Error ? error.message : String(error));
+            }
+          },
+          responseFromCanonical: (response, ctx) =>
+            translateChatCompletionResponseToAnthropic(response as ChatCompletionResponse, ctx),
+          streamFromCanonical: (upstream, ctx) =>
+            translateAnthropicStream(upstream, ctx),
+        };
+      }
+
+      // `responses`: cross-family pair (anthropic-messages-client ↔
+      // responses-upstream) — silent pivot fallback in v1. Fall back to the
+      // chat-completions pivot translators; the client is also CC-shaped (see
+      // resolveClientSurface). No log/metric/header signals the fallback.
+      return {
+        requestToCanonical: (parsed, upstreamModel) => {
+          try {
+            return buildChatCompletionRequestFromAnthropic({ ...parsed, model: upstreamModel });
+          } catch (error) {
+            throw new RouteError(400, error instanceof Error ? error.message : String(error));
+          }
+        },
+        responseFromCanonical: (response, ctx) =>
+          translateChatCompletionResponseToAnthropic(response as ChatCompletionResponse, ctx),
+        streamFromCanonical: (upstream, ctx) =>
+          translateAnthropicStream(upstream, ctx),
+      };
+    },
+    // The cross-family pair (anthropic-messages-client ↔ responses-upstream)
+    // falls back to the chat-completions pivot: both translators AND client are
+    // CC-shaped. The diagonal and chat-completions entries use the model's own
+    // native surface.
+    resolveClientSurface: (upstreamSurface) =>
+      upstreamSurface === "responses" ? "chat-completions" : upstreamSurface,
     copilotStreamTranslator: (handle, model) =>
       translateCopilotAnthropicStream(handle, model),
     onStream406: async ({ client, upstreamRequest, requestId, model, timeoutMs, reply }) => {
@@ -825,17 +948,69 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     },
   };
 
-  // Chat Completions surface: speaks the canonical pivot natively. Identity
-  // translators (no transform in either direction); the upstream stream is
-  // forwarded byte-for-byte.
+  // Chat Completions surface: `/v1/chat/completions`. Speaks the canonical
+  // pivot natively on the diagonal. Translation matrix by upstreamSurface:
+  //  - `chat-completions`: identity (passthrough — swap model, forward, return as-is).
+  //  - `responses`: v1 MUST native reverse translators (CC → Responses request,
+  //    Responses → CC response/stream) feeding a ResponsesClient.
+  //  - `anthropic-messages`: v1 MUST native reverse translators (CC → Anthropic
+  //    request, Anthropic → CC response/stream) feeding a MessagesClient.
   const chatCompletionsSurface: Surface<ParsedChatCompletionsRequest> = {
     format: "openai",
     parse: (body) => parseChatCompletionsRequest(body),
-    translatorsFor: () => ({
-      requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
-      responseFromCanonical: (response) => response,
-      streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
-    }),
+    translatorsFor: (upstreamSurface) => {
+      // `responses`: v1 MUST native pair. CC request → Responses request; the
+      // upstream Responses response/stream → CC. The native client is a
+      // ResponsesClient (no pivot hop).
+      if (upstreamSurface === "responses") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) =>
+            buildResponsesRequestFromChatCompletion({ ...parsed, model: upstreamModel }),
+          responseFromCanonical: (response, opts) =>
+            translateResponsesResponseToChatCompletion(
+              response as ResponsesStyleResponse,
+              opts,
+            ),
+          streamFromCanonical: (upstream, opts) => {
+            const translator = createChatCompletionFromResponsesStreamTranslator(opts);
+            return translateWithStreamTranslator(upstream, translator);
+          },
+        };
+      }
+
+      // `anthropic-messages`: v1 MUST native pair. CC request → Anthropic
+      // request; the upstream Anthropic response/stream → CC. The native client
+      // is a MessagesClient (no pivot hop).
+      if (upstreamSurface === "anthropic-messages") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => {
+            try {
+              return buildAnthropicRequestFromChatCompletion({ ...parsed, model: upstreamModel });
+            } catch (error) {
+              throw new RouteError(400, error instanceof Error ? error.message : String(error));
+            }
+          },
+          responseFromCanonical: (response, opts) =>
+            translateAnthropicResponseToChatCompletion(
+              response as AnthropicMessageResponse,
+              opts,
+            ),
+          streamFromCanonical: (upstream, opts) => {
+            const translator = createChatCompletionFromAnthropicStreamTranslator(opts);
+            return translateWithStreamTranslator(upstream, translator);
+          },
+        };
+      }
+
+      // Diagonal / default: `chat-completions` (or any unrecognized value,
+      // treated as the chat-completions default per `parseUpstreamSurface`) =
+      // identity (passthrough — swap model, forward, return as-is).
+      return {
+        requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
+        responseFromCanonical: (response) => response,
+        streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+      };
+    },
   };
 
   const responsesHandler = (

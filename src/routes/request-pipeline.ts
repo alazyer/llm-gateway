@@ -49,6 +49,7 @@ import type {
   ModelChainConfig,
 } from "../contracts.js";
 import type { AppConfig, GatewayModelConfig, UpstreamSurface } from "../config.js";
+import { parseUpstreamSurface } from "../config.js";
 import {
   executeChain,
   executeChainStream,
@@ -149,6 +150,16 @@ export interface Surface<P extends ParsedRequest = ParsedRequest> {
   parse: (body: unknown) => P;
   /** Translators keyed by the model's `upstreamSurface`. */
   translatorsFor: (upstreamSurface: UpstreamSurface) => CanonicalTranslators<P, unknown, unknown>;
+  /**
+   * Resolve which client surface `getClient` should select for a given
+   * `upstreamSurface`. Defaults to `upstreamSurface` itself (the native client).
+   * The four cross-family pairs (Responses-client↔anthropic-messages-upstream,
+   * anthropic-messages-client↔responses-upstream) fall back to the
+   * Chat-Completions pivot path in v1 — both the translators AND the client are
+   * CC-shaped there, so this returns `"chat-completions"` for those pairs. The
+   * fallback is SILENT in v1 (no log/metric/header).
+   */
+  resolveClientSurface?: (upstreamSurface: UpstreamSurface) => UpstreamSurface;
   /** Build the per-surface {@link TranslationOptions} for the Responses path. */
   buildTranslationOptions?: (parsed: P, publicModel: string) => TranslationOptions;
   /**
@@ -1003,7 +1014,18 @@ export function createRequestPipeline(ctx: PipelineContext): {
         selectedModel.upstreamModel,
       );
       const modelOpts = surface.buildTranslationOptions?.(parsedRequest, selectedModel.name) ?? { model: selectedModel.name };
-      const client = ctx.getClient(selectedModel);
+      // Resolve the client surface: the native upstream surface, unless the
+      // surface strategy declares a silent pivot fallback for this
+      // (client × upstream) pair (the four cross-family pairs in v1), in which
+      // case the client is a `ChatCompletionsClient` paired with the pivot
+      // translators. `getClient` keys by `upstreamSurface`, so override the
+      // model's surface to the resolved one for this call only.
+      const clientSurface = surface.resolveClientSurface?.(selectedModel.upstreamSurface) ?? selectedModel.upstreamSurface;
+      const client = ctx.getClient(
+        clientSurface === selectedModel.upstreamSurface
+          ? selectedModel
+          : { ...selectedModel, upstreamSurface: clientSurface },
+      );
       const timeoutMs = ctx.config.requestTimeoutMs;
 
       if (stream) {
@@ -1043,19 +1065,22 @@ export function createRequestPipeline(ctx: PipelineContext): {
           }
 
           // Task 4.5: the Anthropic 406 streaming fallback is gated at the call
-          // site on `selectedModel.upstreamSurface === "chat-completions"`. The
-          // hook is an Anthropic-client-surface property that retries non-stream
+          // site on the model's resolved upstream surface being `"chat-completions"`.
+          // The hook is an Anthropic-client-surface property that retries non-stream
           // through a Chat-Completions transport and translates the CC response
           // back to Anthropic — it only applies when the model's native upstream
           // IS Chat Completions (a 406 arises from the streaming `Accept` header
           // the Chat-Completions pivot path sends). For an `anthropic-messages`-
           // native model the `MessagesClient` does not send that header, so a 406
           // on that path is a genuine upstream error surfaced as-is — the hook is
-          // never reached. No hook signature change; the guard is the call-site
-          // `if` the spec (D6) mandates, narrowing the cast below to the pivot
-          // path where the transport is provably a `ChatCompletionsTransport` and
-          // the request provably a `ChatCompletionRequest`.
-          if (selectedModel.upstreamSurface !== "chat-completions") {
+          // never reached. `parseUpstreamSurface` normalizes undefined/unrecognized
+          // values to the `"chat-completions"` default, so a model with no explicit
+          // surface (the pre-feature default) still gets the fallback. No hook
+          // signature change; the guard is the call-site `if` the spec (D6)
+          // mandates, narrowing the cast below to the pivot path where the
+          // transport is provably a `ChatCompletionsTransport` and the request
+          // provably a `ChatCompletionRequest`.
+          if (parseUpstreamSurface(selectedModel.upstreamSurface) !== "chat-completions") {
             throw error;
           }
 
