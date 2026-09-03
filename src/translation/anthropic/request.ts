@@ -17,6 +17,7 @@ import type {
   ChatToolCall,
 } from "../../contracts.js";
 import { isRecord, expectString, expectNumber, expectBoolean, flattenChatMessageContentToText } from "../../shared.js";
+import { TranslatorFieldError } from "../request.js";
 
 function normalizeTextBlock(value: unknown, context: string): AnthropicTextBlock {
   if (!isRecord(value)) {
@@ -94,9 +95,13 @@ function normalizeImageSource(
   }
 
   const sourceType = expectString(value.type, `${context}.type`);
+  if (sourceType === "url") {
+    const url = expectString(value.url, `${context}.url`);
+    return { type: "url", url };
+  }
   if (sourceType !== "base64") {
     throw new Error(
-      `${context}.type must be "base64" (only base64-encoded image sources are supported).`,
+      `${context}.type must be "base64" or "url" (only base64-encoded or url image sources are supported).`,
     );
   }
 
@@ -128,7 +133,7 @@ function normalizeImageBlock(
   };
 }
 
-function toDataUrl(source: AnthropicImageSource): string {
+function toDataUrl(source: Extract<AnthropicImageSource, { type: "base64" }>): string {
   return `data:${source.media_type};base64,${source.data}`;
 }
 
@@ -280,6 +285,14 @@ function normalizeSystemMessage(
 }
 
 function imageBlockToChatPart(block: AnthropicImageBlock): ChatImageUrlContentPart {
+  // A `url` source round-trips to a CC image_url carrying the same URL; a
+  // `base64` source is encoded as a data: URL.
+  if (block.source.type === "url") {
+    return {
+      type: "image_url",
+      image_url: { url: block.source.url },
+    };
+  }
   return {
     type: "image_url",
     image_url: { url: toDataUrl(block.source) },
@@ -597,8 +610,11 @@ function countMessageTokens(message: AnthropicMessage): number {
       case "image":
         // Rough estimate: count base64 characters scaled down. Real vision
         // token counts vary by resolution; this is intentionally conservative
-        // so budgets don't silently overrun.
-        total += Math.max(1, Math.ceil(block.source.data.length / 4));
+        // so budgets don't silently overrun. A `url` source has no inline
+        // payload to estimate (the provider fetches it); skip it.
+        if (block.source.type === "base64") {
+          total += Math.max(1, Math.ceil(block.source.data.length / 4));
+        }
         break;
       case "tool_use":
         total += countStringTokens(block.name);
@@ -693,8 +709,31 @@ function chatContentPartToAnthropicBlocks(
   if (part.type === "text") {
     return part.text.length > 0 ? [{ type: "text", text: part.text }] : [];
   }
-  // image_url → image block
-  return [{ type: "image", source: dataUrlToAnthropicImageSource(part.image_url.url, `${context}.image_url`) }];
+  // image_url → image block. Detect the URL scheme: a `data:` URL goes through
+  // the base64 path; an `http(s)` URL passes through as a `url` source (the
+  // upstream provider fetches it — the gateway does not dereference it).
+  const url = part.image_url.url;
+  if (url.startsWith("data:")) {
+    return [{ type: "image", source: dataUrlToAnthropicImageSource(url, `${context}.image_url`) }];
+  }
+  if (url.startsWith("http://") || url.startsWith("https://")) {
+    // Validate well-formedness; a malformed http(s) string is a 400, distinct
+    // from an unsupported scheme.
+    try {
+      // `new URL` throws on malformed strings.
+      void new URL(url);
+    } catch {
+      throw new TranslatorFieldError(
+        "image_url",
+        `${context}.image_url.url is not a well-formed URL.`,
+      );
+    }
+    return [{ type: "image", source: { type: "url", url } }];
+  }
+  throw new TranslatorFieldError(
+    "image_url",
+    `${context}.image_url.url must be a data: URL or an http(s) URL.`,
+  );
 }
 
 /**

@@ -213,11 +213,9 @@ export interface AnthropicTextBlock {
   text: string;
 }
 
-export interface AnthropicImageSource {
-  type: "base64";
-  media_type: string;
-  data: string;
-}
+export type AnthropicImageSource =
+  | { type: "base64"; media_type: string; data: string }
+  | { type: "url"; url: string };
 
 export interface AnthropicImageBlock {
   type: "image";

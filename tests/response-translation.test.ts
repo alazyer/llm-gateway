@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { translateChatCompletionResponse } from "../src/translation/response.js";
+import type { ResponsesToolChoice } from "../src/contracts.js";
+import { translateChatCompletionResponse, translateResponsesResponseToChatCompletion } from "../src/translation/response.js";
 import { createChatCompletionStreamTranslator } from "../src/translation/stream.js";
 
 function parseSseEvent(frame: string): { event: string; data: unknown } {
@@ -580,5 +581,162 @@ describe("createChatCompletionStreamTranslator", () => {
     const completedFrame = terminal.find((f) => parseSseEvent(f).event === "response.completed")!;
     const completedEvent = parseSseEvent(completedFrame);
     expect(completedEvent.data.response.usage).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: finish_reason → status enumeration (forward)
+// ---------------------------------------------------------------------------
+
+describe("translateChatCompletionResponse — status derived from finish_reason", () => {
+  function build(finishReason: string | null) {
+    return translateChatCompletionResponse({
+      id: "chatcmpl-fr",
+      object: "chat.completion",
+      created: 1_718_000_000,
+      model: "gpt-4.1-mini",
+      choices: [
+        { index: 0, finish_reason: finishReason, message: { role: "assistant", content: "x" } },
+      ],
+    });
+  }
+
+  it.each([
+    ["stop", "completed"],
+    ["length", "incomplete"],
+    ["content_filter", "incomplete"],
+    ["stop_sequence", "incomplete"],
+    ["tool_calls", "completed"],
+    [null, "completed"],
+  ] as const)("maps finish_reason=%s → status=%s", (finishReason, expected) => {
+    expect(build(finishReason).status).toBe(expected);
+  });
+
+  it("marks the response incomplete when any choice is incomplete", () => {
+    const result = translateChatCompletionResponse({
+      id: "chatcmpl-multi",
+      object: "chat.completion",
+      created: 1_718_000_000,
+      model: "gpt-4.1-mini",
+      choices: [
+        { index: 0, finish_reason: "stop", message: { role: "assistant", content: "first" } },
+        { index: 1, finish_reason: "length", message: { role: "assistant", content: "second" } },
+      ],
+    });
+    expect(result.status).toBe("incomplete");
+  });
+
+  it("maps unknown finish_reason to completed (no throw)", () => {
+    expect(build("novel-reason").status).toBe("completed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: Responses status → finish_reason enumeration (reverse)
+// ---------------------------------------------------------------------------
+
+describe("translateResponsesResponseToChatCompletion — finish_reason from status", () => {
+  function build(status: "completed" | "incomplete" | "failed", hasTools: boolean) {
+    return translateResponsesResponseToChatCompletion({
+      id: "resp-1",
+      object: "response",
+      created_at: 1_718_000_000,
+      model: "gpt-4.1-mini",
+      status,
+      output: hasTools
+        ? [
+            {
+              id: "fc-1",
+              type: "function_call",
+              status: "completed",
+              call_id: "call_1",
+              name: "search",
+              arguments: "{}",
+            },
+          ]
+        : [
+            {
+              id: "msg-1",
+              type: "message",
+              status: "completed",
+              role: "assistant",
+              content: [{ type: "output_text", text: "hello" }],
+            },
+          ],
+      output_text: hasTools ? "" : "hello",
+      parallel_tool_calls: hasTools,
+      tool_choice: hasTools ? "auto" : "none",
+    });
+  }
+
+  it.each([
+    ["completed", false, "stop"],
+    ["completed", true, "tool_calls"],
+    ["incomplete", false, "length"],
+    ["failed", false, "stop"],
+  ] as const)("maps status=%s tools=%s → finish_reason=%s", (status, hasTools, expected) => {
+    expect(build(status, hasTools).choices[0]!.finish_reason).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: tool_choice threading (gap 5)
+// ---------------------------------------------------------------------------
+
+describe("translateChatCompletionResponse — tool_choice threading", () => {
+  const baseResponse = {
+    id: "chatcmpl-tc",
+    object: "chat.completion",
+    created: 1_718_000_000,
+    model: "gpt-4.1-mini",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: { role: "assistant", content: "ok" },
+      },
+    ],
+  } as const;
+
+  it("emits the threaded tool_choice when present (required)", () => {
+    const result = translateChatCompletionResponse(baseResponse, { tool_choice: "required" });
+    expect(result.tool_choice).toBe("required");
+  });
+
+  it("emits the object variant verbatim without string coercion", () => {
+    const named: ResponsesToolChoice = { type: "function", name: "search" };
+    const result = translateChatCompletionResponse(baseResponse, { tool_choice: named });
+    // The object form must survive as an object, not be coerced to a string.
+    expect(result.tool_choice).toEqual(named);
+    expect(typeof result.tool_choice).toBe("object");
+    // Compile-time check that the object variant satisfies the widened type.
+    const _check: ResponsesToolChoice = named;
+    void _check;
+  });
+
+  it("falls back to 'auto'/'none' when tool_choice is not threaded", () => {
+    const noTools = translateChatCompletionResponse(baseResponse, {});
+    expect(noTools.tool_choice).toBe("none");
+
+    const withTools = translateChatCompletionResponse(
+      {
+        ...baseResponse,
+        choices: [
+          {
+            index: 0,
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                { id: "call_1", type: "function", function: { name: "search", arguments: "{}" } },
+              ],
+            },
+          },
+        ],
+      },
+      {},
+    );
+    expect(withTools.tool_choice).toBe("auto");
   });
 });

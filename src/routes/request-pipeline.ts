@@ -47,6 +47,7 @@ import type {
   ChatCompletionUsage,
   ChatToolCallDelta,
   ModelChainConfig,
+  ResponsesToolChoice,
 } from "../contracts.js";
 import type { AppConfig, GatewayModelConfig, UpstreamSurface } from "../config.js";
 import { parseUpstreamSurface } from "../config.js";
@@ -89,6 +90,10 @@ export interface TranslationOptions {
   temperature?: number;
   top_p?: number;
   model?: string;
+  /** The client's requested `tool_choice`, threaded through for response fidelity. */
+  tool_choice?: ResponsesToolChoice;
+  /** Logger threaded to translators for log+drop observability paths; absent → silent. */
+  log?: { warn(context: unknown, message?: string): void };
 }
 
 /** Per-model rolling counters for the Responses unknown-field warning/enforce policy. */

@@ -19,7 +19,45 @@ import type {
   ResponsesTool,
   ResponsesToolChoice,
 } from "../contracts.js";
+import type { UpstreamSurface } from "../config.js";
 import { isRecord, expectString, expectNumber, expectBoolean, flattenChatMessageContentToText } from "../shared.js";
+
+/**
+ * Minimal logger surface the translators need for the log+drop paths. Mirrors
+ * the `LoggerLike` shape the route layer threads to native clients, kept local
+ * so the translator layer does not depend on the upstream transport module.
+ */
+export interface TranslatorLogger {
+  warn(context: unknown, message?: string): void;
+}
+
+/**
+ * Error thrown by `buildChatCompletionRequest` when a Responses request field
+ * has no equivalent on the target surface and silent loss is unsafe. Carries
+ * the unsupported field name so the route-layer wrapper can surface it as the
+ * `field` detail of a 400 error body.
+ */
+export class TranslatorFieldError extends Error {
+  public readonly field: string;
+  public constructor(field: string, message: string) {
+    super(message);
+    this.name = "TranslatorFieldError";
+    this.field = field;
+  }
+}
+
+/**
+ * Options threaded into `buildChatCompletionRequest` so a Responses→CC pivot
+ * translator knows which target surface the request is bound for (and can reject
+ * or log+drop Responses-only fields accordingly) and has a logger for the
+ * log+drop observability paths.
+ */
+export interface ChatCompletionRequestOptions {
+  /** The upstream surface the CC pivot request is destined for. */
+  targetUpstreamSurface?: UpstreamSurface;
+  /** Logger for the log+drop paths; absent → silent no-op. */
+  log?: TranslatorLogger;
+}
 
 const SUPPORTED_ROLES = new Set<ResponseRole>([
   "user",
@@ -390,9 +428,59 @@ function normalizeToolChoice(
 
 export function buildChatCompletionRequest(
   request: ResponseRequest,
+  options?: ChatCompletionRequestOptions,
 ): ChatCompletionRequest {
   if (!isRecord(request)) {
     throw new Error("request must be an object.");
+  }
+
+  const target = options?.targetUpstreamSurface;
+  const log = options?.log;
+
+  // --- Responses-only fields with no pivot equivalent (gaps 1–3) -----------
+  // Per target surface: reject with 400 on the chat-completions target (no
+  // equivalent exists, silent loss is unsafe); log+drop on the
+  // anthropic-messages target (an equivalent exists for `reasoning` but the
+  // mapping is deferred; `include`/`store` are safe side-effect-only drops).
+  // The Responses-native diagonal (`responses` / undefined) is untouched —
+  // those fields flow through the passthrough translator, not this function.
+  if (target === "chat-completions" || target === "anthropic-messages") {
+    // `reasoning` (effort).
+    if (request.reasoning !== undefined) {
+      if (target === "chat-completions") {
+        throw new TranslatorFieldError(
+          "reasoning",
+          "reasoning is not supported on the chat-completions pivot path.",
+        );
+      }
+      // anthropic-messages: thinking-budget equivalent exists; mapping deferred.
+      log?.warn(
+        { field: "reasoning", upstreamSurface: target, note: "thinking-budget mapping deferred" },
+        "responses field has equivalent on target but mapping is deferred; dropping",
+      );
+    }
+
+    // `include` (server-side artifact request).
+    if (request.include !== undefined) {
+      if (target === "chat-completions") {
+        throw new TranslatorFieldError(
+          "include",
+          "include is not supported on the chat-completions pivot path.",
+        );
+      }
+      log?.warn(
+        { field: "include", upstreamSurface: target },
+        "responses field has no pivot equivalent; dropping",
+      );
+    }
+
+    // `store` (server-side persistence) — log+drop on both cross-surface targets.
+    if (request.store !== undefined) {
+      log?.warn(
+        { field: "store", value: request.store, upstreamSurface: target },
+        "responses field has no pivot equivalent; dropping",
+      );
+    }
   }
 
   const payload: ChatCompletionRequest = {

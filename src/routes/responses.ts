@@ -13,6 +13,7 @@ import type {
   ResponseInputItem,
   ResponseMessageItem,
   ResponseRequest,
+  ResponsesToolChoice,
 } from "../contracts.js";
 import type { AppConfig, GatewayModelConfig } from "../config.js";
 import type {
@@ -34,7 +35,7 @@ import {
   createAnthropicMessageStreamTranslator,
   createChatCompletionFromAnthropicStreamTranslator,
 } from "../translation/anthropic/stream.js";
-import { buildChatCompletionRequest, buildResponsesRequestFromChatCompletion } from "../translation/request.js";
+import { buildChatCompletionRequest, buildResponsesRequestFromChatCompletion, TranslatorFieldError } from "../translation/request.js";
 import {
   translateChatCompletionResponse,
   translateResponsesResponseToChatCompletion,
@@ -83,6 +84,9 @@ const requestBodySchema = z
     user: z.string().optional(),
     tools: z.array(z.unknown()).optional(),
     tool_choice: z.unknown().optional(),
+    reasoning: z.unknown().optional(),
+    include: z.array(z.string()).optional(),
+    store: z.boolean().optional(),
   })
   .passthrough();
 
@@ -498,6 +502,23 @@ function parseResponseRequest(body: unknown): ParsedResponseRequest {
     }
   }
 
+  // Responses-only fields with no pivot equivalent (reasoning / include / store).
+  // These are not Chat Completions fields — they reach buildChatCompletionRequest
+  // so the translator can reject (400) or log+drop them per target surface, per
+  // the translation-fidelity spec. They are intentionally NOT forwarded upstream.
+  if (parsed.data.reasoning !== undefined) {
+    const reasoning: ResponseRequest["reasoning"] = isRecord(parsed.data.reasoning)
+      ? { ...parsed.data.reasoning }
+      : {};
+    normalized.reasoning = reasoning;
+  }
+  if (parsed.data.include !== undefined) {
+    normalized.include = parsed.data.include;
+  }
+  if (parsed.data.store !== undefined) {
+    normalized.store = parsed.data.store;
+  }
+
   return normalized;
 }
 
@@ -560,12 +581,33 @@ function parseChatCompletionsRequest(body: unknown): ParsedChatCompletionsReques
   return normalized;
 }
 
+/**
+ * Run a Responses→CC pivot request builder and convert a thrown
+ * {@link TranslatorFieldError} (a Responses-only field with no pivot equivalent
+ * on the target surface, e.g. `reasoning`/`include`) into a 400 {@link RouteError}
+ * whose `details.field` identifies the unsupported field — mirroring the existing
+ * throw→RouteError wrapper around the Anthropic request translator. Other errors
+ * propagate unchanged.
+ */
+function wrapFieldErrors<T>(build: () => T): T {
+  try {
+    return build();
+  } catch (error) {
+    if (error instanceof TranslatorFieldError) {
+      throw new RouteError(400, error.message, { field: error.field });
+    }
+    throw error;
+  }
+}
+
 function buildTranslationOptions(
   request: ParsedResponseRequest,
   publicModel: string,
+  log?: { warn(context: unknown, message?: string): void },
 ): TranslationOptions {
   const options: TranslationOptions = {
     model: publicModel,
+    ...(log !== undefined ? { log } : {}),
   };
 
   if (request.temperature !== undefined) {
@@ -574,6 +616,15 @@ function buildTranslationOptions(
 
   if (request.top_p !== undefined) {
     options.top_p = request.top_p;
+  }
+
+  // Thread the client's requested tool_choice through to the response
+  // translator for fidelity (replaces the hardcoded "auto"/"none"). The value
+  // is validated into a ResponsesToolChoice at parse time (see
+  // parseResponseRequest), so the cast is sound. The `as ResponsesToolChoice`
+  // is required because ParsedResponseRequest types tool_choice loosely.
+  if (request.tool_choice !== undefined) {
+    options.tool_choice = request.tool_choice as ResponsesToolChoice;
   }
 
   return options;
@@ -832,7 +883,12 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         // the upstream response IS a ChatCompletionResponse — narrow here.
         return {
           requestToCanonical: (parsed, upstreamModel) =>
-            buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
+            wrapFieldErrors(() =>
+              buildChatCompletionRequest(
+                { ...parsed, model: upstreamModel },
+                { targetUpstreamSurface: upstreamSurface, log },
+              ),
+            ),
           responseFromCanonical: (response, opts) =>
             translateChatCompletionResponse(response as ChatCompletionResponse, opts),
           streamFromCanonical: (upstream, opts) =>
@@ -846,7 +902,12 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       // (see resolveClientSurface). No log/metric/header signals the fallback.
       return {
         requestToCanonical: (parsed, upstreamModel) =>
-          buildChatCompletionRequest({ ...parsed, model: upstreamModel }),
+          wrapFieldErrors(() =>
+            buildChatCompletionRequest(
+              { ...parsed, model: upstreamModel },
+              { targetUpstreamSurface: upstreamSurface, log },
+            ),
+          ),
         responseFromCanonical: (response, opts) =>
           translateChatCompletionResponse(response as ChatCompletionResponse, opts),
         streamFromCanonical: (upstream, opts) =>
@@ -859,7 +920,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     // native surface.
     resolveClientSurface: (upstreamSurface) =>
       upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface,
-    buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel),
+    buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel, log),
     copilotStreamTranslator: (handle, model, opts) =>
       translateCopilotResponseStream(handle, model, opts ?? { model }),
     handleUnknownFields: handleResponsesUnknownFields,
@@ -987,6 +1048,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             try {
               return buildAnthropicRequestFromChatCompletion({ ...parsed, model: upstreamModel });
             } catch (error) {
+              if (error instanceof TranslatorFieldError) {
+                throw new RouteError(400, error.message, { field: error.field });
+              }
               throw new RouteError(400, error instanceof Error ? error.message : String(error));
             }
           },

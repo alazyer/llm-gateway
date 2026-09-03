@@ -499,11 +499,13 @@ describe("buildChatCompletionRequestFromAnthropic", () => {
         messages: [
           {
             role: "user",
-            content: [{ type: "image", source: { type: "url", url: "..." } } as never],
+            content: [
+              { type: "image", source: { type: "garbage" } } as never,
+            ],
           },
         ],
       }),
-    ).toThrowError(/source.type must be "base64"/);
+    ).toThrowError(/source.type must be "base64" or "url"/);
 
     expect(() =>
       buildChatCompletionRequestFromAnthropic({

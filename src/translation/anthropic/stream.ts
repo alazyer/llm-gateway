@@ -525,6 +525,8 @@ export function createAnthropicMessageStreamTranslator(
 
 interface AnthropicStreamToChatOptions {
   model?: string;
+  /** Logger for the thinking-delta drop observability path; absent → silent. */
+  log?: { warn(context: unknown, message?: string): void };
 }
 
 /** Per-tool-call accumulator while streaming an Anthropic `tool_use` block. */
@@ -547,6 +549,8 @@ class AnthropicStreamToChatTranslator {
   /** Map Anthropic content_block index → CC tool-call stream state. */
   private readonly toolBlocks = new Map<number, ChatToolCallStreamState>();
   private usage?: ChatCompletionUsage;
+  /** Once-per-instance guard so a multi-delta thinking stream logs once, not per delta. */
+  private thinkingDroppedLogged = false;
 
   public constructor(options: AnthropicStreamToChatOptions = {}) {
     this.options = options;
@@ -708,7 +712,26 @@ class AnthropicStreamToChatTranslator {
             }),
           ];
         }
-        // Other delta types (e.g. thinking) are not represented in CC; skip.
+        // `thinking` / `thinking_delta` / `signature_delta` deltas have no
+        // Chat Completions representation — CC stream chunks carry `delta.content`
+        // and `delta.tool_calls` only. Drop them, but emit `log.warn` once per
+        // translator instance so a thin response from a thinking-capable model
+        // is observable (a thinking stream emits many such deltas).
+        if (
+          deltaType === "thinking" ||
+          deltaType === "thinking_delta" ||
+          deltaType === "signature_delta"
+        ) {
+          if (!this.thinkingDroppedLogged) {
+            this.thinkingDroppedLogged = true;
+            this.options.log?.warn(
+              { deltaType: "thinking", blockIndex: event.index },
+              "anthropic thinking delta has no chat-completions equivalent; dropping",
+            );
+          }
+          return [];
+        }
+        // Other unknown delta types are not represented in CC; skip silently.
         return [];
       }
       case "content_block_stop": {

@@ -567,3 +567,158 @@ describe("CC-client → anthropic-messages-upstream — integration (native, no 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// translation-fidelity (gap 1–3): reject Responses-only fields on the CC pivot
+// path; passthrough on the Responses-native diagonal; log+drop `store` (gap 3).
+// ---------------------------------------------------------------------------
+
+describe("Responses-only fields — per-target reject / drop / passthrough", () => {
+  it("rejects `reasoning` with 400 on the chat-completions pivot path", async () => {
+    const ccModel = makeModel({ name: "cc-model", upstreamSurface: "chat-completions" });
+    const fetchMock = vi.fn(async () => jsonOk({}));
+    const app = createApp({
+      config: makeConfig([ccModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "cc-model", input: "hi", reasoning: { effort: "high" } },
+      });
+      expect(response.statusCode).toBe(400);
+      const body = response.json();
+      // The error body identifies the unsupported field.
+      expect(body.field).toBe("reasoning");
+      expect(body.error).toMatch(/reasoning/);
+      // Upstream was never called — the request was rejected before dispatch.
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects `include` with 400 on the chat-completions pivot path", async () => {
+    const ccModel = makeModel({ name: "cc-model-2", upstreamSurface: "chat-completions" });
+    const fetchMock = vi.fn(async () => jsonOk({}));
+    const app = createApp({
+      config: makeConfig([ccModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "cc-model-2", input: "hi", include: ["file_search_call.results"] },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().field).toBe("include");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("passes `reasoning` through on the Responses-native diagonal (no reject, no drop)", async () => {
+    const respModel = makeModel({ name: "resp-model", upstreamSurface: "responses" });
+    const fetchMock = vi.fn(async () =>
+      jsonOk({
+        id: "resp-1",
+        object: "response",
+        created_at: 1_718_000_000,
+        model: "resp-model",
+        status: "completed",
+        output: [],
+        output_text: "ok",
+        parallel_tool_calls: false,
+        tool_choice: "none",
+      }),
+    );
+    const app = createApp({
+      config: makeConfig([respModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "resp-model", input: "hi", reasoning: { effort: "high" } },
+      });
+      expect(response.statusCode).toBe(200);
+      // The diagonal forwards the request to the upstream; the field survives.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("logs + drops `store` on the chat-completions pivot (no 400)", async () => {
+    const ccModel = makeModel({ name: "cc-store", upstreamSurface: "chat-completions" });
+    const fetchMock = vi.fn(async () =>
+      jsonOk({
+        id: "chatcmpl-1",
+        object: "chat.completion",
+        created: 1_718_000_000,
+        model: "cc-store",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    );
+    const app = createApp({
+      config: makeConfig([ccModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    const warnSpy = vi.spyOn(app.log, "warn");
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "cc-store", input: "hi", store: false },
+      });
+      expect(response.statusCode).toBe(200);
+      const storeWarn = warnSpy.mock.calls.find(
+        (call) =>
+          typeof call[0] === "object" && call[0] !== null && (call[0] as { field?: string }).field === "store",
+      );
+      expect(storeWarn).toBeTruthy();
+      expect((storeWarn![0] as { upstreamSurface: string }).upstreamSurface).toBe("chat-completions");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("logs + drops `store` on the anthropic-messages cross-surface target", async () => {
+    const crossModel = makeModel({ name: "cc-store-anth", upstreamSurface: "anthropic-messages" });
+    const fetchMock = vi.fn(async () =>
+      jsonOk({
+        id: "chatcmpl-1",
+        object: "chat.completion",
+        created: 1_718_000_000,
+        model: "cc-store-anth",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    );
+    const app = createApp({
+      config: makeConfig([crossModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    const warnSpy = vi.spyOn(app.log, "warn");
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "cc-store-anth", input: "hi", store: true },
+      });
+      expect(response.statusCode).toBe(200);
+      const storeWarn = warnSpy.mock.calls.find(
+        (call) =>
+          typeof call[0] === "object" && call[0] !== null && (call[0] as { field?: string }).field === "store",
+      );
+      expect(storeWarn).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+});

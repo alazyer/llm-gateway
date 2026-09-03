@@ -3,13 +3,20 @@ import type {
   ChatCompletionResponse,
   ChatCompletionUsage,
   ChatToolCall,
+  ResponsesToolChoice,
 } from "../contracts.js";
 import { isRecord, expectString, expectNumber } from "../shared.js";
+import {
+  mapChatFinishReasonToResponsesStatus,
+  mapResponsesStatusToChatFinishReason,
+} from "./finish-reasons.js";
 
 export interface ResponseTranslationOptions {
   temperature?: number;
   top_p?: number;
   model?: string;
+  /** The client's requested `tool_choice`, threaded through for response fidelity. */
+  tool_choice?: ResponsesToolChoice;
 }
 
 export interface ResponsesUsage {
@@ -52,11 +59,11 @@ export interface ResponsesStyleResponse {
   object: "response";
   created_at: number;
   model: string;
-  status: "in_progress" | "completed" | "failed";
+  status: "in_progress" | "completed" | "failed" | "incomplete";
   output: ResponsesOutputItem[];
   output_text: string;
   parallel_tool_calls: boolean;
-  tool_choice: string;
+  tool_choice: ResponsesToolChoice;
   temperature?: number;
   top_p?: number;
   usage?: ResponsesUsage;
@@ -247,16 +254,28 @@ export function translateChatCompletionResponse(
     }
   }
 
+  // Derive the overall response status from the mapped finish reason of each
+  // choice: if any choice's mapped status is `incomplete`, the response is
+  // `incomplete`; otherwise `completed`. (`length` / `content_filter` /
+  // `stop_sequence` all map to `incomplete`.)
+  let responseStatus: ResponsesStyleResponse["status"] = "completed";
+  for (const choice of normalizedChoices) {
+    if (mapChatFinishReasonToResponsesStatus(choice.finishReason) === "incomplete") {
+      responseStatus = "incomplete";
+      break;
+    }
+  }
+
   const translated: ResponsesStyleResponse = {
     id,
     object: "response",
     created_at: createdAt,
     model,
-    status: "completed",
+    status: responseStatus,
     output,
     output_text: textParts.filter((text) => text.length > 0).join("\n\n"),
     parallel_tool_calls: hasToolCalls,
-    tool_choice: hasToolCalls ? "auto" : "none",
+    tool_choice: options.tool_choice ?? (hasToolCalls ? "auto" : "none"),
   };
 
   if (normalizedOptions.temperature !== undefined) {
@@ -336,11 +355,14 @@ export function translateResponsesResponseToChatCompletion(
     }
   }
 
-  // Derive finish_reason: tool calls → "tool_calls", otherwise map the
-  // Responses status. The forward direction always emits "completed"; a failed
-  // Responses response surfaces as a CC "stop" (the error envelope is not
-  // representable in a ChatCompletionResponse body).
-  const finishReason = toolCalls.length > 0 ? "tool_calls" : "stop";
+  // Derive finish_reason from the Responses status via the reverse enumeration.
+  // The map already preserves `tool_calls` when tool calls are present, so the
+  // override is folded in. A failed Responses response surfaces as a CC "stop"
+  // (the error envelope is not representable in a ChatCompletionResponse body).
+  const finishReason = mapResponsesStatusToChatFinishReason(
+    response.status,
+    toolCalls.length > 0,
+  );
 
   const usage = isRecord(response.usage)
     ? {
