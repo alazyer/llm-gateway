@@ -60,7 +60,7 @@ The three surfaces are defined in `src/routes/responses.ts`: `responsesSurface` 
 `translatorsFor(upstreamSurface)` is the dispatch table. For each `(client surface × upstream surface)` cell it returns one of three kinds of translator triple:
 - **Identity (passthrough)** — on the diagonal (client surface == upstream surface): parse → swap `model` → forward the native body; return the native response/stream byte-for-byte. No pivot hop.
 - **Real cross-surface** — one side is Chat Completions: the existing CC↔Responses or CC↔Anthropic reverse translators, wired so the non-CC side speaks its native surface upstream (no pivot hop when the client is CC and the model is Responses/Anthropic-native).
-- **Silent pivot fallback** — both sides non-CC (the four cross-family pairs, e.g. Responses-client ↔ Anthropic-native-upstream): fall back to the CC pivot translators AND a CC-shaped client.
+- **Observable pivot fallback** — both sides non-CC (the four cross-family pairs, e.g. Responses-client ↔ Anthropic-native-upstream): fall back to the CC pivot translators AND a CC-shaped client, with a `log.warn` + `x-pivot-fallback: true` header (D5, §9.1/§9.2).
 
 ### D4. Chain vs direct-model disconnect-wiring difference (load-bearing, COM-434)
 
@@ -84,7 +84,7 @@ Here `await client.createCompletionStream(...)` has NOT resolved when Fastify's 
 
 `createUpstreamDisconnectController` (`:237`) encodes this: it returns the controller plus a deferred `arm()` that wires `request.raw.once("close", () => controller.abort())` only when called. This mirrors the per-attempt controller pattern already used by `executeChainStream`. **Do not "simplify" by moving the chain branch onto the deferred pattern or vice versa** — each is correct for its own resolution timing, and swapping either breaks the 502/abort behavior (COM-434).
 
-### D5. Silent v1 cross-family pivot fallback and its v2 migration path
+### D5. v1 cross-family pivot fallback (observable) and its v2 migration path
 
 For the four cross-family pairs where neither the client surface nor the model's upstream surface is Chat Completions (Responses-client ↔ Anthropic-native-upstream, and Anthropic-client ↔ Responses-native-upstream — two pairs, each bidirectional), v1 ships **no direct translator**. Instead the surface's `resolveClientSurface` hook rewrites the model's upstream surface to `"chat-completions"`:
 
@@ -94,9 +94,9 @@ For the four cross-family pairs where neither the client surface nor the model's
 
 At the call site (`request-pipeline.ts:1023-1028`) the resolved client surface overrides the model's surface for the `getClient` lookup only, so the native transport is a `ChatCompletionsClient` paired with the CC pivot translators. Both the translators AND the client are CC-shaped on the fallback path.
 
-The fallback is **silent in v1** — no log, metric, or `x-pivot-fallback` response header signals that a native path was skipped. This is an intentional "ship the diagonal + the CC-native pairs now, defer the cross-family pairs" trade-off: the cross-family pairs are low-frequency (a Responses client calling an Anthropic-native model), and the pivot path already produces correct (if not byte-faithful) output. The risk is **zero observability** — an operator cannot tell when the fallback is taken. Task 9 (added below) closes this by emitting a `log.warn` and an optional `x-pivot-fallback: true` response header when the fallback path is selected.
+The fallback is **no longer silent in v1** (Task 9, §9.1/§9.2) — when the resolved client surface differs from the model's declared upstream surface (i.e. a `resolveClientSurface` override fired for a `responses`/`anthropic-messages` model pivoted to `chat-completions`), the pipeline emits a `log.warn` carrying `requestId` / `clientSurface` / `declaredUpstreamSurface` / `resolvedSurface` / `publicModel`, and sets an always-on `x-pivot-fallback: true` response header. Both signals are wired at the `resolveClientSurface` override site in `request-pipeline.ts`, before the `if (stream)` branch, so the streaming and non-streaming paths both carry them. The header is **always-on (no config flag)**: it is the cheapest reliable operator signal, and config-flagging a v1 observability hook adds surface area for no gain. This keeps the "ship the diagonal + the CC-native pairs now, defer the cross-family pairs" trade-off while closing the zero-observability risk an operator could not previously tell when the fallback was taken.
 
-**v2 migration path:** add direct Responses↔Anthropic translators and wire them as the cross-family `translatorsFor` entries, removing the `resolveClientSurface` rewrite for those pairs. The seam is already real — `translatorsFor` and `resolveClientSurface` are independent hooks, so a v2 translator pair replaces the fallback without touching the pipeline core. The silent-fallback observability (task 9) makes the v2 migration auditable: once the fallback stops firing, the pairs are migrated.
+**v2 migration path:** add direct Responses↔Anthropic translators and wire them as the cross-family `translatorsFor` entries, removing the `resolveClientSurface` rewrite for those pairs. The seam is already real — `translatorsFor` and `resolveClientSurface` are independent hooks, so a v2 translator pair replaces the fallback without touching the pipeline core. The fallback observability makes the v2 migration auditable: once the `log.warn` / `x-pivot-fallback` signal goes quiet (the overrides are removed and the cross-family pairs are native), the migration is complete.
 
 ### D6. `onStream406` 406-fallback gating on `upstreamSurface === "chat-completions"`
 
@@ -125,10 +125,10 @@ Capability gating (`supportsStreaming`, `supportsTools`) runs in the pipeline's 
 
 ## Trade-offs
 
-- **Silent fallback (D5)** buys v1 shippability at the cost of observability; mitigated by task 9.
+- **Observable fallback (D5)** buys v1 shippability while keeping the fallback auditable via task 9 (log.warn + header) rather than silent.
 - **Keeping `ChatCompletionsTransport` un-renamed (D2)** preserves 5 import sites but leaves a slightly inconsistent name (it is the chat-completions specialization, not "the" transport). Acceptable: the alias comment documents it.
 - **Widening the cache to `UpstreamTransport<unknown, unknown>` (D7)** loses some per-entry type precision; acceptable because the surface-segmented key plus the `translatorsFor` seam make a cross-surface mismatch impossible at runtime.
 
 ## Open architectural items
 
-- **Capability spec (resolved in-change; archive step pending).** The change ships a change-local delta spec at `openspec/changes/upstream-surface/specs/upstream-surface/spec.md` — 13 ADDED requirements with testable scenarios, covering transport selection, the translation matrix, the silent fallback, the cache key, the 406 gating, capability gating, unknown-field policy, and backward compatibility. `openspec validate upstream-surface` passes. The *archived* capability spec under `openspec/specs/upstream-surface/spec.md` will be created by the OpenSpec archive step when the change is closed out; until then the change-local delta is authoritative.
+- **Capability spec (resolved in-change; archive step pending).** The change ships a change-local delta spec at `openspec/changes/upstream-surface/specs/upstream-surface/spec.md` — 13 ADDED requirements with testable scenarios, covering transport selection, the translation matrix, the pivot fallback, the cache key, the 406 gating, capability gating, unknown-field policy, and backward compatibility. `openspec validate upstream-surface` passes. The *archived* capability spec under `openspec/specs/upstream-surface/spec.md` will be created by the OpenSpec archive step when the change is closed out; until then the change-local delta is authoritative.
