@@ -429,17 +429,20 @@ const RESPONSES_ALLOWED_TOP_LEVEL_FIELDS = new Set([
 ]);
 
 /**
- * Local `isRecord` variant for the Responses unknown-field scan. NOTE: this
- * ACCEPTS arrays (unlike the `shared.ts` `isRecord`, which rejects them) —
- * preserved verbatim from the original `responses.ts` to avoid a behavior
- * change. See architecture review Candidate 8 for the divergence (a follow-up).
+ * Array-accepting record predicate for the Responses unknown-field scan. Unlike
+ * the strict `shared.ts` `isRecord` (which rejects arrays), this intentionally
+ * ACCEPTS arrays: `Object.keys` over an array yields index strings that never
+ * match `RESPONSES_ALLOWED_TOP_LEVEL_FIELDS`, so an array body is treated as "no
+ * unknown top-level fields" — unchanged from the original behavior. Renamed from
+ * `isRecord` to `isRecordOrArray` so the array-acceptance is explicit at the
+ * call site rather than a silent divergence from the strict variant.
  */
-export function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecordOrArray(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
 function listUnknownResponsesTopLevelFields(body: unknown): string[] {
-  if (!isRecord(body)) {
+  if (!isRecordOrArray(body)) {
     return [];
   }
 

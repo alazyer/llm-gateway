@@ -4,10 +4,10 @@
  *
  * Mechanically extracted verbatim from `responses.ts` — no logic change. Each
  * symbol is identical to its former inline version. The parsers depend on the
- * pipeline's array-accepting `isRecord` variant (see `request-pipeline.ts`) and
- * on `TranslationOptions` / `normalizeOptionalString` from the pipeline module;
- * the import direction is one-way (parsers → pipeline-types), so there is no
- * cycle.
+ * pipeline's array-accepting `isRecordOrArray` variant (see `request-pipeline.ts`)
+ * and on `TranslationOptions` / `normalizeOptionalString` from the pipeline
+ * module; the import direction is one-way (parsers → pipeline-types), so there
+ * is no cycle.
  */
 
 import type { FastifyRequest } from "fastify";
@@ -25,7 +25,7 @@ import type {
 import { RouteError } from "../errors.js";
 import { TranslatorFieldError } from "../translation/request.js";
 import {
-  isRecord,
+  isRecordOrArray,
   normalizeOptionalString,
   type TranslationOptions,
 } from "./request-pipeline.js";
@@ -132,7 +132,7 @@ function parseResponseRequest(body: unknown): ParsedResponseRequest {
       tc === "auto" ||
       tc === "none" ||
       tc === "required" ||
-      (isRecord(tc) && tc.type === "function" && typeof tc.name === "string")
+      (isRecordOrArray(tc) && tc.type === "function" && typeof tc.name === "string")
     ) {
       normalized.tool_choice = tc as import("../contracts.js").ResponsesToolChoice;
     }
@@ -143,7 +143,7 @@ function parseResponseRequest(body: unknown): ParsedResponseRequest {
   // so the translator can reject (400) or log+drop them per target surface, per
   // the translation-fidelity spec. They are intentionally NOT forwarded upstream.
   if (parsed.data.reasoning !== undefined) {
-    const reasoning: ResponseRequest["reasoning"] = isRecord(parsed.data.reasoning)
+    const reasoning: ResponseRequest["reasoning"] = isRecordOrArray(parsed.data.reasoning)
       ? { ...parsed.data.reasoning }
       : {};
     normalized.reasoning = reasoning;
@@ -159,7 +159,7 @@ function parseResponseRequest(body: unknown): ParsedResponseRequest {
 }
 
 function parseAnthropicMessagesRequest(body: unknown): ParsedAnthropicMessagesRequest {
-  if (!isRecord(body)) {
+  if (!isRecordOrArray(body)) {
     throw new RouteError(400, "Request body must be an object.");
   }
 
@@ -182,7 +182,7 @@ function parseAnthropicMessagesRequest(body: unknown): ParsedAnthropicMessagesRe
 }
 
 function parseChatCompletionsRequest(body: unknown): ParsedChatCompletionsRequest {
-  if (!isRecord(body)) {
+  if (!isRecordOrArray(body)) {
     throw new RouteError(400, "Request body must be an object.");
   }
 
@@ -319,7 +319,7 @@ function hasAnthropicVersionHeader(
 
 function getStatusFilter(request: FastifyRequest): string | undefined {
   const query = request.query;
-  if (!isRecord(query) || typeof query.status !== "string") {
+  if (!isRecordOrArray(query) || typeof query.status !== "string") {
     return undefined;
   }
 
@@ -344,7 +344,7 @@ function isResponseInput(value: unknown): value is ResponseInput {
 }
 
 function isResponseInputItem(value: unknown): value is ResponseInputItem {
-  if (!isRecord(value)) {
+  if (!isRecordOrArray(value)) {
     return false;
   }
 
@@ -367,7 +367,7 @@ function isResponseInputItem(value: unknown): value is ResponseInputItem {
 }
 
 function isResponseMessageItem(value: unknown): value is ResponseMessageItem {
-  if (!isRecord(value)) {
+  if (!isRecordOrArray(value)) {
     return false;
   }
 
@@ -388,11 +388,11 @@ function isResponseMessageItem(value: unknown): value is ResponseMessageItem {
 
 function isResponsesTool(value: unknown): value is import("../contracts.js").ResponsesTool {
   return (
-    isRecord(value) &&
+    isRecordOrArray(value) &&
     value.type === "function" &&
     typeof value.name === "string" &&
     (value.description === undefined || typeof value.description === "string") &&
-    (value.parameters === undefined || isRecord(value.parameters))
+    (value.parameters === undefined || isRecordOrArray(value.parameters))
   );
 }
 
@@ -403,7 +403,7 @@ function isResponseContentPart(
     ? Item
     : never
   : never {
-  if (!isRecord(value) || typeof value.type !== "string") {
+  if (!isRecordOrArray(value) || typeof value.type !== "string") {
     return false;
   }
   if (value.type === "input_text" || value.type === "output_text") {
@@ -415,7 +415,7 @@ function isResponseContentPart(
     if (typeof value.image_url === "string") {
       return value.image_url.length > 0;
     }
-    if (isRecord(value.image_url)) {
+    if (isRecordOrArray(value.image_url)) {
       return (
         typeof value.image_url.url === "string" &&
         value.image_url.url.length > 0 &&
