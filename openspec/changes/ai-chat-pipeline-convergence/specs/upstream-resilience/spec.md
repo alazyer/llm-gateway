@@ -5,33 +5,32 @@
 The gateway SHALL retry upstream Chat Completions calls on transient HTTP errors (429, 502, 503) with configurable retry count and exponential backoff. Default SHALL be 0 retries (no retry).
 
 **Convergence (web ai-chat path):** the web `ai-chat` path
-(`src/routes/ai-chat.ts`) SHALL apply `max_retries` to its
-`createCompletion` / `createCompletionStream` calls via per-call
-`PerRequestOptions.maxRetries` threaded from `ctx.config.maxRetries`, mirroring
-the direct-model path in `request-pipeline.ts` (`request-pipeline.ts:754,820`).
-The ai-chat path SHALL retire its hand-rolled `callChatCompletionsWithRetry`
-loop and SHALL rely on the SDK's built-in transient retry + exponential
-backoff (the same mechanism the inference surfaces use) plus the per-model
-circuit breaker already consulted inside `ChatCompletionsClient`. The
-ai-chat `ChatCompletionsClient` is currently constructed with
-`maxRetries: 0` (`ai-chat.ts:883`); the per-call `maxRetries` SHALL override
-that instance default per request, exactly as `resolveRequestOptions` already
-honors `options?.maxRetries ?? instanceMaxRetries`.
+(`src/routes/ai-chat.ts`) SHALL retire its hand-rolled
+`callChatCompletionsWithRetry` loop and SHALL rely on the SDK's built-in
+transient retry + exponential backoff plus the per-model circuit breaker
+already consulted inside `ChatCompletionsClient.createCompletion` /
+`createCompletionStream` — the same SDK-retry-and-breaker mechanism the
+inference surfaces use (parity is "SDK retry + circuit breaker, no hand-rolled
+loop", NOT "shares the `ctx.config.maxRetries` knob"). The ai-chat
+`ChatCompletionsClient` is constructed with `maxRetries: 0` (`ai-chat.ts:883`);
+the per-call `PerRequestOptions.maxRetries` SHALL override that instance default
+per request, exactly as `resolveRequestOptions` already honors
+`options?.maxRetries ?? instanceMaxRetries`.
 
-**Retry-budget reconciliation (load-bearing for behavior preservation).** The
-existing ai-chat tests (`ai-chat-routes.test.ts`) assert an observable budget
-of 3 upstream attempts (1 + `MAX_TRANSIENT_RETRIES = 2`) and a terminal
+**Retry-budget mechanism (load-bearing for behavior preservation).** The
+ai-chat path SHALL thread a **surface-owned** per-call
+`PerRequestOptions.maxRetries` equal to `AI_CHAT_MAX_RETRIES` (= 2, the renamed
+`MAX_TRANSIENT_RETRIES`), NOT `ctx.config.maxRetries`. This is normative and
+non-optional: the existing ai-chat tests (`ai-chat-routes.test.ts`) assert an
+observable budget of 3 upstream attempts (1 + 2 retries) and a terminal
 `retryCount: 2` on transient failure, with the path's `baseConfig()` setting
-`maxRetries: 0`. Retiring the hand-rolled loop and switching to SDK retry keyed
-on `ctx.config.maxRetries` would, with `maxRetries: 0`, produce a single attempt
-and break the acceptance gate. The reconciliation SHALL preserve the observable
-budget by one of the normative mechanisms specified in the change's `design.md`
-Decision 4 (the canonical mechanism: ai-chat threads a per-call `maxRetries`
-resolved to `2` for its surface — either a dedicated ai-chat retry constant
-threaded as `PerRequestOptions.maxRetries`, or a documented reconciliation of
-the test `baseConfig` to `maxRetries: 2`). Whichever mechanism is chosen, the
-observable contract — 3 upstream attempts / `retryCount: 2` on terminal
-transient failure — SHALL be preserved, and the transient classification
+`maxRetries: 0`. Threading `ctx.config.maxRetries` (= 0 in the tests, and the
+documented gateway default) would produce a single attempt and regress the
+`toHaveBeenCalledTimes(3)` / `retryCount: 2` acceptance gate. The surface-owned
+`AI_CHAT_MAX_RETRIES = 2` preserves the status-quo observable budget (today's
+hand-rolled loop ignores `ctx.config.maxRetries` and uses `MAX_TRANSIENT_RETRIES
+= 2`; Decision 4a in `design.md` preserves this divergence deliberately rather
+than regressing ai-chat's default resilience). The transient classification
 (retry on 429/5xx/connection errors; do not retry on 4xx other than 429) SHALL
 match the SDK's classification (which the hand-rolled loop already mirrored).
 
@@ -60,9 +59,9 @@ connection errors it observes from the upstream.)
 - **WHEN** `max_retries` is not set or is 0
 - **THEN** the gateway SHALL not retry and SHALL forward the upstream error immediately
 
-#### Scenario: Web ai-chat path applies max_retries per-call (parity with direct-model path)
+#### Scenario: Web ai-chat path applies a surface-owned max_retries per-call (SDK retry + breaker, no hand-rolled loop)
 - **WHEN** the web `ai-chat` path dispatches a `createCompletion` or `createCompletionStream` call
-- **THEN** the call SHALL receive `PerRequestOptions.maxRetries` threaded from `ctx.config.maxRetries` (overriding the client constructor's `maxRetries: 0`), so the ai-chat path gains the same SDK retry behavior the inference surfaces have
+- **THEN** the call SHALL receive `PerRequestOptions.maxRetries` equal to the surface-owned `AI_CHAT_MAX_RETRIES` (= 2, overriding the client constructor's `maxRetries: 0`), NOT `ctx.config.maxRetries`, so the ai-chat path gains the same SDK-retry-and-circuit-breaker behavior the inference surfaces have while preserving its owned retry budget
 
 #### Scenario: Web ai-chat observable retry budget is preserved
 - **WHEN** every upstream attempt for a single ai-chat user message fails with a transient error (429/503/connection failure)

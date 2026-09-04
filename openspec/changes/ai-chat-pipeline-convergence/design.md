@@ -92,13 +92,16 @@ buffered-stream / multimodal in ai-chat; do NOT run ai-chat through
   `resolveModel`, the `AiChatRouteError` class (retained as the typed thrown
   error the format builder maps).
 
-## Decision 2 — Error sender: a new `"ai-chat"` format builder, `AiChatRouteError` as a `GatewayError` subclass
+## Decision 2 — Error sender: a new `"ai-chat"` format builder; `AiChatRouteError` re-homed as a `GatewayError` subclass + classified by a dedicated `instanceof` branch
 
 **Decision: add `"ai-chat"` to `ErrorFormat`; add a `formatAiChatError` builder
 that emits the exact legacy `{ error: { code, message, retryable, requestId, retryCount, errorClass } }`
-body; make `AiChatRouteError` a `GatewayError` subclass (re-homed to a shared
-location) so `classifyError` recognizes it; ai-chat's `sendRouteError` becomes a
-call to the unified `sendRouteError(reply, error, log, "ai-chat", requestId)`.**
+body; re-home `AiChatRouteError` to `src/errors.ts` as a `GatewayError` subclass
+(for hierarchy consistency + to break the import cycle); classification is
+performed by a **dedicated `instanceof AiChatRouteError` branch in
+`classifyError`** (NOT by the re-parenting alone — see below); ai-chat's
+`sendRouteError` becomes a call to the unified
+`sendRouteError(reply, error, log, "ai-chat", requestId)`.**
 
 ### Rationale — why a new format, not a mapping to an existing one
 
@@ -113,67 +116,94 @@ would change the body shape and break the frontend. A dedicated `"ai-chat"`
 builder is the minimal, behavior-preserving path — the same approach
 `error-senders.ts` already takes (one builder per surface).
 
-### Rationale — `AiChatRouteError` as a `GatewayError` subclass
+### Rationale — re-parenting is for hierarchy consistency; a dedicated branch does the classification
 
-`classifyError` (`error-senders.ts:69`) dispatches on `instanceof`:
-`UpstreamHttpError` → `UpstreamCircuitOpenError` → `Chain*Error` →
-`RouteError` → fallback. `AiChatRouteError` is currently a standalone `Error`
-subclass, so it would fall through to the `unknown` 500 fallback. Two options:
+`classifyError` (`error-senders.ts:69`) dispatches on explicit `instanceof`
+targets in order: `UpstreamHttpError` → `UpstreamCircuitOpenError` →
+`ChainInactiveError` → `ChainExhaustedError` → `ChainBudgetExceededError` →
+`RouteError` → unknown-500 fallback. It NEVER matches `GatewayError` directly
+(`RouteError extends GatewayError` but is matched by its own explicit branch at
+`error-senders.ts:128`, not by a `GatewayError` check). So:
 
-- **(a) Make `AiChatRouteError extend GatewayError`** (re-homed to `src/errors.ts`
-  or a new `src/routes/ai-chat-errors.ts` that `error-senders.ts` imports).
-  `instanceof GatewayError` does NOT match `UpstreamHttpError`/`UpstreamTimeoutError`
-  (intentionally, per `errors.ts:10-14`), so an ai-chat upstream error thrown as
-  an `UpstreamHttpError` is still classified as `upstream` — correct. An
-  `AiChatRouteError` would need its own `instanceof` branch in `classifyError`
-  BEFORE the `RouteError` branch (or, since it carries `statusCode`/`code`
-  itself, a dedicated `ai-chat-route` category), so the `"ai-chat"` builder
-  receives the right category. **(a) wins:** it keeps `AiChatRouteError`
-  recognizable via `instanceof` (the pattern every other route error uses) and
-  lets the format builder read `error.code` / `error.retryable` / etc. directly.
-- **(b) Add an `instanceof AiChatRouteError` branch in `classifyError` without
-  re-parenting.** Functionally equivalent but leaves `AiChatRouteError` outside
-  the `GatewayError` hierarchy, so any future code that does
-  `instanceof GatewayError` to mean "a route error" would miss it. (a) is more
-  consistent.
+- **Re-parenting `AiChatRouteError` to `GatewayError` does NOT, by itself, cause
+  `classifyError` to recognize it.** Without a dedicated branch, a re-parented
+  `AiChatRouteError` falls through to the unknown-500 fallback — exactly the
+  collapse Decision 2 warns about. The re-parenting is for **hierarchy /
+  place-in-tree consistency only** (so future code that does
+  `instanceof GatewayError` to mean "a route error" does not miss
+  `AiChatRouteError`, and so the class lives alongside `RouteError` /
+  `UpstreamCircuitOpenError`).
+- **The classification is performed by a dedicated `instanceof AiChatRouteError`
+  branch in `classifyError`, placed BEFORE the `RouteError` branch**, producing
+  an `ai-chat-route` category that carries the error's
+  `code`/`message`/`retryable`/`retryCount`/`errorClass` (and `retryAfterSeconds`
+  for the 429 case — see the next subsection). This is the mechanism that makes
+  the `"ai-chat"` builder receive the right category; the re-parenting is not
+  the mechanism. (This corrects an earlier framing in this section that implied
+  the re-parenting did the recognizing — it does not; the branch does.)
+- **`instanceof GatewayError` must NOT match `UpstreamHttpError` /
+  `UpstreamTimeoutError`** (intentionally, per `errors.ts:10-14`), so an ai-chat
+  upstream error thrown by the client as an `UpstreamHttpError` is still
+  classified as `upstream` — correct, and unaffected by re-parenting
+  `AiChatRouteError`.
 
-The re-home (to `src/errors.ts` or a sibling module) avoids a circular import:
-`error-senders.ts` already imports from `errors.ts` and
-`chat-completions-client.ts`; importing `AiChatRouteError` from `ai-chat.ts`
-would create a cycle (`ai-chat.ts` → `error-senders.ts` → `ai-chat.ts`). Re-homing
-`AiChatRouteError` to `src/errors.ts` (alongside `RouteError` / `UpstreamCircuitOpenError`)
-is the natural home — it is a route error class.
+The re-home (to `src/errors.ts`) avoids a circular import: `error-senders.ts`
+already imports from `errors.ts` and `chat-completions-client.ts`; importing
+`AiChatRouteError` from `ai-chat.ts` would create a cycle (`ai-chat.ts` →
+`error-senders.ts` → `ai-chat.ts`). Re-homing `AiChatRouteError` to
+`src/errors.ts` (alongside `RouteError` / `UpstreamCircuitOpenError`) is the
+natural home — it is a route error class.
 
-### Rationale — preserving the 429 body and content-type reset
+### Rationale — preserving the 429 `retryAfterSeconds` round-trip through the unified sender
 
 The unified `sendRouteError` resets `reply.type("application/json; charset=utf-8")`
 before sending (`error-senders.ts:321`) — ai-chat's private sender does not
 (the send route never sets `text/event-stream` before an error, so it has not
 been a problem, but the unified reset is strictly safer and matches the
-inference surfaces). The 429 rate-limit response carries `retryAfterSeconds`
-**inside** the `error` object (not as a header) today
-(`ai-chat.ts:946-949`); the `"ai-chat"` builder SHALL include that field when
-the error carries a `retryAfterSeconds` (the builder reads it off the
-`AiChatRouteError` or a dedicated rate-limit error). The
-`Retry-After` header behavior of the unified sender (set on the `circuit-open`
-category) is additive — ai-chat's 429 today uses the in-body field, not the
-header, and that is preserved; the circuit-open 503 gains the header (an
-additive improvement, surfacing the breaker cooldown).
+inference surfaces).
+
+The 429 rate-limit response carries `retryAfterSeconds` **inside** the `error`
+object (not as a header) today (`ai-chat.ts:946-949`), and that body is currently
+emitted by an **inline** send — it does NOT flow through the private
+`sendRouteError`/`toErrorPayload` (`ai-chat.ts:797-848`), which emits only
+`{ code, message, retryable, requestId, retryCount, errorClass }`. To route the
+429 through the unified sender without changing the body, the `"ai-chat"` builder
+must read `retryAfterSeconds` off the error — but `AiChatRouteError`'s
+constructor options (and `GatewayError`'s) have no `retryAfterSeconds` field
+today. (`UpstreamCircuitOpenError` carries `retryAfterSeconds`, but
+`AiChatRouteError` does not.)
+
+**Resolution:** add a `retryAfterSeconds?: number` field to `AiChatRouteError`
+(re-homed in A1), have the rate-limit branch throw an
+`AiChatRouteError(429, "RATE_LIMITED", localizedMessage("RATE_LIMITED"),
+{ retryable: true, retryCount: 0, errorClass: "RATE_LIMITED", retryAfterSeconds })`
+rather than inline-send, and have `formatAiChatError` include `retryAfterSeconds`
+ONLY when the error carries it (so non-429 bodies stay byte-identical — no extra
+key appears on 401/403/400/503/etc. bodies). This makes the 429 a first-class
+unified-sender path (no divergent inline send) while preserving the exact body.
+The `Retry-After` header behavior of the unified sender (set on the
+`circuit-open` category) is additive — ai-chat's 429 today uses the in-body
+field, not the header, and that is preserved; the circuit-open 503 gains the
+header (an additive improvement, surfacing the breaker cooldown).
 
 ### Where the wiring lands
 
 - `src/errors.ts` — re-home `AiChatRouteError` (extends `GatewayError`),
-  preserving its `(statusCode, code, message, options)` constructor and fields.
+  preserving its `(statusCode, code, message, options)` constructor and fields,
+  and ADD a `retryAfterSeconds?: number` field (Q3) so the 429 rate-limit
+  response can carry it through the unified sender.
 - `src/routes/error-senders.ts` — `ErrorFormat` gains `"ai-chat"`; add
-  `formatAiChatError(info)`; `classifyError` gains an `instanceof
-  AiChatRouteError` branch producing an `ai-chat-route` category carrying the
-  error's `code`/`message`/`retryable`/`retryCount`/`errorClass` (and
-  `retryAfterSeconds` for the rate-limit case).
+  `formatAiChatError(info)`; `classifyError` gains a dedicated `instanceof
+  AiChatRouteError` branch (BEFORE the `RouteError` branch — Q2) producing an
+  `ai-chat-route` category carrying the error's
+  `code`/`message`/`retryable`/`retryCount`/`errorClass` (and
+  `retryAfterSeconds` when present). `formatAiChatError` includes
+  `retryAfterSeconds` ONLY when the category carries it (Q3).
 - `src/routes/ai-chat.ts` — replace the private `sendRouteError` with
   `sendRouteError(reply, error, request.log, "ai-chat", requestId)`; the 429
-  rate-limit branch keeps its inline body (or throws an `AiChatRouteError`
-  carrying `retryAfterSeconds` and lets the builder emit it — either preserves
-  the body).
+  rate-limit branch throws an `AiChatRouteError(429, "RATE_LIMITED", ...,
+  { retryable: true, retryCount: 0, errorClass: "RATE_LIMITED", retryAfterSeconds })`
+  and routes it through the unified sender (no divergent inline 429 send — Q3).
 
 ## Decision 3 — Rate limiter: shared `createIpRateLimiter` instance keyed on `x-user-id`, distinct from the gateway per-token limiter
 
@@ -221,14 +251,14 @@ errorClass: "RATE_LIMITED", retryAfterSeconds } }`. After adoption, the limiter'
 unified `sendRouteError` with the `"ai-chat"` format (Decision 2), so the body
 shape is preserved by the builder. The `rate_limited` audit outcome is unchanged.
 
-## Decision 4 — Retry retirement: per-call `maxRetries` + SDK retry + circuit breaker; the load-bearing budget reconciliation
+## Decision 4 — Retry retirement: surface-owned per-call `maxRetries` + SDK retry + circuit breaker; the load-bearing budget reconciliation
 
 **Decision: retire `callChatCompletionsWithRetry`; ai-chat calls
-`client.createCompletion` / `createCompletionStream` directly with
-`PerRequestOptions.maxRetries` resolved to preserve the current observable
-budget of 3 attempts / `retryCount: 2`; rely on the SDK's transient retry +
-the circuit breaker already in the client; retire the private transient
-classifiers.**
+`client.createCompletion` / `createCompletionStream` directly with a
+surface-owned `PerRequestOptions.maxRetries: AI_CHAT_MAX_RETRIES` (= 2, NOT
+`ctx.config.maxRetries`) to preserve the current observable budget of 3 attempts
+/ `retryCount: 2`; rely on the SDK's transient retry + the circuit breaker
+already in the client; retire the private transient classifiers.**
 
 ### Rationale — retiring the loop
 
@@ -260,15 +290,17 @@ the gate. The reconciliation options:
   (= 2) as `PerRequestOptions.maxRetries`, independent of
   `ctx.config.maxRetries`.** Preserves 3 attempts (1 + 2) regardless of the
   gateway `max_retries` config. The `retryCount` in audit telemetry is derived
-  from the SDK's retry info (the OpenAI SDK exposes the number of retries on
-  the final error / response), or — if that is not reliably surfaced — from a
-  thin observation wrapper that counts attempts. **(a) is the safest
-  behavior-preservation:** it does not change `baseConfig()`, does not change
-  the gateway `max_retries` default, and gives ai-chat a stable, surface-owned
-  retry budget that matches today's `MAX_TRANSIENT_RETRIES`. The downside is
-  that ai-chat's retry budget is NOT the gateway `max_retries` knob — but that
-  is already true today (the hand-rolled loop ignores `ctx.config.maxRetries`),
-  so (a) preserves the status quo rather than introducing divergence.
+  from a **surface-owned observation wrapper** (a `try/catch` around the direct
+  `createCompletion` / `createCompletionStream` call that counts attempts — see
+  the "`retryCount` derivation" paragraph below; `retryCount` is NOT observable
+  on the thrown error, so this wrapper is the SOLE mechanism, not a fallback).
+  **(a) is the safest behavior-preservation:** it does not change `baseConfig()`,
+  does not change the gateway `max_retries` default, and gives ai-chat a stable,
+  surface-owned retry budget that matches today's `MAX_TRANSIENT_RETRIES`. The
+  downside is that ai-chat's retry budget is NOT the gateway `max_retries` knob
+  — but that is already true today (the hand-rolled loop ignores
+  `ctx.config.maxRetries`), so (a) preserves the status quo rather than
+  introducing divergence.
 - **(b) Reconcile `baseConfig()` in the tests to `maxRetries: 2` and have
   ai-chat thread `ctx.config.maxRetries`.** Unifies the retry knob (one
   `max_retries` governs both paths) but changes the test config and makes the
@@ -292,17 +324,28 @@ exponential backoff + jitter (the hand-rolled loop had no backoff between
 attempts) — an additive resilience improvement, not a regression. This is
 documented as an acceptable, non-breaking behavior delta in the proposal.
 
-**`retryCount` derivation.** The audit event's `retryCount` MUST be preserved
-at `2` on terminal transient failure. The OpenAI SDK surfaces retry count on
-`APIError` via `error.headers` / the error's `attempt` in some versions but
-not reliably across error types. To preserve `retryCount` deterministically,
-ai-chat wraps the direct `createCompletion` / `createCompletionStream` call in
-a thin `try/catch` that, on a thrown `UpstreamHttpError` (the mapped error the
-client rethrows), derives `retryCount` from the error's retry info if available,
-else falls back to a surface-owned count. The exact derivation is an
-implementation detail (Stage 2/3); the normative contract is `retryCount: 2`
-on terminal transient failure (3 attempts), preserved by the
-`upstream-resilience` "observable retry budget is preserved" scenario.
+**`retryCount` derivation (Q5 — the SOLE mechanism, not a fallback).** The
+audit event's `retryCount` MUST be preserved at `2` on terminal transient
+failure. **`retryCount` is not observable on the thrown error anywhere in the
+SDK/transport stack:** the OpenAI SDK's `APIError` has no retry-count field
+(only the outbound `X-Stainless-Retry-Count` request header); the gateway's
+`createUpstreamErrorMapper` drops it; `UpstreamHttpError` carries only
+`statusCode`/`statusText`/`body`; `withCircuitBreaker` does not annotate it.
+Today `retryCount` is a local in `callChatCompletionsWithRetry`
+(`ai-chat.ts:632`, incremented at 704/738) threaded into `AiChatRouteError`
+options. After retiring the loop, the `try/catch` around the direct
+`createCompletion` / `createCompletionStream` call is the ONLY place that can
+count attempts — so the surface-owned observation wrapper is the sole
+mechanism, not a fallback. The deterministic contract: count attempts in the
+`try/catch` (one increment per caught-and-rethrown transient, capping at
+`AI_CHAT_MAX_RETRIES`); `retryCount = AI_CHAT_MAX_RETRIES` (= 2) on terminal
+transient failure (3 attempts), `retryCount = 0` on non-retried failure
+(4xx-other-than-429, 504 timeout pass-through, circuit-open). The
+"derive-from-`UpstreamHttpError`-retry-info" framing is removed (that info is
+never available — a dead branch). This matches the existing test assertions
+exactly (`retryCount: 2` on repeated 503/network/timeout) and removes the
+ambiguity that could lead the Planner to emit `retryCount: 0` on a
+503-exhausted path.
 
 ### Timeout pass-through preserved
 
@@ -320,15 +363,63 @@ scenario.
 ### Where the wiring lands
 
 - `src/routes/ai-chat.ts` — delete `callChatCompletionsWithRetry`,
-  `isTransientUpstreamStatus`, `classifyNetworkFailure`, `parseUpstreamError`
-  (if fully superseded by the builder mapping — `parseUpstreamError` may be
-  retained if the builder needs its status→code mapping; see Decision 2);
-  replace the two call sites (`ai-chat.ts:1065,1218`) with direct
-  `client.createCompletion` / `createCompletionStream` calls passing
-  `{ timeoutMs, maxRetries: AI_CHAT_MAX_RETRIES, signal }`; derive `retryCount`
-  from the call outcome for audit telemetry.
+  `isTransientUpstreamStatus`, `classifyNetworkFailure`; **KEEP
+  `parseUpstreamError`** as the source-of-truth status→code mapping consumed by
+  the `"ai-chat"` builder / the `classifyError` ai-chat branch (see the
+  "`parseUpstreamError` mapping table" subsection below — its mapping,
+  early-returns, and message-extraction eligibility are all load-bearing and
+  MUST be reproduced verbatim, not "rationalized"); replace the two call sites
+  (`ai-chat.ts:1065,1218`) with direct `client.createCompletion` /
+  `createCompletionStream` calls passing `{ timeoutMs, maxRetries:
+  AI_CHAT_MAX_RETRIES, signal }`; derive `retryCount` from the surface-owned
+  observation wrapper (Q5).
 - `MAX_TRANSIENT_RETRIES` is renamed `AI_CHAT_MAX_RETRIES` (value 2, unchanged)
   and threaded as `PerRequestOptions.maxRetries`.
+
+### `parseUpstreamError` mapping table (Q4 — load-bearing, reproduce verbatim)
+
+`parseUpstreamError` (`ai-chat.ts:314-352`) maps an upstream
+`UpstreamHttpError`'s `statusCode` + `body` into an `AiChatRouteError`. The
+mapping table AND the message-extraction eligibility are load-bearing — this is
+the one place a behavior-preserving migration silently regresses if the
+`"ai-chat"` builder / `classifyError` branch "rationalizes" the mapping. The
+exact contract the builder MUST reproduce:
+
+| Upstream status | `code` | `retryable` | Message source |
+|---|---|---|---|
+| 401 | `UNAUTHORIZED` | `false` | localized message (early-return — NO payload extraction) |
+| 403 | `FORBIDDEN` | `false` | localized message (early-return — NO payload extraction) |
+| 429 | `RATE_LIMITED` | `true` | localized message (early-return — NO payload extraction) |
+| 400, 422 | `VALIDATION_ERROR` | `false` | upstream `body.error.message` / `body.error` string if present, else localized |
+| 408 | `UPSTREAM_TIMEOUT` | `true` (`isTransientUpstreamStatus`) | upstream `body.error.message` / `body.error` string if present, else localized |
+| 500, 502, 503, 504 (and other transient) | `UPSTREAM_UNAVAILABLE` | `true` (`isTransientUpstreamStatus`) | upstream `body.error.message` / `body.error` string if present, else localized |
+| other (e.g. 404, 405, 409, 451) | `UPSTREAM_UNAVAILABLE` | `false` (`isTransientUpstreamStatus` returns false) | upstream `body.error.message` / `body.error` string if present, else localized |
+
+**Key asymmetries the builder MUST preserve:**
+
+- The 401/403/429 branches **return early** and NEVER reach the payload-extraction
+  block — they ALWAYS use the localized message (`LOCALIZED_MESSAGES[...]`),
+  ignoring any upstream `body.error.message`. The builder's `ai-chat-route`
+  category for these codes MUST NOT honor the upstream message.
+- The 400/422/408/default branches DO honor the upstream JSON message: they parse
+  the payload, and if `body.error.message` is a string (or `body.error` is a
+  string), that becomes the `message`; otherwise the localized message is used.
+  Non-JSON payloads fall back to the localized message (the `catch` keeps the
+  generic message). The builder MUST preserve this extraction.
+- `retryable` defaults to `isTransientUpstreamStatus(statusCode)` (true for
+  408/429/500/502/503/504), then overridden per-branch: 401/403/429 set it
+  explicitly (false/false/true respectively); 400/422 force `false`; 408 keeps
+  the transient default (`true`); default keeps the transient default.
+- `errorClass` is always set to `code` (the branch's code), via the
+  `{ retryable, errorClass: code }` options — EXCEPT the 401/403/429
+  early-returns, which use the `boolean` overload (`errorClass` defaults to
+  `code`). The observable `errorClass === code` invariant holds for all paths.
+
+The status→code→`retryable` table and the extraction-eligibility (which paths
+honor the upstream message vs. the localized message) are normative — see the
+`web-ai-chat-production` "Unified error sender preserves the ai-chat body shape"
+scenario. `parseUpstreamError` is RETAINED (not deleted) and consumed by the
+builder so the mapping is reproduced from a single source of truth.
 
 ## Decision 5 — Model resolution: delegate neutral lookup to shared primitives, keep the session-precedence wrapper
 

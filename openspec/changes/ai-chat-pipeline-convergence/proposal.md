@@ -102,9 +102,10 @@ which stay session-specific:
     (active-model filtering, default/first-active fallback) to the shared
     `model-resolution.ts` primitives; the session-precedence wrapper stays in
     ai-chat but calls the primitives.
-  - Retry + breaker → retire `callChatCompletionsWithRetry`; thread
-    `ctx.config.maxRetries` per-call through `PerRequestOptions.maxRetries` and
-    rely on the SDK retry + the circuit breaker already wired inside
+  - Retry + breaker → retire `callChatCompletionsWithRetry`; thread a
+    surface-owned `AI_CHAT_MAX_RETRIES` (= 2) per-call through
+    `PerRequestOptions.maxRetries` (NOT `ctx.config.maxRetries`) and rely on
+    the SDK retry + the circuit breaker already wired inside
     `ChatCompletionsClient`.
 - **Stays session-specific (in scope to keep, v1):** session persistence, audit
   events, buffered SSE drain + re-emit, multimodal attachment handling, the
@@ -122,11 +123,16 @@ a call to the unified `sendRouteError(reply, error, log, "ai-chat", requestId)`.
 To preserve the existing body, the `"ai-chat"` format builder maps the
 `AiChatRouteError` fields (`code`, `message`, `retryable`, `retryCount`,
 `errorClass`) into the existing `{ error: { ... } }` envelope. `AiChatRouteError`
-is recognized as a `GatewayError` subclass (so the unified `classifyError` can
-route it) — achieved either by making `AiChatRouteError extend GatewayError` or
-by adding an `instanceof AiChatRouteError` branch in `classifyError`. The 429
-rate-limit response (which carries `retryAfterSeconds` inside the body) is
-preserved verbatim. No change to the body shape the web frontend consumes.
+is re-homed to `src/errors.ts` as a `GatewayError` subclass for hierarchy
+consistency / to break the import cycle — but classification is performed by a
+**dedicated `instanceof AiChatRouteError` branch in `classifyError`** (before
+the `RouteError` branch), because `classifyError` never matches `GatewayError`
+directly; re-parenting alone would NOT cause recognition (it would fall through
+to unknown-500). The 429 rate-limit response is routed through the unified sender
+by throwing an `AiChatRouteError(429, "RATE_LIMITED", ..., { retryAfterSeconds })`
+carrying a new `retryAfterSeconds` field; the builder includes `retryAfterSeconds`
+ONLY when present (non-429 bodies stay byte-identical, no extra key). No change
+to the body shape the web frontend consumes.
 
 ### 3. Shared rate limiter adoption
 
@@ -144,19 +150,24 @@ The 30 RPM window (`RATE_LIMIT_MAX_REQUESTS`) and 60s window
 ### 4. Retry retirement (behavior-preserving)
 
 Retire `callChatCompletionsWithRetry` and have ai-chat call
-`client.createCompletion` / `createCompletionStream` directly with
-`PerRequestOptions.maxRetries: ctx.config.maxRetries` (mirroring
-`request-pipeline.ts:754,820`). The circuit breaker (already inside the client)
-becomes the primary short-circuit boundary. The hand-rolled transient
-classification (`isTransientUpstreamStatus`, `classifyNetworkFailure`) is
-retired in favor of the SDK's transient classification (429/5xx/connection
-errors) — the same classification the inference surfaces rely on. The existing
-`retryCount` / `errorClass` telemetry in audit events is preserved by deriving
-`retryCount` from the SDK's retry info where available, or by a thin wrapper
-that observes the call outcome; the observable retry count (3 attempts today:
-1 + `MAX_TRANSIENT_RETRIES`) is preserved by reconciling the ai-chat-path retry
-budget with the SDK `maxRetries` (see design.md Decision 4 for the exact
-reconciliation, which is the load-bearing behavior-preservation decision).
+`client.createCompletion` / `createCompletionStream` directly with a
+surface-owned `PerRequestOptions.maxRetries: AI_CHAT_MAX_RETRIES` (= 2, the
+renamed `MAX_TRANSIENT_RETRIES`; NOT `ctx.config.maxRetries`). The circuit
+breaker (already inside the client) becomes the primary short-circuit boundary.
+The hand-rolled transient classification (`isTransientUpstreamStatus`,
+`classifyNetworkFailure`) is retired in favor of the SDK's transient
+classification (429/5xx/connection errors) — the same classification the
+inference surfaces rely on (parity is "SDK retry + circuit breaker, no
+hand-rolled loop", not "shares the `ctx.config.maxRetries` knob"). The existing
+`retryCount` / `errorClass` telemetry in audit events is preserved by a
+**surface-owned observation wrapper** that counts attempts in the `try/catch`
+around the direct call — `retryCount` is NOT observable on the thrown error
+anywhere, so this wrapper is the SOLE mechanism (not a fallback). The observable
+retry budget (3 attempts today: 1 + `AI_CHAT_MAX_RETRIES`) is preserved by
+threading the surface-owned budget per-call; the gateway `max_retries` default
+(0) is deliberately NOT used (it would regress to 1 attempt and break the
+`toHaveBeenCalledTimes(3)` / `retryCount: 2` acceptance gate) — see design.md
+Decision 4 for the load-bearing reconciliation.
 
 ### 5. Model resolution delegation
 
@@ -210,29 +221,34 @@ the existing session/retry/error requirements.
 
 - **Code:**
   - `src/routes/error-senders.ts` — add `"ai-chat"` to `ErrorFormat` and a
-    `formatAiChatError` builder; `classifyError` gains an `AiChatRouteError`
-    branch (or `AiChatRouteError` becomes a `GatewayError` subclass).
+    `formatAiChatError` builder; `classifyError` gains a dedicated
+    `instanceof AiChatRouteError` branch (before `RouteError`) — the branch is
+    what recognizes the error (NOT the re-parenting alone).
   - `src/routes/ai-chat.ts` — retire `sendRouteError`, `enforceRateLimit`,
     `userRateWindows`, `callChatCompletionsWithRetry`, `isTransientUpstreamStatus`,
-    `classifyNetworkFailure`; adopt the shared limiter, the unified sender, and
-    per-call `maxRetries`; `resolveModel` delegates to shared primitives.
-  - `src/errors.ts` — possibly re-home `AiChatRouteError` here (or export from a
-    shared location) so `error-senders.ts` can `instanceof`-check it without a
-    circular import.
+    `classifyNetworkFailure`; adopt the shared limiter, the unified sender, and a
+    surface-owned per-call `maxRetries: AI_CHAT_MAX_RETRIES`; `resolveModel`
+    delegates to shared primitives; KEEP `parseUpstreamError` as the mapping
+    source.
+  - `src/errors.ts` — re-home `AiChatRouteError` here as a `GatewayError`
+    subclass (breaks the import cycle; for hierarchy consistency), adding a
+    `retryAfterSeconds?` field.
   - No change to `src/routes/request-pipeline.ts` (the inference surfaces already
     use the pipeline; this change does NOT touch `responses.ts`).
 - **APIs:** No change to any request/response shape on `/api/ai-chat/*`. The
   error body, the 429 rate-limit body (including `retryAfterSeconds`), the SSE
   event sequence, and the success bodies are all preserved verbatim — the
   acceptance gate is that `ai-chat-routes.test.ts`, `ai-chat-lifecycle.test.ts`,
-  and `web-ai-chat-*.test.ts` pass unchanged (modulo any test-config
-  `maxRetries` reconciliation documented in design.md Decision 4).
+  and `web-ai-chat-*.test.ts` pass unchanged. No test-config `maxRetries`
+  reconciliation is required (the surface-owned `AI_CHAT_MAX_RETRIES = 2` is
+  threaded per-call, so `baseConfig().maxRetries = 0` is untouched).
 - **Dependencies:** none added.
 - **Config:** no new config keys. ai-chat threads the existing
-  `ctx.config.maxRetries`, `config.rateLimitMapMaxEntries`,
-  `config.circuitBreakerFailureThreshold`, `config.circuitBreakerCooldownMs`
-  (already consumed by the client constructor at `ai-chat.ts:884-885`) into the
-  shared limiter and per-call options. The `RATE_LIMIT_MAX_REQUESTS` (30) and
+  `config.rateLimitMapMaxEntries`, `config.circuitBreakerFailureThreshold`,
+  `config.circuitBreakerCooldownMs` (already consumed by the client constructor
+  at `ai-chat.ts:884-885`) into the shared limiter and the client; the per-call
+  retry budget is the surface-owned `AI_CHAT_MAX_RETRIES` (NOT
+  `ctx.config.maxRetries`). The `RATE_LIMIT_MAX_REQUESTS` (30) and
   `RATE_LIMIT_WINDOW_MS` (60s) constants are preserved.
 - **Tests:** existing ai-chat tests are the acceptance gate. The retry-count
   tests (`fetchMock` called 3×, `retryCount: 2`) drive the reconciliation

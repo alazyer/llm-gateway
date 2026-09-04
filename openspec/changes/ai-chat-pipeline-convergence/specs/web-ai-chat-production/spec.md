@@ -14,17 +14,19 @@ gains a memory bound under `x-user-id` churn. The 30 RPM cap and 60-second
 window are preserved.
 
 The bounded retry SHALL be delegated to the upstream SDK's built-in transient
-retry (via per-call `PerRequestOptions.maxRetries` threaded from
-`ctx.config.maxRetries`) plus the per-model circuit breaker already consulted
-inside `ChatCompletionsClient.createCompletion` / `createCompletionStream`. The
-hand-rolled `callChatCompletionsWithRetry` loop and its private transient
-classifiers (`isTransientUpstreamStatus`, `classifyNetworkFailure`) SHALL be
-retired. The observable retry budget (number of upstream attempts before a
-terminal failure) SHALL be preserved at its current value (1 initial attempt +
-`MAX_TRANSIENT_RETRIES`, i.e. 3 total attempts / `retryCount: 2` on terminal
-failure); the reconciliation between `ctx.config.maxRetries` and this budget is
+retry (via a per-call `PerRequestOptions.maxRetries` equal to the surface-owned
+`AI_CHAT_MAX_RETRIES` = 2, NOT `ctx.config.maxRetries`) plus the per-model
+circuit breaker already consulted inside `ChatCompletionsClient.createCompletion`
+/ `createCompletionStream`. The hand-rolled `callChatCompletionsWithRetry` loop
+and its private transient classifiers (`isTransientUpstreamStatus`,
+`classifyNetworkFailure`) SHALL be retired. The observable retry budget (number
+of upstream attempts before a terminal failure) SHALL be preserved at its current
+value (1 initial attempt + `AI_CHAT_MAX_RETRIES`, i.e. 3 total attempts /
+`retryCount: 2` on terminal failure); the surface-owned budget mechanism is
 normative in the `upstream-resilience` change for this capability. `retryCount`
-and `errorClass` SHALL continue to be emitted in audit telemetry.
+and `errorClass` SHALL continue to be emitted in audit telemetry, with
+`retryCount` derived from a surface-owned observation wrapper (see
+`upstream-resilience` — `retryCount` is not observable on the thrown error).
 
 #### Scenario: User exceeds rate limit
 - **WHEN** a user exceeds configured request quota
@@ -60,10 +62,22 @@ The system SHALL classify failures into typed error categories and SHALL provide
 `"ai-chat"` format SHALL produce the exact legacy body shape
 `{ error: { code, message, retryable, requestId, retryCount, errorClass } }`,
 and the 429 rate-limit response SHALL continue to carry `retryAfterSeconds`
-inside the `error` object. `AiChatRouteError` SHALL be recognized by the unified
-`classifyError` (as a `GatewayError` subclass or an explicit `instanceof`
-branch) so the ai-chat format builder receives the right category. No change to
-the JSON body shape the web frontend consumes.
+inside the `error` object. `AiChatRouteError` SHALL be re-homed to
+`src/errors.ts` as a `GatewayError` subclass (for hierarchy/place-in-tree
+consistency only, so future `instanceof GatewayError` checks do not miss it
+and to break the `error-senders.ts → ai-chat.ts` import cycle); classification
+SHALL be performed by a **dedicated `instanceof AiChatRouteError` branch in
+`classifyError`** (placed BEFORE the `RouteError` branch), because
+`classifyError` dispatches on explicit `instanceof` targets and never matches
+`GatewayError` directly — re-parenting alone would NOT cause recognition
+(without the dedicated branch, `AiChatRouteError` would fall through to the
+unknown-500 fallback). The 429 rate-limit response SHALL route through the
+unified sender by throwing an `AiChatRouteError(429, "RATE_LIMITED", ...,
+{ retryable: true, retryAfterSeconds })` carrying `retryAfterSeconds` (a new
+field on `AiChatRouteError`), and the `"ai-chat"` builder SHALL include
+`retryAfterSeconds` ONLY when the error carries it (so non-429 bodies stay
+byte-identical, with no extra key). No change to the JSON body shape the web
+frontend consumes.
 
 #### Scenario: Gateway unavailable
 - **WHEN** upstream model route is unavailable
