@@ -10,7 +10,6 @@ import type {
 import type { AppConfig, GatewayModelConfig } from "../config.js";
 import type {
   CopilotProxyConnectionRegistry,
-  CopilotProxyRequestHandle,
 } from "../copilot-proxy/registry.js";
 import {
   buildAnthropicRequestFromChatCompletion,
@@ -23,7 +22,6 @@ import {
 } from "../translation/anthropic/response.js";
 import {
   createAnthropicMessageResponseStream,
-  createAnthropicMessageStreamTranslator,
   createChatCompletionFromAnthropicStreamTranslator,
 } from "../translation/anthropic/stream.js";
 import { buildChatCompletionRequest, buildResponsesRequestFromChatCompletion, TranslatorFieldError } from "../translation/request.js";
@@ -34,7 +32,6 @@ import {
 } from "../translation/response.js";
 import {
   createChatCompletionFromResponsesStreamTranslator,
-  createChatCompletionStreamTranslator,
 } from "../translation/stream.js";
 import {
   ChatCompletionsClient,
@@ -47,16 +44,13 @@ import { setStreamingHeaders } from "../shared.js";
 import { sendRouteError } from "./error-senders.js";
 import {
   createRequestPipeline,
-  readableStreamToAsyncIterable,
   handleResponsesUnknownFields,
   resolveModel,
   ensureModelRuntimeReady,
   isChainDescriptor,
   type Surface,
-  type TranslationOptions,
   type UnknownFieldCounters,
 } from "./request-pipeline.js";
-import { createCopilotChatCompletionStream } from "./copilot-proxy-adapter.js";
 import {
   buildTranslationOptions,
   getStatusFilter,
@@ -88,97 +82,14 @@ interface ResponsesRoutesOptions {
 // longer defined locally; see `src/errors.ts`.
 export { RouteError, GatewayError } from "../errors.js";
 import { RouteError } from "../errors.js";
-
-async function* translateCopilotResponseStream(
-  handle: CopilotProxyRequestHandle,
-  publicModel: string,
-  options: TranslationOptions,
-): AsyncGenerator<string> {
-  const translator = createChatCompletionStreamTranslator(options);
-  for await (const frame of createCopilotChatCompletionStream(handle, publicModel)) {
-    for (const event of translator.push(frame)) {
-      yield event;
-    }
-  }
-
-  for (const event of translator.flush()) {
-    yield event;
-  }
-}
-
-async function* translateCopilotAnthropicStream(
-  handle: CopilotProxyRequestHandle,
-  publicModel: string,
-): AsyncGenerator<string> {
-  const translator = createAnthropicMessageStreamTranslator({ model: publicModel });
-  for await (const frame of createCopilotChatCompletionStream(handle, publicModel)) {
-    for (const event of translator.push(frame)) {
-      yield event;
-    }
-  }
-
-  for (const event of translator.flush()) {
-    yield event;
-  }
-}
-
-async function* translateStream(
-  upstreamStream: ReadableStream<Uint8Array>,
-  options: TranslationOptions,
-): AsyncGenerator<string> {
-  const translator = createChatCompletionStreamTranslator(options);
-
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
-}
-
-async function* translateAnthropicStream(
-  upstreamStream: ReadableStream<Uint8Array>,
-  opts: TranslationOptions,
-): AsyncGenerator<string> {
-  const translator = createAnthropicMessageStreamTranslator(opts);
-
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
-}
-
-/**
- * Drive a push/flush-style stream translator over an upstream
- * `ReadableStream<Uint8Array>` and yield its emitted SSE frames. Used by the
- * reverse stream translators (`createChatCompletionFromResponsesStreamTranslator`,
- * `createChatCompletionFromAnthropicStreamTranslator`) which share the same
- * `push(chunk): string[]` / `flush(): string[]` interface as the forward
- * translators.
- */
-async function* translateWithStreamTranslator(
-  upstreamStream: ReadableStream<Uint8Array>,
-  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
-): AsyncGenerator<string> {
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
-}
+import {
+  readableStreamToAsyncIterable,
+  translateAnthropicStream,
+  translateCopilotAnthropicStream,
+  translateCopilotResponseStream,
+  translateStream,
+  translateWithStreamTranslator,
+} from "./stream-helpers.js";
 
 /**
  * Wraps an `UpstreamTransport` so the resolved per-model/chain `settings`

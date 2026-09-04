@@ -75,6 +75,7 @@ import {
   dispatchCopilotProxyRequest,
   getCopilotProxyModelOrThrow,
 } from "./copilot-proxy-adapter.js";
+import { createReadableStreamFromAsyncIterable } from "./stream-helpers.js";
 
 // Re-export so callers (responses.ts) that previously imported these from the
 // route module can still reach them without a second import site.
@@ -89,6 +90,13 @@ export {
   getCopilotErrorStatus,
   translateCopilotUsage,
 } from "./copilot-proxy-adapter.js";
+// Re-export the stream-helper symbols that previously lived here, so existing
+// import sites of `createReadableStreamFromAsyncIterable` /
+// `readableStreamToAsyncIterable` from `./request-pipeline.js` resolve.
+export {
+  createReadableStreamFromAsyncIterable,
+  readableStreamToAsyncIterable,
+} from "./stream-helpers.js";
 
 /**
  * Options carried through a Responses-surface translation: the public model name
@@ -294,32 +302,6 @@ export function getEffectiveRequestedModel(
   return undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Stream / iterable adapters
-// ---------------------------------------------------------------------------
-
-export function createReadableStreamFromAsyncIterable(
-  iterable: AsyncIterable<string>,
-): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  const iterator = iterable[Symbol.asyncIterator]();
-
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const { value, done } = await iterator.next();
-      if (done) {
-        controller.close();
-        return;
-      }
-
-      controller.enqueue(encoder.encode(value));
-    },
-    async cancel() {
-      await iterator.return?.();
-    },
-  });
-}
-
 function setChainResponseHeaders(reply: FastifyReply, chain: ModelChainConfig): void {
   reply.header("x-chain-model", `chain-${chain.name}`);
   if (chain.status !== "active") {
@@ -425,30 +407,6 @@ function ensureChainRequestCompatibility(
     if (unsupported) {
       throw new RouteError(400, `Model \`${unsupported.name}\` does not support tools.`);
     }
-  }
-}
-
-/**
- * Iterate a `ReadableStream<Uint8Array>` as an async generator. Shared by the
- * per-surface stream translators and the Chat Completions passthrough path;
- * exported so `responses.ts` surface strategies can reuse it.
- */
-export async function* readableStreamToAsyncIterable(
-  stream: ReadableStream<Uint8Array>,
-): AsyncGenerator<Uint8Array> {
-  const reader = stream.getReader();
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        return;
-      }
-
-      yield value;
-    }
-  } finally {
-    reader.releaseLock();
   }
 }
 
