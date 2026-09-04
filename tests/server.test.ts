@@ -406,7 +406,7 @@ describe("createApp", () => {
 
       expect(response.statusCode).toBe(500);
       expect(response.json()).toEqual({
-        error: expect.stringContaining("Failed to reach upstream /chat/completions endpoint"),
+        error: expect.stringContaining("Failed to reach upstream /v1/chat/completions endpoint"),
       });
       expect(response.body).not.toContain("provider echoed user secret");
     } finally {

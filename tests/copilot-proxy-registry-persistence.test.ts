@@ -26,6 +26,7 @@ import {
   getModelsByConnection,
   updateModelStatus,
   recalculateChainStatus,
+  initRepositoryLogger,
 } from "../src/db/repository.js";
 import { CopilotProxyConnectionRegistry } from "../src/copilot-proxy/registry.js";
 
@@ -468,20 +469,42 @@ describe("Phase 5: Full reconnect lifecycle", () => {
 
 describe("Phase 5: Status transition logging", () => {
   it("logs model status transitions via updateModelStatus", () => {
-    const logSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const infoSpy = vi.fn();
+    const warnSpy = vi.fn();
+    const errorSpy = vi.fn();
+    const debugSpy = vi.fn();
+    initRepositoryLogger({
+      info: infoSpy,
+      warn: warnSpy,
+      error: errorSpy,
+      debug: debugSpy,
+    });
 
     insertModel(makeModel({ name: "test-model", status: "active" }));
     updateModelStatus("test-model", "inactive", "Testing log");
 
-    expect(logSpy).toHaveBeenCalledWith(
-      expect.stringContaining("[db] Model status transition: name=test-model old_status=active new_status=inactive"),
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        table: "models",
+        key: "test-model",
+        from: "active",
+        to: "inactive",
+      }),
+      "DB status transition",
     );
-
-    logSpy.mockRestore();
   });
 
   it("logs chain status transitions via recalculateChainStatus", () => {
-    const logSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const infoSpy = vi.fn();
+    const warnSpy = vi.fn();
+    const errorSpy = vi.fn();
+    const debugSpy = vi.fn();
+    initRepositoryLogger({
+      info: infoSpy,
+      warn: warnSpy,
+      error: errorSpy,
+      debug: debugSpy,
+    });
 
     insertModel(makeModel({ name: "m1", status: "active" }));
     insertModel(makeModel({ name: "m2", status: "inactive", status_reason: "Down" }));
@@ -492,10 +515,14 @@ describe("Phase 5: Status transition logging", () => {
 
     recalculateChainStatus("test-chain");
 
-    expect(logSpy).toHaveBeenCalledWith(
-      expect.stringContaining("[db] Chain status transition: name=test-chain old_status=active new_status=degraded"),
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        table: "model_chains",
+        key: "test-chain",
+        from: "active",
+        to: "degraded",
+      }),
+      "DB status transition",
     );
-
-    logSpy.mockRestore();
   });
 });
