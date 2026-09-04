@@ -67,7 +67,7 @@ import {
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
 import type { UpstreamTransport } from "../upstream/transport.js";
-import { flattenChatMessageContentToText, requestUsesTools, setSseHeaders } from "../shared.js";
+import { flattenChatMessageContentToText, requestUsesTools, setStreamingHeaders } from "../shared.js";
 import {
   findChain,
   findConfiguredModel,
@@ -881,10 +881,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
         const copilotOpts = surface.buildTranslationOptions?.(parsedRequest, copilotModel.id) ?? { model: copilotModel.id };
 
         if (stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
+          setStreamingHeaders(reply);
 
           if (surface.copilotStreamTranslator) {
             return reply.send(
@@ -929,10 +926,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
         setChainResponseHeaders(reply, chain);
 
         if (stream) {
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
+          setStreamingHeaders(reply);
 
           const disconnectController = new AbortController();
           request.raw.once("close", () => disconnectController.abort());
@@ -1078,10 +1072,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
           );
           armDisconnect();
 
-          setSseHeaders(reply.code(200))
-            .header("cache-control", "no-cache, no-transform")
-            .header("connection", "keep-alive")
-            .header("x-accel-buffering", "no");
+          setStreamingHeaders(reply);
 
           return reply.send(
             Readable.from(translators.streamFromCanonical(upstreamStream, modelOpts)),

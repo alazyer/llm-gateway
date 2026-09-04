@@ -68,6 +68,20 @@ export function setSseHeaders(reply: FastifyReply): FastifyReply {
 }
 
 /**
+ * Set the full Server-Sent Events streaming header set on a Fastify reply:
+ * the SSE content-type (`setSseHeaders`) plus the `cache-control`,
+ * `connection`, and `x-accel-buffering` headers every streaming response emits.
+ * Consolidates the previously duplicated inline 4-line header blocks at the
+ * streaming call sites. Returns the reply so it can chain further.
+ */
+export function setStreamingHeaders(reply: FastifyReply): FastifyReply {
+  return setSseHeaders(reply.code(200))
+    .header("cache-control", "no-cache, no-transform")
+    .header("connection", "keep-alive")
+    .header("x-accel-buffering", "no");
+}
+
+/**
  * Unified tools-detection predicate for the Responses, Anthropic, and OpenAI
  * Chat Completions request surfaces. Returns `true` when the request has a
  * non-empty `tools` array, OR `tool_choice` is present and is neither

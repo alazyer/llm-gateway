@@ -52,7 +52,7 @@ import {
 import { MessagesClient } from "../upstream/messages-client.js";
 import { ResponsesClient } from "../upstream/responses-client.js";
 import type { UpstreamTransport } from "../upstream/transport.js";
-import { setSseHeaders } from "../shared.js";
+import { setStreamingHeaders } from "../shared.js";
 import { sendRouteError } from "./error-senders.js";
 import {
   createRequestPipeline,
@@ -1000,10 +1000,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         model,
       });
 
-      setSseHeaders(reply.code(200))
-        .header("cache-control", "no-cache, no-transform")
-        .header("connection", "keep-alive")
-        .header("x-accel-buffering", "no");
+      setStreamingHeaders(reply);
 
       return reply.send(Readable.from(createAnthropicMessageResponseStream(anthropicResponse)));
     },
