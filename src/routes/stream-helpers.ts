@@ -62,72 +62,73 @@ export async function* readableStreamToAsyncIterable(
   }
 }
 
+/**
+ * Drive a push/flush-style stream translator over a chunk source and yield its
+ * emitted SSE frames. The shared loop every stream translator previously
+ * inlined: `for await (chunk of source) { for (frame of translator.push(chunk))
+ * yield frame; } for (frame of translator.flush()) yield frame;`. The source is
+ * any `AsyncIterable<string | Uint8Array>` (an upstream `ReadableStream` via
+ * {@link readableStreamToAsyncIterable}, or the synthesized copilot chat-completion
+ * chunk stream). The translator is any `push(chunk): string[]` / `flush(): string[]`
+ * — the forward translators (`createChatCompletionStreamTranslator`,
+ * `createAnthropicMessageStreamTranslator`) and the reverse translators
+ * (`createChatCompletionFromResponsesStreamTranslator`,
+ * `createChatCompletionFromAnthropicStreamTranslator`) all share that interface.
+ */
+async function* driveStreamTranslator(
+  source: AsyncIterable<string | Uint8Array>,
+  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
+): AsyncGenerator<string> {
+  for await (const chunk of source) {
+    for (const frame of translator.push(chunk)) {
+      yield frame;
+    }
+  }
+
+  for (const frame of translator.flush()) {
+    yield frame;
+  }
+}
+
 async function* translateCopilotResponseStream(
   handle: CopilotProxyRequestHandle,
   publicModel: string,
   options: TranslationOptions,
 ): AsyncGenerator<string> {
-  const translator = createChatCompletionStreamTranslator(options);
-  for await (const frame of createCopilotChatCompletionStream(handle, publicModel)) {
-    for (const event of translator.push(frame)) {
-      yield event;
-    }
-  }
-
-  for (const event of translator.flush()) {
-    yield event;
-  }
+  yield* driveStreamTranslator(
+    createCopilotChatCompletionStream(handle, publicModel),
+    createChatCompletionStreamTranslator(options),
+  );
 }
 
 async function* translateCopilotAnthropicStream(
   handle: CopilotProxyRequestHandle,
   publicModel: string,
 ): AsyncGenerator<string> {
-  const translator = createAnthropicMessageStreamTranslator({ model: publicModel });
-  for await (const frame of createCopilotChatCompletionStream(handle, publicModel)) {
-    for (const event of translator.push(frame)) {
-      yield event;
-    }
-  }
-
-  for (const event of translator.flush()) {
-    yield event;
-  }
+  yield* driveStreamTranslator(
+    createCopilotChatCompletionStream(handle, publicModel),
+    createAnthropicMessageStreamTranslator({ model: publicModel }),
+  );
 }
 
 async function* translateStream(
   upstreamStream: ReadableStream<Uint8Array>,
   options: TranslationOptions,
 ): AsyncGenerator<string> {
-  const translator = createChatCompletionStreamTranslator(options);
-
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
+  yield* driveStreamTranslator(
+    readableStreamToAsyncIterable(upstreamStream),
+    createChatCompletionStreamTranslator(options),
+  );
 }
 
 async function* translateAnthropicStream(
   upstreamStream: ReadableStream<Uint8Array>,
   opts: TranslationOptions,
 ): AsyncGenerator<string> {
-  const translator = createAnthropicMessageStreamTranslator(opts);
-
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
+  yield* driveStreamTranslator(
+    readableStreamToAsyncIterable(upstreamStream),
+    createAnthropicMessageStreamTranslator(opts),
+  );
 }
 
 /**
@@ -142,15 +143,7 @@ async function* translateWithStreamTranslator(
   upstreamStream: ReadableStream<Uint8Array>,
   translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
 ): AsyncGenerator<string> {
-  for await (const chunk of readableStreamToAsyncIterable(upstreamStream)) {
-    for (const frame of translator.push(chunk)) {
-      yield frame;
-    }
-  }
-
-  for (const frame of translator.flush()) {
-    yield frame;
-  }
+  yield* driveStreamTranslator(readableStreamToAsyncIterable(upstreamStream), translator);
 }
 
 export {
