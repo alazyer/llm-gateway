@@ -5,11 +5,11 @@ import {
   type LoggerLike,
   type PerRequestOptions,
   type UpstreamTransport,
-  UpstreamHttpError,
-  UpstreamTimeoutError,
+  applyRequestId,
   createSseReadableStream,
+  createUpstreamErrorMapper,
   ensureTrailingSlash,
-  toErrorMessage,
+  resolveRequestOptions,
 } from "./transport.js";
 
 export interface MessagesClientOptions {
@@ -46,7 +46,7 @@ export type AnthropicApiResponse = Record<string, unknown>;
  * Wraps the Anthropic SDK (`new Anthropic({ baseURL, apiKey })`,
  * `client.messages.create()` / `client.messages.stream()`), calling the
  * Messages API at the SDK-resolved `${baseUrl}/v1/messages` path. Injects the
- * gateway request id as an `X-Request-Id` header, maps `APIError`→
+ * gateway request id as an `X-Request-ID` header, maps `APIError`→
  * `UpstreamHttpError` and `APIConnectionTimeoutError`→`UpstreamTimeoutError`
  * via the same `toUpstreamError` pattern as `ChatCompletionsClient`, and reuses
  * `createSseReadableStream` for streaming. Each native transport speaks its own
@@ -63,6 +63,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
   private readonly logger: LoggerLike | undefined;
   private readonly instanceMaxRetries: number | undefined;
   private readonly instanceTimeoutMs: number | undefined;
+  /** Surface-specific upstream-error mapper (shared factory in `transport.ts`). */
+  private readonly mapError: (error: unknown, request: { model?: string }, stream: boolean) => Error;
 
   public constructor(options: MessagesClientOptions) {
     const baseUrl = ensureTrailingSlash(options.baseUrl);
@@ -74,6 +76,12 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
     this.logger = options.logger;
     this.instanceMaxRetries = options.maxRetries;
     this.instanceTimeoutMs = options.timeoutMs;
+    this.mapError = createUpstreamErrorMapper({
+      surface: "/v1/messages",
+      ...(this.logger !== undefined ? { logger: this.logger } : {}),
+      timeoutErrorCtor: APIConnectionTimeoutError,
+      apiErrorCtor: APIError,
+    });
   }
 
   public async createCompletion(
@@ -81,8 +89,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
     requestId?: string,
     options?: PerRequestOptions,
   ): Promise<AnthropicApiResponse> {
-    const requestOptions = this.resolveRequestOptions(options);
-    this.applyRequestId(requestOptions, requestId);
+    const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
+    applyRequestId(requestOptions, requestId);
     try {
       // The gateway's `AnthropicMessagesRequest` contract is a structural
       // subset of the SDK's stricter `MessageCreateParams` (the SDK requires
@@ -97,7 +105,7 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
 
       return response as unknown as AnthropicApiResponse;
     } catch (error) {
-      throw this.toUpstreamError(error, request, false);
+      throw this.mapError(error, request, false);
     }
   }
 
@@ -119,8 +127,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
       "Calling upstream /v1/messages via Anthropic SDK.",
     );
 
-    const requestOptions = this.resolveRequestOptions(options);
-    this.applyRequestId(requestOptions, requestId);
+    const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
+    applyRequestId(requestOptions, requestId);
     try {
       // `messages.create({ stream: true })` returns a `Stream<RawMessageStreamEvent>`
       // — an async-iterable of native Anthropic stream events. Reuse
@@ -143,124 +151,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
       }
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
-      throw this.toUpstreamError(error, request, true);
+      throw this.mapError(error, request, true);
     }
   }
 
-  /**
-   * Build the SDK per-call `RequestOptions`, resolving each field as:
-   * per-request override → instance default → SDK default (omitted).
-   */
-  private resolveRequestOptions(options?: PerRequestOptions): {
-    maxRetries?: number;
-    timeout?: number;
-    headers?: Record<string, string>;
-    signal?: AbortSignal;
-  } {
-    const resolved: {
-      maxRetries?: number;
-      timeout?: number;
-      headers?: Record<string, string>;
-      signal?: AbortSignal;
-    } = {};
-    const maxRetries = options?.maxRetries ?? this.instanceMaxRetries;
-    if (maxRetries !== undefined) {
-      resolved.maxRetries = maxRetries;
-    }
-    const timeoutMs = options?.timeoutMs ?? this.instanceTimeoutMs;
-    if (timeoutMs !== undefined) {
-      resolved.timeout = timeoutMs;
-    }
-    if (options?.signal) {
-      resolved.signal = options.signal;
-    }
-    return resolved;
-  }
-
-  /**
-   * Attach the gateway request id as an `X-Request-Id` header on the
-   * upstream call so it can be correlated end-to-end. Mutates the resolved
-   * options in place; a no-op when no request id is available.
-   */
-  private applyRequestId(
-    requestOptions: { headers?: Record<string, string> },
-    requestId?: string,
-  ): void {
-    if (!requestId) {
-      return;
-    }
-    requestOptions.headers = { ...(requestOptions.headers ?? {}), "X-Request-ID": requestId };
-  }
-
-  private toUpstreamError(
-    error: unknown,
-    request: AnthropicMessagesRequest,
-    stream: boolean,
-  ): Error {
-    // Dedicated timeout branch: the SDK raises APIConnectionTimeoutError when
-    // the per-call `RequestOptions.timeout` fires on the initial fetch (and on
-    // a non-stream `create()` covering the full response). This branch MUST
-    // precede the generic `instanceof APIError` branch below, which would
-    // otherwise fall back to `error.status ?? 502` (502, since the SDK sets
-    // `status === undefined` on connection errors) — surfacing a timeout as 502
-    // instead of the spec-mandated 504. The new branch only adds; it does not
-    // modify the generic branch, which continues to handle real upstream HTTP
-    // responses. Detect via `instanceof` (the class is exported from
-    // `@anthropic-ai/sdk`), falling back to `constructor.name` if the class
-    // identity is lost across SDK/module boundaries.
-    const isTimeoutError =
-      error instanceof APIConnectionTimeoutError ||
-      (error instanceof Error && error.constructor.name === "APIConnectionTimeoutError");
-    if (isTimeoutError) {
-      const message = error instanceof APIError
-        ? (error.error as { message?: string } | undefined)?.message ?? error.message
-        : error.message;
-      this.logger?.warn(
-        {
-          model: request.model,
-          stream,
-          statusCode: 504,
-          statusText: "Upstream Timeout",
-        },
-        "Upstream /v1/messages request timed out.",
-      );
-      return new UpstreamTimeoutError(JSON.stringify({ message }));
-    }
-
-    if (error instanceof APIError) {
-      // The SDK sets `error.name` unreliably, so use `constructor.name` to
-      // preserve the concrete type — e.g. APIConnectionTimeoutError /
-      // APIConnectionError — which callers use to distinguish connection
-      // failures (timeout vs. unreachable) from real upstream HTTP responses.
-      const errorTypeName = error.constructor.name;
-      this.logger?.warn(
-        {
-          model: request.model,
-          stream,
-          statusCode: error.status,
-          statusText: errorTypeName,
-        },
-        "Upstream /v1/messages returned a non-success response.",
-      );
-
-      return new UpstreamHttpError(
-        error.status ?? 502,
-        errorTypeName,
-        JSON.stringify(error.error ?? { message: error.message }),
-      );
-    }
-
-    this.logger?.error(
-      {
-        model: request.model,
-        stream,
-        error: toErrorMessage(error),
-      },
-      "Failed to reach upstream /v1/messages.",
-    );
-
-    return new Error(
-      `Failed to reach upstream /v1/messages endpoint: ${toErrorMessage(error)}`,
-    );
-  }
 }
