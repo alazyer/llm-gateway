@@ -1,13 +1,41 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+# Project context — sourced from the repo-root CONTEXT.md (the canonical
+# domain glossary). Keep CONTEXT.md and this block in sync; when the glossary
+# changes, mirror the change here. Shown to AI when creating artifacts.
+context: |
+  llm-gateway: a Fastify gateway letting clients call /responses-style, OpenAI
+  /v1/chat/completions, or Anthropic /v1/messages APIs while the upstream model
+  provider only speaks /chat/completions (today). Also exposes model discovery,
+  a sessioned web chat API, and optional Copilot proxy/admin APIs.
+
+  Wire surfaces — Surface: one of the distinct client-facing wire protocols the
+  gateway exposes. Today there are three inference surfaces — Responses
+  (/responses), Chat Completions (/v1/chat/completions), and Anthropic Messages
+  (/v1/messages) — plus a degenerate count-tokens surface
+  (/v1/messages/count_tokens) that makes no upstream call. Avoid: endpoint,
+  route (a route is a URL path; a surface is a wire protocol spanning routes).
+
+  Upstream surface: the wire protocol a given upstream model speaks natively.
+  Today every model's upstream surface is Chat Completions; future models may
+  speak Responses or Anthropic Messages natively. An upstream surface is a
+  property of a model, not of the gateway. Avoid: provider, backend.
+
+  Canonical surface (the pivot): Chat Completions — the internal wire shape the
+  gateway uses as its hub. The Copilot-proxy branch and the chain branch both
+  take a Chat Completions request as input (they speak pivot on the way in); all
+  translator output for Responses and Anthropic surfaces is translated from
+  Chat Completions to the requesting surface. The direct-model branch may
+  bypass the pivot when the gateway surface equals the model's upstream surface.
+
+  Request pipeline: the module that owns the shared control flow across the
+  three inference surfaces: parse -> resolve target (copilot-proxy / chain /
+  direct-model) -> capability gating -> translate request to canonical / pass
+  through -> invoke the backend transport -> translate response from canonical /
+  pass through -> stream/non-stream mode with SSE framing + disconnect wiring
+  -> sendRouteError(format) catch. Avoid: router, dispatcher, handler (a handler
+  is a route's entry point; the pipeline is the shared body the handlers
+  delegate to).
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
