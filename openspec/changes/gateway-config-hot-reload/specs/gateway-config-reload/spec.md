@@ -31,6 +31,10 @@ The gateway SHALL provide a `refreshGatewaySettings(config, env)` function in `s
 - **WHEN** an admin `PATCH /admin/database` changes `circuit_breaker_failure_threshold` from 5 to 3 and `refreshGatewaySettings` updates `config.circuitBreakerFailureThreshold` to 3
 - **THEN** a `CircuitBreaker` created after the refresh for a model identity not yet in the registry SHALL be seeded with failureThreshold 3, AND any breaker already in the registry SHALL keep its constructor settings unchanged
 
+
+#### Scenario: refreshRuntimeModels runs before refreshGatewaySettings in the shared refresh closure
+- **WHEN** the shared `refresh()` closure runs (after a model/chain write or a gateway-config write)
+- **THEN** `refreshRuntimeModels` SHALL run BEFORE `refreshGatewaySettings`, so the model-derived `config.upstreamBaseUrl` is current before the scalar `default_model` is written, and `refreshGatewaySettings` SHALL NOT touch `config.upstreamBaseUrl`
 #### Scenario: A reloadable default model takes effect on the next request
 - **WHEN** an admin `PATCH /admin/database` sets `default_model` to a new value and `refreshGatewaySettings` updates `config.defaultModel`
 - **THEN** the next request that falls back to the default model SHALL resolve to the new `config.defaultModel` value without a restart
@@ -42,6 +46,10 @@ The gateway SHALL NOT reconfigure an existing `CircuitBreaker` instance when `re
 - **WHEN** a breaker for model identity M is `open` with `consecutiveFailures >= 5` under the old threshold 5, and an admin write lowers `circuit_breaker_failure_threshold` to 3
 - **THEN** the breaker for M SHALL remain `open` with its existing cooldown, SHALL NOT transition to `closed` or `half-open` as a side effect of the threshold change, and SHALL only recover via its normal cooldown → half-open → probe path
 
+
+#### Scenario: A circuit-breaker threshold change emits an info log, not a restart_required entry
+- **WHEN** an admin `PATCH /admin/database` changes `circuit_breaker_failure_threshold` or `circuit_breaker_cooldown_ms`
+- **THEN** the field SHALL NOT appear in `restart_required` (it is reloadable), the handler SHALL emit one `log.info` naming the field and stating the new-entries-only contract, and no new response field SHALL be added for this signal
 #### Scenario: A new model identity after the refresh uses the new threshold
 - **WHEN** an admin write lowers `circuit_breaker_failure_threshold` to 3 and a subsequent request targets a model identity not yet in the breaker registry
 - **THEN** the freshly created breaker for that identity SHALL be seeded with failureThreshold 3
@@ -64,6 +72,14 @@ When a `PATCH /admin/database` request changes one or more restart-required fiel
 - **WHEN** an admin `PATCH /admin/database` changes `max_body_size_kb`
 - **THEN** the handler SHALL emit a `log.warn`, SHALL include `max_body_size_kb` in `restart_required`, and the live Fastify `bodyLimit` SHALL remain the old value until a restart
 
+
+#### Scenario: A no-op write to a restart-required field does not appear in restart_required
+- **WHEN** an admin `PATCH /admin/database` writes `rate_limit_rpm` with the same value it already held in the live `config.rateLimitRpm`
+- **THEN** the field SHALL NOT appear in `restart_required`, no `log.warn` SHALL be emitted for it, and "changed" SHALL be computed as `{RESTART_REQUIRED_FIELDS in partial} ∩ {fields whose new value differs from the live in-memory config.<field>}`
+
+#### Scenario: GET /admin/database returns restart_required as an empty array
+- **WHEN** a client sends `GET /admin/database`
+- **THEN** the response SHALL include `restart_required: []` (no write occurred), matching the PATCH response shape for consumer consistency
 #### Scenario: A reloadable-only write returns an empty restart_required array
 - **WHEN** an admin `PATCH /admin/database` changes only reloadable fields (e.g. `request_timeout_ms`, `max_retries`)
 - **THEN** the response SHALL include `restart_required: []`, no `log.warn` for restart-required fields SHALL be emitted, and the changed values SHALL be live in the runtime config immediately

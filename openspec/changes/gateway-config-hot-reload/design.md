@@ -61,7 +61,11 @@ A field is **non-reloadable (restart required)** iff its value is captured into 
 
 **Rationale.** The admin API today implies success for every persisted write. Without a signal, an operator who changes `rate_limit_rpm` during an incident has no indication the new limit is not live until they notice it is still 60 RPM under load. The `log.warn` gives a human-readable signal in the gateway log; the `restart_required` array gives automation a machine-readable signal to act on (alert, schedule a restart). Both are additive — they do not change the persist-or-200 behavior, only add the signal.
 
-**Trade-off.** The response body of `PATCH /admin/database` (`AdminDatabaseInfo`) gains a new `restart_required` field. This is additive and optional (an empty array when no non-reloadable fields changed, or omitted entirely when the array is empty — the spec mandates the field is present and empty `[]` for consistency, so consumers can rely on `restart_required` always existing). Existing consumers of `PATCH /admin/database` who ignore unknown fields are unaffected.
+**"Changed" definition (Q3).** The `restart_required` set is `{fields present in RESTART_REQUIRED_FIELDS} ∩ {fields whose newly-written value differs from the corresponding live in-memory config.<field> value as it was immediately before the PATCH}`. A no-op write (a restart-required field written with the same value it already held) SHALL NOT appear in `restart_required` and SHALL NOT emit a `log.warn`. The diff is against the live in-memory `config.<field>` (what the running gateway is actually using), not the pre-UPDATE DB row — for restart-required fields the in-memory value equals the bootstrap value until a restart, so a repeated identical write is correctly a no-op.
+
+**GET shape (Q4).** `GET /admin/database` SHALL also return `restart_required: []` (always empty — no write occurred). A stable shape across GET/PATCH is cheaper for consumers than a PATCH-only field. The `restart_required` field is therefore always present on both responses.
+
+**Trade-off.** The response body of `PATCH /admin/database` (and GET) `AdminDatabaseInfo` gains a new `restart_required` field, always present (`[]` when no restart-required fields changed). Additive — existing consumers who ignore unknown fields are unaffected; consumers that strict-validate the shape now see a stable extra field on both verbs.
 
 ## Decision 6: One `refresh()` closure calls both `refreshRuntimeModels` and `refreshGatewaySettings`
 
@@ -70,6 +74,16 @@ A field is **non-reloadable (restart required)** iff its value is captured into 
 **Rationale.** Both refreshes are idempotent and cheap (each is a single DB read + in-place assignment). A model write calling `refreshGatewaySettings` re-reads `gateway_config` for nothing, and a config write calling `refreshRuntimeModels` rebuilds the model/chain arrays for nothing — but both are no-ops in effect (the values are unchanged) and the cost is negligible. One entry point keeps the refresh discipline uniform and avoids the bug class of "this handler forgot to call the right refresh."
 
 **Trade-off.** A wasted DB read per refresh on the non-mutating domain. Acceptable: `getGatewayConfig()` and `getModelsFiltered()` are point lookups on a singleton / small table, called only on admin writes (not per-request). If profiling later shows it matters, the closure can be split — but the spec does not mandate that.
+
+**Call order (Q2).** Within the shared `refresh()` closure, `refreshRuntimeModels` SHALL run BEFORE `refreshGatewaySettings`. `config.upstreamBaseUrl` is model-derived and owned by `refreshRuntimeModels`; `default_model` is a reloadable scalar owned by `refreshGatewaySettings`. Running the model refresh first keeps `upstreamBaseUrl` current before the scalar `default_model` write, so an operator who interleaves a model write and a `default_model` PATCH never observes a window where `default_model` is new but `upstreamBaseUrl` reflects a stale model. `refreshGatewaySettings` SHALL NOT touch `config.upstreamBaseUrl`.
+
+## Decision 7: Circuit-breaker new-entries-only signal is a `log.info`, not a response field (Q5)
+
+**Choice.** `circuit_breaker_failure_threshold` and `circuit_breaker_cooldown_ms` are reloadable, so they do NOT appear in `restart_required` (that channel is strictly for restart-required fields and is not overloaded). When a PATCH changes either field, the handler SHALL emit one `log.info` naming the field and stating the new-entries-only contract ("applies to new circuit-breaker entries only; existing open breakers keep their previous threshold until they recover or the process restarts"). No new response field is added for this.
+
+**Rationale.** The additive-surface cost of a `reload_notes`/`applies_to` response field is not justified by the low operator reach of this edge case (an operator tuning a breaker threshold is already looking at the config surface). A `log.info` plus the spec documentation is sufficient signal. If future operator feedback shows the signal is missed, a response field can be added then; it is not earned now.
+
+**Trade-off.** A `log.info` is less prominent than a response field — an operator who never reads logs after a successful PATCH could miss the new-entries-only caveat. Accepted: the alternative (a second response field) fragments the response contract (`restart_required` for restart-required fields, `reload_notes` for reloadable-but-semantically-limited fields) and raises the consumer-integration cost for a narrow edge case.
 
 ## Open design questions (deferred)
 
