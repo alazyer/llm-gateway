@@ -349,15 +349,17 @@ export function applyRequestId(
  * The SDK error classes a {@link createUpstreamErrorMapper} maps from, supplied
  * per surface so `transport.ts` stays SDK-agnostic. `timeoutErrorCtor` is the
  * SDK's `APIConnectionTimeoutError`; `apiErrorCtor` is the SDK's `APIError`.
+ * Typed loosely (`new (...args: never[]) => unknown`) so the SDK's concrete
+ * constructors (which declare specific param types) satisfy it without a cast.
  */
 export interface UpstreamErrorMapperDeps {
   /** Surface label interpolated into per-surface log strings (e.g. "/responses"). */
   surface: string;
   logger?: LoggerLike;
   /** SDK `APIConnectionTimeoutError` constructor (timeout branch). */
-  timeoutErrorCtor: abstract new (...args: unknown[]) => unknown;
+  timeoutErrorCtor: new (...args: never[]) => unknown;
   /** SDK `APIError` constructor (generic HTTP error branch). */
-  apiErrorCtor: abstract new (...args: unknown[]) => unknown;
+  apiErrorCtor: new (...args: never[]) => unknown;
 }
 
 /**
