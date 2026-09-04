@@ -47,7 +47,6 @@ import { setStreamingHeaders } from "../shared.js";
 import { sendRouteError } from "./error-senders.js";
 import {
   createRequestPipeline,
-  createCopilotChatCompletionStream,
   readableStreamToAsyncIterable,
   handleResponsesUnknownFields,
   resolveModel,
@@ -57,6 +56,7 @@ import {
   type TranslationOptions,
   type UnknownFieldCounters,
 } from "./request-pipeline.js";
+import { createCopilotChatCompletionStream } from "./copilot-proxy-adapter.js";
 import {
   buildTranslationOptions,
   getStatusFilter,
