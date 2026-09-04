@@ -283,3 +283,179 @@ export function toErrorMessage(error: unknown): string {
 export function ensureTrailingSlash(url: string): string {
   return url.endsWith("/") ? url : `${url}/`;
 }
+
+/**
+ * The canonical header name under which the gateway request id is forwarded to
+ * the upstream so it can be correlated end-to-end. Capital `D` (RFC 9110 treats
+ * header names as case-insensitive, so this is a no-op externally) — this is
+ * the casing every native client already emits, so routing the assignment
+ * through this constant introduces zero emitted-byte delta.
+ */
+export const REQUEST_ID_HEADER = "X-Request-ID";
+
+/**
+ * Build the SDK per-call `RequestOptions`, resolving each field as:
+ * per-request override → instance default → SDK default (omitted). Shared by all
+ * three native clients — the resolution precedence is identical. Byte-identical
+ * to the former per-client private method.
+ */
+export function resolveRequestOptions(
+  options: PerRequestOptions | undefined,
+  instanceMaxRetries: number | undefined,
+  instanceTimeoutMs: number | undefined,
+): {
+  maxRetries?: number;
+  timeout?: number;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+} {
+  const resolved: {
+    maxRetries?: number;
+    timeout?: number;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {};
+  const maxRetries = options?.maxRetries ?? instanceMaxRetries;
+  if (maxRetries !== undefined) {
+    resolved.maxRetries = maxRetries;
+  }
+  const timeoutMs = options?.timeoutMs ?? instanceTimeoutMs;
+  if (timeoutMs !== undefined) {
+    resolved.timeout = timeoutMs;
+  }
+  if (options?.signal) {
+    resolved.signal = options.signal;
+  }
+  return resolved;
+}
+
+/**
+ * Attach the gateway request id as an {@link REQUEST_ID_HEADER} header on the
+ * upstream call so it can be correlated end-to-end. Mutates the resolved options
+ * in place; a no-op when no request id is available. Byte-identical to the
+ * former per-client private method.
+ */
+export function applyRequestId(
+  requestOptions: { headers?: Record<string, string> },
+  requestId?: string,
+): void {
+  if (!requestId) {
+    return;
+  }
+  requestOptions.headers = { ...(requestOptions.headers ?? {}), [REQUEST_ID_HEADER]: requestId };
+}
+
+/**
+ * The SDK error classes a {@link createUpstreamErrorMapper} maps from, supplied
+ * per surface so `transport.ts` stays SDK-agnostic. `timeoutErrorCtor` is the
+ * SDK's `APIConnectionTimeoutError`; `apiErrorCtor` is the SDK's `APIError`.
+ */
+export interface UpstreamErrorMapperDeps {
+  /** Surface label interpolated into per-surface log strings (e.g. "/responses"). */
+  surface: string;
+  logger?: LoggerLike;
+  /** SDK `APIConnectionTimeoutError` constructor (timeout branch). */
+  timeoutErrorCtor: abstract new (...args: unknown[]) => unknown;
+  /** SDK `APIError` constructor (generic HTTP error branch). */
+  apiErrorCtor: abstract new (...args: unknown[]) => unknown;
+}
+
+/**
+ * Create a surface-specific upstream-error mapper that converts a thrown SDK
+ * error into the gateway's `UpstreamHttpError` / `UpstreamTimeoutError`
+ * hierarchy. Consolidates the ~65-line mapping previously triplicated across
+ * the three native clients — byte-identical logic, parameterized only by the
+ * `surface` log label and the SDK error constructors (so `transport.ts` does
+ * not import either SDK).
+ *
+ * Branch order is load-bearing: the **timeout branch MUST precede** the generic
+ * `APIError` branch, because `APIConnectionTimeoutError` is itself an
+ * `APIError` and would otherwise fall through to `error.status ?? 502` (502,
+ * since the SDK sets `status === undefined` on connection errors) — surfacing a
+ * timeout as 502 instead of the spec-mandated 504. Each SDK error class is
+ * detected via `instanceof`, falling back to `constructor.name` if the class
+ * identity is lost across SDK/module boundaries.
+ */
+export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
+  const { surface, logger, timeoutErrorCtor, apiErrorCtor } = deps;
+  const timeoutErrorName = timeoutErrorCtor.name;
+
+  return function toUpstreamError(
+    error: unknown,
+    request: { model?: string },
+    stream: boolean,
+  ): Error {
+    // Dedicated timeout branch: the SDK raises APIConnectionTimeoutError when
+    // the per-call `RequestOptions.timeout` fires on the initial fetch (and on
+    // a non-stream `create()` covering the full response). This branch MUST
+    // precede the generic `instanceof APIError` branch below, which would
+    // otherwise fall back to `error.status ?? 502` (502, since the SDK sets
+    // `status === undefined` on connection errors) — surfacing a timeout as 502
+    // instead of the spec-mandated 504. The new branch only adds; it does not
+    // modify the generic branch, which continues to handle real upstream HTTP
+    // responses. Detect via `instanceof` (the class is exported from the SDK),
+    // falling back to `constructor.name` if the class identity is lost across
+    // SDK/module boundaries — consistent with the existing `constructor.name`
+    // usage in the generic branch below.
+    const isTimeoutError =
+      error instanceof timeoutErrorCtor ||
+      (error instanceof Error && error.constructor.name === timeoutErrorName);
+    if (isTimeoutError) {
+      const message = error instanceof apiErrorCtor
+        ? (error as { error?: { message?: string } }).error?.message ?? (error as Error).message
+        : (error as Error).message;
+      logger?.warn(
+        {
+          model: request.model,
+          stream,
+          statusCode: 504,
+          statusText: "Upstream Timeout",
+        },
+        `Upstream ${surface} request timed out.`,
+      );
+      return new UpstreamTimeoutError(JSON.stringify({ message }));
+    }
+
+    if (error instanceof apiErrorCtor) {
+      // The SDK sets `error.name` unreliably (often "Error"), so use
+      // `constructor.name` to preserve the concrete type — e.g.
+      // APIConnectionTimeoutError / APIConnectionError — which callers use to
+      // distinguish connection failures (timeout vs. unreachable) from real
+      // upstream HTTP responses.
+      const errorTypeName = (error as Error).constructor.name;
+      const apiError = error as {
+        status?: number;
+        error?: unknown;
+        message: string;
+      };
+      logger?.warn(
+        {
+          model: request.model,
+          stream,
+          statusCode: apiError.status,
+          statusText: errorTypeName,
+        },
+        `Upstream ${surface} returned a non-success response.`,
+      );
+
+      return new UpstreamHttpError(
+        apiError.status ?? 502,
+        errorTypeName,
+        JSON.stringify(apiError.error ?? { message: apiError.message }),
+      );
+    }
+
+    logger?.error(
+      {
+        model: request.model,
+        stream,
+        error: toErrorMessage(error),
+      },
+      `Failed to reach upstream ${surface}.`,
+    );
+
+    return new Error(
+      `Failed to reach upstream ${surface} endpoint: ${toErrorMessage(error)}`,
+    );
+  };
+}
