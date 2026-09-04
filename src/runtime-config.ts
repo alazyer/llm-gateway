@@ -35,9 +35,16 @@ function createDefaultGatewayConfigRow(): GatewayConfigRow {
     copilot_proxy_max_inflight_per_connection: 4,
     copilot_proxy_allowed_prefixes: "[\"copilot-\"]",
     workspace_enabled: 0,
-    rate_limit_rpm: 0,
+    // Reconciled with the gateway-auth-hardening spec (default 60). NOT breaking:
+    // the limiter is inert without `gateway_auth_token_env` configured, so an
+    // unauthenticated default deployment is unaffected.
+    rate_limit_rpm: 60,
     copilot_import_enabled: 0,
     copilot_import_model_filter: "{}",
+    circuit_breaker_failure_threshold: 5,
+    circuit_breaker_cooldown_ms: 30000,
+    rate_limit_map_max_entries: 10000,
+    health_probe_quorum: "all",
   };
 }
 
@@ -92,6 +99,16 @@ function parseModelFilter(value: string): CopilotImportModelFilter {
     // Fall through to the empty filter.
   }
   return {};
+}
+
+/**
+ * Coerce a raw `health_probe_quorum` DB row value into the validated enum,
+ * falling back to the default `"all"` for any unrecognized value. The column is
+ * NOT NULL with a validated default, so the fallback only guards against
+ * manually-edited rows — parity with {@link parseUpstreamSurface}.
+ */
+function parseHealthProbeQuorum(raw: string | null | undefined): "all" | "majority" {
+  return raw === "majority" ? "majority" : "all";
 }
 
 function mapDbModelToGatewayModel(row: ModelRow, env: NodeJS.ProcessEnv): GatewayModelConfig {
@@ -242,6 +259,10 @@ export function applyDatabaseFallbackConfig(
       enabled: gatewayConfig.workspace_enabled === 1,
     },
     rateLimitRpm: gatewayConfig.rate_limit_rpm,
+    circuitBreakerFailureThreshold: gatewayConfig.circuit_breaker_failure_threshold,
+    circuitBreakerCooldownMs: gatewayConfig.circuit_breaker_cooldown_ms,
+    rateLimitMapMaxEntries: gatewayConfig.rate_limit_map_max_entries,
+    healthProbeQuorum: parseHealthProbeQuorum(gatewayConfig.health_probe_quorum),
     copilotImport: {
       enabled: gatewayConfig.copilot_import_enabled === 1,
       modelFilter: parseModelFilter(gatewayConfig.copilot_import_model_filter),

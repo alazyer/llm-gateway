@@ -1,7 +1,7 @@
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import websocket from "@fastify/websocket";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 
 import {
   DEFAULT_COPILOT_PROXY_CONFIG,
@@ -82,7 +82,11 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
     return;
   }
 
-  const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: rpm });
+  const limiter = createIpRateLimiter({
+    windowMs: 60_000,
+    maxRequests: rpm,
+    maxEntries: config.rateLimitMapMaxEntries,
+  });
 
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
     // OPTIONS preflight must stay unauthenticated AND unrate-limited.
@@ -98,7 +102,17 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
       return;
     }
 
-    const result = limiter.check(request.ip, Date.now());
+    // Key on the auth-token identity when authenticated (a truncated SHA-256
+    // hash of the gateway token — the raw token is NEVER stored as a Map key),
+    // falling back to `request.ip` when unauthenticated. With the gateway-auth
+    // model all authenticated clients share one budget (per-credential, not
+    // per-user); per-user budgets are the ai-chat limiter's job.
+    const token = extractAuthToken(request);
+    const rateLimitKey = token
+      ? createHash("sha256").update(token).digest("hex").slice(0, 16)
+      : request.ip;
+
+    const result = limiter.check(rateLimitKey, Date.now());
     if (result.limited) {
       const retryAfter = result.retryAfterSeconds ?? 1;
       const path = request.url.split("?")[0] ?? "";
@@ -318,35 +332,78 @@ export function createApp(options: CreateAppOptions) {
   app.get("/healthz", async (_request, reply) => {
     app.log.debug("Serving health check response.");
 
-    const healthResponse: { ok: boolean; models: number; configured: boolean; upstream?: string } = {
+    const healthResponse: {
+      ok: boolean;
+      models: number;
+      configured: boolean;
+      upstream?: string;
+      upstreams?: Array<{ baseUrl: string; status: "reachable" | "unreachable"; latencyMs?: number }>;
+    } = {
       ok: true,
       models: config.models.length,
       configured: config.models.length > 0,
     };
 
     if (config.healthProbeEnabled && config.models.length > 0) {
-      try {
-        const probeUrl = `${config.upstreamBaseUrl}/models`;
-        const fetchToUse = options.fetchFn ?? fetch;
-        const probeResponse = await fetchToUse(probeUrl, {
-          signal: AbortSignal.timeout(5000),
-        });
-
-        if (probeResponse.ok) {
-          healthResponse.upstream = "reachable";
-        } else {
-          healthResponse.upstream = "unreachable";
-          return reply.code(503).send({
-            ok: false,
-            error: "Upstream unreachable.",
-            upstream: "unreachable",
-          });
+      // Collect the DISTINCT baseUrls across ALL configured models (one probe
+      // per baseUrl, not per model) so a multi-provider gateway probes every
+      // provider — not just `models[0]`'s. Dedup preserves insertion order.
+      const distinctBaseUrls: string[] = [];
+      const seen = new Set<string>();
+      for (const model of config.models) {
+        if (!seen.has(model.baseUrl)) {
+          seen.add(model.baseUrl);
+          distinctBaseUrls.push(model.baseUrl);
         }
-      } catch {
+      }
+
+      const fetchToUse = options.fetchFn ?? fetch;
+      const probeResults = await Promise.allSettled(
+        distinctBaseUrls.map(async (baseUrl) => {
+          const startedAt = Date.now();
+          const probeResponse = await fetchToUse(`${baseUrl}/models`, {
+            signal: AbortSignal.timeout(5000),
+          });
+          const latencyMs = Date.now() - startedAt;
+          if (probeResponse.ok) {
+            return { baseUrl, status: "reachable" as const, latencyMs };
+          }
+          return { baseUrl, status: "unreachable" as const, latencyMs };
+        }),
+      );
+
+      const upstreams = probeResults.map((result, index) => {
+        const baseUrl = distinctBaseUrls[index]!;
+        if (result.status === "fulfilled") {
+          return result.value;
+        }
+        return { baseUrl, status: "unreachable" as const };
+      });
+      healthResponse.upstreams = upstreams;
+
+      const reachableCount = upstreams.filter((u) => u.status === "reachable").length;
+      const total = upstreams.length;
+      // Aggregate: "reachable" iff all, "unreachable" iff none, else "degraded".
+      const aggregate = reachableCount === total
+        ? "reachable"
+        : reachableCount === 0
+          ? "unreachable"
+          : "degraded";
+      healthResponse.upstream = aggregate;
+
+      // Quorum: "all" requires every provider reachable; "majority" requires a
+      // majority reachable. A failing quorum surfaces ok:false / 503.
+      const quorum = config.healthProbeQuorum;
+      const quorumMet = quorum === "majority"
+        ? reachableCount * 2 > total
+        : reachableCount === total;
+
+      if (!quorumMet) {
         return reply.code(503).send({
           ok: false,
           error: "Upstream unreachable.",
-          upstream: "unreachable",
+          upstream: aggregate,
+          upstreams,
         });
       }
     }

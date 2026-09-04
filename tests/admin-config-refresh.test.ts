@@ -44,6 +44,10 @@ function baseConfig(): AppConfig {
     healthProbeEnabled: false,
     workspace: { enabled: false },
     rateLimitRpm: 0,
+    circuitBreakerFailureThreshold: 5,
+    circuitBreakerCooldownMs: 30000,
+    rateLimitMapMaxEntries: 10000,
+    healthProbeQuorum: "all",
     gatewayAuthToken: GATEWAY_AUTH_TOKEN,
     // Empty: the DB is the source of truth (mirrors server.ts using DB fallback).
     models: [],

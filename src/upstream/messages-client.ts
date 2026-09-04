@@ -4,6 +4,7 @@ import Anthropic, { APIError, APIConnectionTimeoutError } from "@anthropic-ai/sd
 import {
   type LoggerLike,
   type PerRequestOptions,
+  type UpstreamErrorMapper,
   type UpstreamTransport,
   applyRequestId,
   createSseReadableStream,
@@ -11,7 +12,9 @@ import {
   ensureTrailingSlash,
   nowMillis,
   resolveRequestOptions,
+  withCircuitBreaker,
 } from "./transport.js";
+import type { ModelIdentity } from "./circuit-breaker.js";
 import { collectMetrics } from "../metrics/collector.js";
 
 export interface MessagesClientOptions {
@@ -31,6 +34,10 @@ export interface MessagesClientOptions {
    * per-call by `PerRequestOptions.timeoutMs`.
    */
   timeoutMs?: number;
+  /** Circuit-breaker failure threshold (default 5, from gateway config). */
+  circuitBreakerFailureThreshold?: number;
+  /** Circuit-breaker cooldown in ms (default 30000, from gateway config). */
+  circuitBreakerCooldownMs?: number;
 }
 
 /**
@@ -65,8 +72,13 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
   private readonly logger: LoggerLike | undefined;
   private readonly instanceMaxRetries: number | undefined;
   private readonly instanceTimeoutMs: number | undefined;
+  /** The configured base URL (for the circuit-breaker model identity). */
+  private readonly baseUrl: string;
+  /** Circuit-breaker settings (failure threshold + cooldown). */
+  private readonly breakerFailureThreshold: number;
+  private readonly breakerCooldownMs: number;
   /** Surface-specific upstream-error mapper (shared factory in `transport.ts`). */
-  private readonly mapError: (error: unknown, request: { model?: string }, stream: boolean) => Error;
+  private readonly mapError: UpstreamErrorMapper;
 
   public constructor(options: MessagesClientOptions) {
     const baseUrl = ensureTrailingSlash(options.baseUrl);
@@ -78,12 +90,24 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
     this.logger = options.logger;
     this.instanceMaxRetries = options.maxRetries;
     this.instanceTimeoutMs = options.timeoutMs;
+    this.baseUrl = options.baseUrl;
+    this.breakerFailureThreshold = options.circuitBreakerFailureThreshold ?? 5;
+    this.breakerCooldownMs = options.circuitBreakerCooldownMs ?? 30000;
     this.mapError = createUpstreamErrorMapper({
       surface: "/v1/messages",
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
       timeoutErrorCtor: APIConnectionTimeoutError,
       apiErrorCtor: APIError,
     });
+  }
+
+  /** Build the per-model identity for the circuit breaker. */
+  private modelIdentity(request: AnthropicMessagesRequest): ModelIdentity {
+    return {
+      baseUrl: this.baseUrl,
+      upstreamSurface: "anthropic-messages",
+      upstreamModel: request.model ?? "unknown",
+    };
   }
 
   public async createCompletion(
@@ -95,15 +119,25 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
     applyRequestId(requestOptions, requestId);
     const startedAt = nowMillis();
     try {
-      // The gateway's `AnthropicMessagesRequest` contract is a structural
-      // subset of the SDK's stricter `MessageCreateParams` (the SDK requires
-      // fields like `type` on tool input schemas that the gateway's looser
-      // contract omits). The request body is forwarded as-is on the passthrough
-      // path; cast through `unknown` to the SDK param type — consistent with how
-      // `ChatCompletionsClient` bridges its gateway contract to the SDK params.
-      const response = await this.client.messages.create(
-        request as unknown as Anthropic.Messages.MessageCreateParamsNonStreaming,
-        requestOptions,
+      const response = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/messages",
+        this.mapError,
+        request,
+        false,
+        () =>
+          // The gateway's `AnthropicMessagesRequest` contract is a structural
+          // subset of the SDK's stricter `MessageCreateParams` (the SDK requires
+          // fields like `type` on tool input schemas that the gateway's looser
+          // contract omits). The request body is forwarded as-is on the
+          // passthrough path; cast through `unknown` to the SDK param type —
+          // consistent with how `ChatCompletionsClient` bridges its gateway
+          // contract to the SDK params.
+          this.client.messages.create(
+            request as unknown as Anthropic.Messages.MessageCreateParamsNonStreaming,
+            requestOptions,
+          ),
       );
 
       const latencyMs = nowMillis() - startedAt;
@@ -134,7 +168,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
         },
         "Upstream non-stream request failed.",
       );
-      throw this.mapError(error, request, false);
+      // Already mapped by withCircuitBreaker — rethrow as-is.
+      throw error;
     }
   }
 
@@ -160,13 +195,24 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
     applyRequestId(requestOptions, requestId);
     const dispatchedAt = nowMillis();
     try {
+      // The breaker brackets the stream CONNECTION (the `await` that resolves
+      // the stream object); mid-stream failures are handled by the watchdog.
       // `messages.create({ stream: true })` returns a `Stream<RawMessageStreamEvent>`
       // — an async-iterable of native Anthropic stream events. Reuse
       // `createSseReadableStream` exactly as Chat Completions does; the watchdog
       // operates on chunk-arrival timing, not chunk content, so it is surface-agnostic.
-      const stream = await this.client.messages.create(
-        streamingRequest as unknown as Anthropic.Messages.MessageCreateParamsStreaming,
-        requestOptions,
+      const stream = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/messages",
+        this.mapError,
+        request,
+        true,
+        () =>
+          this.client.messages.create(
+            streamingRequest as unknown as Anthropic.Messages.MessageCreateParamsStreaming,
+            requestOptions,
+          ),
       );
 
       const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void } = {};
@@ -198,7 +244,8 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
       };
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
-      throw this.mapError(error, request, true);
+      // Already mapped by withCircuitBreaker — rethrow as-is.
+      throw error;
     }
   }
 

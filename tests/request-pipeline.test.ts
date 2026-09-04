@@ -316,6 +316,52 @@ describe("request pipeline — direct-model branch", () => {
       await app.close();
     }
   });
+
+  it("threads ctx.config.maxRetries into the direct-model non-stream PerRequestOptions", async () => {
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      config: { ...config, maxRetries: 2 },
+      getClient: () => fakeTransport({ createCompletion }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(createCompletion).toHaveBeenCalledTimes(1);
+      const [, , options] = createCompletion.mock.calls[0]!;
+      expect(options).toMatchObject({ maxRetries: 2, timeoutMs: 30_000 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("threads ctx.config.maxRetries into the direct-model stream PerRequestOptions", async () => {
+    const createCompletionStream = vi.fn(async () => sseStream(STREAM_FRAMES));
+    const { app } = buildApp({
+      config: { ...config, maxRetries: 3 },
+      getClient: () => fakeTransport({ createCompletionStream }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", stream: true, messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(createCompletionStream).toHaveBeenCalledTimes(1);
+      const [, , options] = createCompletionStream.mock.calls[0]!;
+      expect(options).toMatchObject({ maxRetries: 3, timeoutMs: 30_000 });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

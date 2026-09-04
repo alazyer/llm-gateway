@@ -21,7 +21,7 @@ import {
   ChainExhaustedError,
   ChainInactiveError,
 } from "../chain-executor.js";
-import { RouteError } from "../errors.js";
+import { RouteError, UpstreamCircuitOpenError } from "../errors.js";
 import { toErrorMessage } from "../shared.js";
 import { UpstreamHttpError } from "../upstream/chat-completions-client.js";
 
@@ -35,6 +35,7 @@ export type ErrorFormat = "gateway" | "anthropic" | "openai";
 interface ErrorCategory {
   category:
     | "upstream"
+    | "circuit-open"
     | "chain-inactive"
     | "chain-exhausted"
     | "chain-budget-exceeded"
@@ -45,6 +46,11 @@ interface ErrorCategory {
   /** `RouteError.details` — spread at the top level of the gateway body. */
   details?: Record<string, unknown> | undefined;
   upstream?: { statusCode: number; statusText: string };
+  /**
+   * Seconds to advertise via a `Retry-After` response header. Set on the
+   * circuit-open branch (the remaining breaker cooldown); absent otherwise.
+   */
+  retryAfter?: number;
   chain?: {
     chainName: string;
     activeModels?: number;
@@ -67,6 +73,20 @@ function classifyError(error: unknown): ErrorCategory {
       statusCode: error.statusCode,
       message: "Upstream request failed.",
       upstream: { statusCode: error.statusCode, statusText: error.statusText },
+    };
+  }
+
+  // Circuit-open: a per-model breaker short-circuited the upstream call. This
+  // is a `GatewayError` subclass (NOT an `UpstreamHttpError`), so it MUST be
+  // classified BEFORE the `RouteError`/unknown fallback (it would otherwise
+  // fall through to a generic 500). Surfaced as HTTP 503 with `Retry-After`
+  // carrying the remaining cooldown.
+  if (error instanceof UpstreamCircuitOpenError) {
+    return {
+      category: "circuit-open",
+      statusCode: 503,
+      message: error.message,
+      retryAfter: error.retryAfterSeconds,
     };
   }
 
@@ -142,6 +162,18 @@ function logError(
     return;
   }
 
+  if (info.category === "circuit-open") {
+    log.warn(
+      {
+        requestId,
+        statusCode: info.statusCode,
+        retryAfterSeconds: info.retryAfter,
+      },
+      "Upstream circuit open — request short-circuited.",
+    );
+    return;
+  }
+
   if (info.category === "route") {
     const method = info.statusCode >= 500 ? log.error.bind(log) : log.warn.bind(log);
     method(
@@ -177,6 +209,8 @@ function formatGatewayError(info: ErrorCategory): Record<string, unknown> {
         error: "Upstream request failed.",
         upstream: { statusCode: info.upstream!.statusCode, statusText: info.upstream!.statusText },
       };
+    case "circuit-open":
+      return { error: info.message };
     case "chain-inactive":
       return {
         error: info.message,
@@ -223,7 +257,9 @@ function formatAnthropicError(info: ErrorCategory): Record<string, unknown> {
           message: info.message,
         },
       };
-    // Chain errors collapse to the api_error envelope (no chain metadata).
+    // Chain errors and circuit-open collapse to the api_error envelope (no
+    // chain metadata); circuit-open is an upstream-availability issue.
+    case "circuit-open":
     case "chain-inactive":
     case "chain-exhausted":
     case "chain-budget-exceeded":
@@ -250,7 +286,9 @@ function formatOpenAiError(info: ErrorCategory): Record<string, unknown> {
           type: info.statusCode >= 500 ? "api_error" : "invalid_request_error",
         },
       };
-    // Chain errors collapse to the api_error envelope (no chain metadata).
+    // Chain errors and circuit-open collapse to the api_error envelope (no
+    // chain metadata); circuit-open is an upstream-availability issue.
+    case "circuit-open":
     case "chain-inactive":
     case "chain-exhausted":
     case "chain-budget-exceeded":
@@ -284,6 +322,12 @@ export function sendRouteError(
 
   const info = classifyError(error);
   logError(log, info, requestId);
+
+  // Circuit-open path advertises the remaining breaker cooldown so a client
+  // knows when the upstream may be probed again (RFC 7231 `Retry-After`).
+  if (info.retryAfter !== undefined) {
+    reply.header("Retry-After", String(info.retryAfter));
+  }
 
   const builder = format === "gateway"
     ? formatGatewayError

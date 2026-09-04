@@ -11,6 +11,7 @@ import type { AppConfig } from "../src/config.js";
 import { closeDatabase, getDatabase, openDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
+import { resetCircuitBreakers } from "../src/upstream/circuit-breaker.js";
 
 const GATEWAY_AUTH_TOKEN = "test-chat-token";
 let tempDir = "";
@@ -80,6 +81,9 @@ function createAbortError(message: string): Error {
 
 beforeEach(() => {
   closeDatabase();
+  // The per-model circuit breaker is a module-level singleton; reset it so a
+  // failure-accumulating test does not leak an open breaker into the next test.
+  resetCircuitBreakers();
   tempDir = join(tmpdir(), `llm-gateway-ai-chat-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
   runMigrations(db, allMigrations);

@@ -4,6 +4,7 @@ import OpenAI, { APIError, APIConnectionTimeoutError } from "openai";
 import {
   type LoggerLike,
   type PerRequestOptions,
+  type UpstreamErrorMapper,
   type UpstreamTransport,
   applyRequestId,
   createSseReadableStream,
@@ -11,7 +12,9 @@ import {
   ensureTrailingSlash,
   nowMillis,
   resolveRequestOptions,
+  withCircuitBreaker,
 } from "./transport.js";
+import type { ModelIdentity } from "./circuit-breaker.js";
 import { collectMetrics } from "../metrics/collector.js";
 
 export interface ResponsesClientOptions {
@@ -31,6 +34,10 @@ export interface ResponsesClientOptions {
    * per-call by `PerRequestOptions.timeoutMs`.
    */
   timeoutMs?: number;
+  /** Circuit-breaker failure threshold (default 5, from gateway config). */
+  circuitBreakerFailureThreshold?: number;
+  /** Circuit-breaker cooldown in ms (default 30000, from gateway config). */
+  circuitBreakerCooldownMs?: number;
 }
 
 /**
@@ -60,8 +67,13 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
   private readonly logger: LoggerLike | undefined;
   private readonly instanceMaxRetries: number | undefined;
   private readonly instanceTimeoutMs: number | undefined;
+  /** The configured base URL (for the circuit-breaker model identity). */
+  private readonly baseUrl: string;
+  /** Circuit-breaker settings (failure threshold + cooldown). */
+  private readonly breakerFailureThreshold: number;
+  private readonly breakerCooldownMs: number;
   /** Surface-specific upstream-error mapper (shared factory in `transport.ts`). */
-  private readonly mapError: (error: unknown, request: { model?: string }, stream: boolean) => Error;
+  private readonly mapError: UpstreamErrorMapper;
 
   public constructor(options: ResponsesClientOptions) {
     const baseUrl = ensureTrailingSlash(options.baseUrl);
@@ -73,12 +85,24 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
     this.logger = options.logger;
     this.instanceMaxRetries = options.maxRetries;
     this.instanceTimeoutMs = options.timeoutMs;
+    this.baseUrl = options.baseUrl;
+    this.breakerFailureThreshold = options.circuitBreakerFailureThreshold ?? 5;
+    this.breakerCooldownMs = options.circuitBreakerCooldownMs ?? 30000;
     this.mapError = createUpstreamErrorMapper({
       surface: "/v1/responses",
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
       timeoutErrorCtor: APIConnectionTimeoutError,
       apiErrorCtor: APIError,
     });
+  }
+
+  /** Build the per-model identity for the circuit breaker. */
+  private modelIdentity(request: ResponseRequest): ModelIdentity {
+    return {
+      baseUrl: this.baseUrl,
+      upstreamSurface: "responses",
+      upstreamModel: request.model ?? "unknown",
+    };
   }
 
   public async createCompletion(
@@ -90,15 +114,24 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
     applyRequestId(requestOptions, requestId);
     const startedAt = nowMillis();
     try {
-      // The gateway's `ResponseRequest` contract is a structural subset of the
-      // SDK's stricter `ResponseCreateParams` (the SDK requires fields like
-      // `strict` on function tools that the gateway's looser contract omits).
-      // The request body is forwarded as-is on the passthrough path; cast through
-      // `unknown` to the SDK param type — consistent with how `ChatCompletionsClient`
-      // bridges its gateway contract to the OpenAI SDK params.
-      const response = await this.client.responses.create(
-        request as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
-        requestOptions,
+      const response = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/responses",
+        this.mapError,
+        request,
+        false,
+        () =>
+          // The gateway's `ResponseRequest` contract is a structural subset of
+          // the SDK's stricter `ResponseCreateParams` (the SDK requires fields
+          // like `strict` on function tools that the gateway's looser contract
+          // omits). The request body is forwarded as-is on the passthrough path;
+          // cast through `unknown` to the SDK param type — consistent with how
+          // `ChatCompletionsClient` bridges its gateway contract to the SDK params.
+          this.client.responses.create(
+            request as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
+            requestOptions,
+          ),
       );
 
       const latencyMs = nowMillis() - startedAt;
@@ -129,7 +162,8 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
         },
         "Upstream non-stream request failed.",
       );
-      throw this.mapError(error, request, false);
+      // Already mapped by withCircuitBreaker — rethrow as-is.
+      throw error;
     }
   }
 
@@ -155,9 +189,20 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
     applyRequestId(requestOptions, requestId);
     const dispatchedAt = nowMillis();
     try {
-      const stream = await this.client.responses.create(
-        streamingRequest as unknown as OpenAI.Responses.ResponseCreateParamsStreaming,
-        requestOptions,
+      // The breaker brackets the stream CONNECTION (the `await` that resolves
+      // the stream object); mid-stream failures are handled by the watchdog.
+      const stream = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/responses",
+        this.mapError,
+        request,
+        true,
+        () =>
+          this.client.responses.create(
+            streamingRequest as unknown as OpenAI.Responses.ResponseCreateParamsStreaming,
+            requestOptions,
+          ),
       );
 
       const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void } = {};
@@ -189,7 +234,8 @@ export class ResponsesClient implements UpstreamTransport<ResponseRequest, Respo
       };
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
-      throw this.mapError(error, request, true);
+      // Already mapped by withCircuitBreaker — rethrow as-is.
+      throw error;
     }
   }
 

@@ -1,6 +1,11 @@
 import { APIError } from "openai";
 
 import { collectMetrics, statusClassFromCode } from "../metrics/collector.js";
+import {
+  type CircuitBreakerSettings,
+  type ModelIdentity,
+  consultCircuitBreaker,
+} from "./circuit-breaker.js";
 
 /**
  * Shared upstream-transport primitives — surface-agnostic.
@@ -364,6 +369,95 @@ export function applyRequestId(
     return;
   }
   requestOptions.headers = { ...(requestOptions.headers ?? {}), [REQUEST_ID_HEADER]: requestId };
+}
+
+/**
+ * Extract the HTTP status to feed the circuit breaker from a MAPPED upstream
+ * error (the output of {@link createUpstreamErrorMapper}, not the raw SDK
+ * error). `UpstreamHttpError` (and its `UpstreamTimeoutError` subclass) carry
+ * `statusCode`; a plain `Error` (the connection-failure branch) has none and is
+ * treated as 502 (a transient connectivity failure, which counts toward the
+ * threshold). This runs AFTER `mapError` so the classification input is the
+ * same mapped status the client surfaces — per the resilience-hardening spec.
+ */
+export function mappedStatusOf(mappedError: Error): number {
+  if (mappedError instanceof UpstreamHttpError) {
+    return mappedError.statusCode;
+  }
+  // Plain Error (connection failure): transient, classify as 502.
+  return 502;
+}
+
+/**
+ * The signature of a surface-specific upstream-error mapper, as produced by
+ * {@link createUpstreamErrorMapper}. The breaker integration calls it to map a
+ * raw SDK error into the gateway's error hierarchy so `recordFailure` can
+ * classify the MAPPED status. Threaded as a parameter so `withCircuitBreaker`
+ * stays surface-agnostic (no per-surface branching).
+ */
+export type UpstreamErrorMapper = (
+  error: unknown,
+  request: { model?: string },
+  stream: boolean,
+) => Error;
+
+/**
+ * Bracket an upstream SDK `.create()` call with the per-model circuit breaker.
+ *
+ * BEFORE the call: consult the breaker for `modelIdentity`. When it
+ * short-circuits (open / half-open with a probe already in flight), emit
+ * `gateway_upstream_errors_total{error_kind:"circuit_open"}` — an additive
+ * label value on #1's existing counter, NOT a new metric — and throw the
+ * `UpstreamCircuitOpenError` (HTTP 503) immediately, WITHOUT invoking the SDK
+ * or consuming the full `request_timeout_ms`.
+ *
+ * AFTER the call: `recordSuccess` on success (resets the failure count,
+ * closes a half-open breaker); on failure, map the raw SDK error via `mapError`
+ * (which itself emits the upstream-error counter for the real failure kind),
+ * then `recordFailure` with the MAPPED status so the breaker classifies
+ * transient (429/502/503/504) vs non-transient. The mapped error is re-thrown
+ * so the client's caller sees the same error it would without the breaker.
+ *
+ * This is the single instrumentation point — both the direct-model path and
+ * the chain path flow through a native client, so all 6 SDK `.create()` call
+ * sites are covered uniformly. The helper is one export; the 6 sites each
+ * pass their `mapError`, `surface` label, and `stream` flag.
+ */
+export async function withCircuitBreaker<T>(
+  modelIdentity: ModelIdentity,
+  settings: CircuitBreakerSettings,
+  surface: string,
+  mapError: UpstreamErrorMapper,
+  request: { model?: string },
+  stream: boolean,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const decision = consultCircuitBreaker(modelIdentity, settings);
+  if (!decision.proceed) {
+    // Short-circuit: emit the circuit-open metric and raise 503 immediately.
+    collectMetrics.upstreamErrorsTotal.inc(
+      {
+        surface,
+        model: request.model ?? "unknown",
+        status_class: statusClassFromCode(503),
+        error_kind: "circuit_open",
+      },
+    );
+    throw decision.error;
+  }
+
+  try {
+    const result = await fn();
+    decision.breaker.recordSuccess();
+    return result;
+  } catch (error) {
+    // Map the raw SDK error (this also emits the upstream-error counter for
+    // the real failure kind via createUpstreamErrorMapper's recordError), then
+    // feed the MAPPED status to the breaker for transient classification.
+    const mapped = mapError(error, request, stream);
+    decision.breaker.recordFailure(mappedStatusOf(mapped), Date.now());
+    throw mapped;
+  }
 }
 
 /**

@@ -4,6 +4,7 @@ import OpenAI, { APIError, APIConnectionTimeoutError } from "openai";
 import {
   type LoggerLike,
   type PerRequestOptions,
+  type UpstreamErrorMapper,
   type UpstreamTransport,
   UpstreamHttpError,
   UpstreamTimeoutError,
@@ -13,7 +14,9 @@ import {
   ensureTrailingSlash,
   nowMillis,
   resolveRequestOptions,
+  withCircuitBreaker,
 } from "./transport.js";
+import type { ModelIdentity } from "./circuit-breaker.js";
 import { collectMetrics } from "../metrics/collector.js";
 
 // Re-export the shared helpers so existing import sites
@@ -45,6 +48,18 @@ export interface ChatCompletionsClientOptions {
    * per-call by `PerRequestOptions.timeoutMs`.
    */
   timeoutMs?: number;
+  /**
+   * Circuit-breaker failure threshold (consecutive transient failures before
+   * the per-model breaker opens). Defaults to 5; threaded from the gateway
+   * config `circuit_breaker_failure_threshold`.
+   */
+  circuitBreakerFailureThreshold?: number;
+  /**
+   * Circuit-breaker cooldown in ms (how long an open breaker short-circuits
+   * before allowing a half-open probe). Defaults to 30000; threaded from
+   * `circuit_breaker_cooldown_ms`.
+   */
+  circuitBreakerCooldownMs?: number;
 }
 
 /**
@@ -64,8 +79,13 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
   private readonly logger: LoggerLike | undefined;
   private readonly instanceMaxRetries: number | undefined;
   private readonly instanceTimeoutMs: number | undefined;
+  /** The configured base URL (for the circuit-breaker model identity). */
+  private readonly baseUrl: string;
+  /** Circuit-breaker settings (failure threshold + cooldown). */
+  private readonly breakerFailureThreshold: number;
+  private readonly breakerCooldownMs: number;
   /** Surface-specific upstream-error mapper (shared factory in `transport.ts`). */
-  private readonly mapError: (error: unknown, request: { model?: string }, stream: boolean) => Error;
+  private readonly mapError: UpstreamErrorMapper;
 
   public constructor(options: ChatCompletionsClientOptions) {
     const baseUrl = ensureTrailingSlash(options.baseUrl);
@@ -77,12 +97,24 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
     this.logger = options.logger;
     this.instanceMaxRetries = options.maxRetries;
     this.instanceTimeoutMs = options.timeoutMs;
+    this.baseUrl = options.baseUrl;
+    this.breakerFailureThreshold = options.circuitBreakerFailureThreshold ?? 5;
+    this.breakerCooldownMs = options.circuitBreakerCooldownMs ?? 30000;
     this.mapError = createUpstreamErrorMapper({
       surface: "/v1/chat/completions",
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
       timeoutErrorCtor: APIConnectionTimeoutError,
       apiErrorCtor: APIError,
     });
+  }
+
+  /** Build the per-model identity for the circuit breaker. */
+  private modelIdentity(request: ChatCompletionRequest): ModelIdentity {
+    return {
+      baseUrl: this.baseUrl,
+      upstreamSurface: "chat-completions",
+      upstreamModel: request.model ?? "unknown",
+    };
   }
 
   public async createCompletion(
@@ -94,9 +126,18 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
     applyRequestId(requestOptions, requestId);
     const startedAt = nowMillis();
     try {
-      const response = await this.client.chat.completions.create(
-        request as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-        requestOptions,
+      const response = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/chat/completions",
+        this.mapError,
+        request,
+        false,
+        () =>
+          this.client.chat.completions.create(
+            request as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+            requestOptions,
+          ),
       );
 
       const latencyMs = nowMillis() - startedAt;
@@ -127,7 +168,9 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
         },
         "Upstream non-stream request failed.",
       );
-      throw this.mapError(error, request, false);
+      // The error is already mapped (withCircuitBreaker maps via this.mapError),
+      // so rethrow as-is — no double mapping / double metric emission.
+      throw error;
     }
   }
 
@@ -153,9 +196,22 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
     applyRequestId(requestOptions, requestId);
     const dispatchedAt = nowMillis();
     try {
-      const stream = await this.client.chat.completions.create(
-        streamingRequest as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
-        requestOptions,
+      // The breaker brackets the stream CONNECTION (the `await` that resolves
+      // the stream object). A success here means the upstream accepted the
+      // streaming request and the SDK returned a stream; mid-stream failures
+      // are handled by the watchdog / chain, not the breaker.
+      const stream = await withCircuitBreaker(
+        this.modelIdentity(request),
+        { failureThreshold: this.breakerFailureThreshold, cooldownMs: this.breakerCooldownMs },
+        "/v1/chat/completions",
+        this.mapError,
+        request,
+        true,
+        () =>
+          this.client.chat.completions.create(
+            streamingRequest as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+            requestOptions,
+          ),
       );
 
       const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void } = {};
@@ -187,7 +243,9 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
       };
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
-      throw this.mapError(error, request, true);
+      // Already mapped by withCircuitBreaker — rethrow as-is (no double
+      // mapping / double metric emission).
+      throw error;
     }
   }
 }

@@ -154,6 +154,10 @@ export function seedFromConfig(config: AppConfig): void {
       rate_limit_rpm: config.rateLimitRpm,
       copilot_import_enabled: boolToInt(config.copilotImport?.enabled ?? false),
       copilot_import_model_filter: serialiseModelFilter(config.copilotImport?.modelFilter ?? {}),
+      circuit_breaker_failure_threshold: config.circuitBreakerFailureThreshold,
+      circuit_breaker_cooldown_ms: config.circuitBreakerCooldownMs,
+      rate_limit_map_max_entries: config.rateLimitMapMaxEntries,
+      health_probe_quorum: config.healthProbeQuorum,
     };
     insertGatewayConfig(gatewayConfigRow);
 

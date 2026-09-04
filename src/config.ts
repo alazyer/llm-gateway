@@ -90,7 +90,11 @@ const yamlGatewaySchema = z.object({
   copilot_proxy_max_inflight_per_connection: z.coerce.number().int().positive().default(4),
   copilot_proxy_allowed_prefixes: z.array(z.string().trim().min(1)).default(["copilot-"]),
   copilot_proxy_max_tokens: z.coerce.number().int().positive().default(10_000),
-  rate_limit_rpm: z.coerce.number().int().nonnegative().default(0),
+  rate_limit_rpm: z.coerce.number().int().nonnegative().default(60),
+  circuit_breaker_failure_threshold: z.coerce.number().int().positive().default(5),
+  circuit_breaker_cooldown_ms: z.coerce.number().int().positive().default(30000),
+  rate_limit_map_max_entries: z.coerce.number().int().positive().default(10000),
+  health_probe_quorum: z.enum(["all", "majority"]).default("all"),
   copilot_import_enabled: z.boolean().default(false),
   copilot_import_model_filter: z.object({
     include: z.array(z.string().trim().min(1)).optional(),
@@ -305,6 +309,14 @@ export interface AppConfig {
   workspace: WorkspaceConfig;
   copilotProxy?: CopilotProxyConfig;
   rateLimitRpm: number;
+  /** Consecutive transient failures before the per-model circuit breaker opens. */
+  circuitBreakerFailureThreshold: number;
+  /** How long (ms) an open breaker short-circuits before a half-open probe. */
+  circuitBreakerCooldownMs: number;
+  /** Size cap on the in-memory rate-limit Map (idle/oldest keys evicted). */
+  rateLimitMapMaxEntries: number;
+  /** Quorum policy for the multi-model `/healthz` aggregation. */
+  healthProbeQuorum: "all" | "majority";
   copilotImport?: CopilotImportConfig;
   models: GatewayModelConfig[];
   modelChains: ModelChainConfig[];
@@ -502,7 +514,7 @@ function normalizeModelChains(
 function loadYamlConfig(
   configPath: string,
   env: NodeJS.ProcessEnv,
-): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
+): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; circuitBreakerFailureThreshold: number; circuitBreakerCooldownMs: number; rateLimitMapMaxEntries: number; healthProbeQuorum: "all" | "majority"; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolve(configPath), "utf8");
@@ -552,7 +564,7 @@ function loadYamlConfig(
       );
   const defaultModel = parsed.default_model;
 
-  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
+  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; circuitBreakerFailureThreshold: number; circuitBreakerCooldownMs: number; rateLimitMapMaxEntries: number; healthProbeQuorum: "all" | "majority"; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
     models,
     modelChains,
     requestTimeoutMs: parsed.request_timeout_ms,
@@ -575,6 +587,10 @@ function loadYamlConfig(
       maxTokens: parsed.copilot_proxy_max_tokens,
     },
     rateLimitRpm: parsed.rate_limit_rpm,
+    circuitBreakerFailureThreshold: parsed.circuit_breaker_failure_threshold,
+    circuitBreakerCooldownMs: parsed.circuit_breaker_cooldown_ms,
+    rateLimitMapMaxEntries: parsed.rate_limit_map_max_entries,
+    healthProbeQuorum: parsed.health_probe_quorum,
     copilotImport: {
       enabled: parsed.copilot_import_enabled,
       modelFilter: {
@@ -642,7 +658,11 @@ export function loadConfigForRuntime(
     metricsAuthRequired: false,
     workspace: { enabled: false },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
-    rateLimitRpm: 0,
+    rateLimitRpm: 60,
+    circuitBreakerFailureThreshold: 5,
+    circuitBreakerCooldownMs: 30000,
+    rateLimitMapMaxEntries: 10000,
+    healthProbeQuorum: "all",
     copilotImport,
     models: [],
     modelChains: [],
@@ -693,6 +713,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     workspace: configSource.workspace,
     copilotProxy: configSource.copilotProxy,
     rateLimitRpm: configSource.rateLimitRpm,
+    circuitBreakerFailureThreshold: configSource.circuitBreakerFailureThreshold,
+    circuitBreakerCooldownMs: configSource.circuitBreakerCooldownMs,
+    rateLimitMapMaxEntries: configSource.rateLimitMapMaxEntries,
+    healthProbeQuorum: configSource.healthProbeQuorum,
     copilotImport: configSource.copilotImport,
     models: configSource.models,
     modelChains: configSource.modelChains,

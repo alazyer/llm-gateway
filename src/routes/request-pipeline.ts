@@ -751,6 +751,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
             request.id,
             {
               timeoutMs,
+              maxRetries: ctx.config.maxRetries,
               signal: disconnectController.signal,
               abortController: disconnectController,
             },
@@ -816,6 +817,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
       );
       const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
         timeoutMs,
+        maxRetries: ctx.config.maxRetries,
       });
       // `upstreamResponse` is `unknown` (the widened cache boundary type). The
       // surface's `responseFromCanonical` accepts `unknown` and narrows to the

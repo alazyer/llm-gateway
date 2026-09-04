@@ -79,4 +79,12 @@ export interface GatewayConfigRow {
   copilot_import_enabled: number;
   /** JSON string of `{ include?: string[], exclude?: string[] }`. */
   copilot_import_model_filter: string;
+  /** Consecutive transient failures before the per-model circuit breaker opens. */
+  circuit_breaker_failure_threshold: number;
+  /** How long (ms) an open breaker short-circuits before a half-open probe. */
+  circuit_breaker_cooldown_ms: number;
+  /** Size cap on the in-memory rate-limit Map (idle/oldest keys evicted). */
+  rate_limit_map_max_entries: number;
+  /** Quorum policy for the multi-model `/healthz` aggregation: "all" | "majority". */
+  health_probe_quorum: string;
 }

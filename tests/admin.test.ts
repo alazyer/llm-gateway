@@ -68,6 +68,10 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
     copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
     copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
+    circuit_breaker_failure_threshold: overrides?.circuit_breaker_failure_threshold ?? 5,
+    circuit_breaker_cooldown_ms: overrides?.circuit_breaker_cooldown_ms ?? 30000,
+    rate_limit_map_max_entries: overrides?.rate_limit_map_max_entries ?? 10000,
+    health_probe_quorum: overrides?.health_probe_quorum ?? "all",
   };
 }
 

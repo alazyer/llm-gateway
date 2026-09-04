@@ -1,7 +1,7 @@
 import type { ChatCompletionRequest, ChatCompletionResponse, ModelChainConfig, ChainModelEntry } from "./contracts.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { UpstreamHttpError } from "./upstream/chat-completions-client.js";
-import { GatewayError } from "./errors.js";
+import { GatewayError, UpstreamCircuitOpenError } from "./errors.js";
 import { toErrorMessage } from "./shared.js";
 
 // ---------------------------------------------------------------------------
@@ -92,6 +92,15 @@ export function isRetryableForChain(error: unknown): boolean {
       error.statusCode === 503 ||
       error.statusCode === 504
     );
+  }
+
+  // Circuit-open is retryable: the breaker short-circuited a (likely downed)
+  // model WITHOUT consuming the full timeout, so the chain should advance to
+  // the next model immediately. This carve-out MUST precede the `GatewayError`
+  // fallback below — `UpstreamCircuitOpenError` is a `GatewayError` subclass
+  // and would otherwise be classified non-retryable (the cascading-latency fix).
+  if (error instanceof UpstreamCircuitOpenError) {
+    return true;
   }
 
   // RouteError (and any GatewayError subclass) is always non-retryable

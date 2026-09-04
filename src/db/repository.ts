@@ -696,8 +696,10 @@ export function insertGatewayConfig(config: GatewayConfigRow): void {
        copilot_proxy_max_inflight_per_connection,
        copilot_proxy_allowed_prefixes,
        workspace_enabled, rate_limit_rpm,
-       copilot_import_enabled, copilot_import_model_filter
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       copilot_import_enabled, copilot_import_model_filter,
+       circuit_breaker_failure_threshold, circuit_breaker_cooldown_ms,
+       rate_limit_map_max_entries, health_probe_quorum
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     config.id,
     config.default_model,
@@ -718,6 +720,10 @@ export function insertGatewayConfig(config: GatewayConfigRow): void {
     config.rate_limit_rpm,
     config.copilot_import_enabled,
     config.copilot_import_model_filter,
+    config.circuit_breaker_failure_threshold,
+    config.circuit_breaker_cooldown_ms,
+    config.rate_limit_map_max_entries,
+    config.health_probe_quorum,
   );
 }
 
@@ -749,6 +755,10 @@ export function updateGatewayConfig(
     "rate_limit_rpm",
     "copilot_import_enabled",
     "copilot_import_model_filter",
+    "circuit_breaker_failure_threshold",
+    "circuit_breaker_cooldown_ms",
+    "rate_limit_map_max_entries",
+    "health_probe_quorum",
   ];
 
   const setClauses: string[] = [];

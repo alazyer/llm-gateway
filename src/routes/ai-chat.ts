@@ -874,11 +874,15 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       apiKey: string;
       fetchFn?: typeof fetch;
       maxRetries: number;
+      circuitBreakerFailureThreshold: number;
+      circuitBreakerCooldownMs: number;
       logger?: { debug: (...args: unknown[]) => void; info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
     } = {
       baseUrl: model.baseUrl,
       apiKey: model.apiKey,
       maxRetries: 0,
+      circuitBreakerFailureThreshold: options.config.circuitBreakerFailureThreshold,
+      circuitBreakerCooldownMs: options.config.circuitBreakerCooldownMs,
       logger: app.log.child({ component: "upstream-client", upstreamBaseUrl: model.baseUrl }),
     };
     if (options.fetchFn) {

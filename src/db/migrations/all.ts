@@ -10,6 +10,7 @@ import { migration007AiChatSessionLifecycle } from "./007-ai-chat-session-lifecy
 import { migration008ModelContextWindow } from "./008-model-context-window.js";
 import { migration009ModelUpstreamSurface } from "./009-model-upstream-surface.js";
 import { migration010GatewayConfigFeatureFlags } from "./010-gateway-config-feature-flags.js";
+import { migration011GatewayConfigResilience } from "./011-gateway-config-resilience.js";
 
 /**
  * Ordered list of all known migrations.
@@ -26,4 +27,5 @@ export const allMigrations: Migration[] = [
   migration008ModelContextWindow,
   migration009ModelUpstreamSurface,
   migration010GatewayConfigFeatureFlags,
+  migration011GatewayConfigResilience,
 ];

@@ -172,6 +172,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       apiKey: string;
       fetchFn?: typeof fetch;
       maxRetries: number;
+      circuitBreakerFailureThreshold: number;
+      circuitBreakerCooldownMs: number;
       logger?: {
         debug(context: unknown, message?: string): void;
         info(context: unknown, message?: string): void;
@@ -182,6 +184,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       baseUrl: model.baseUrl,
       apiKey: model.apiKey,
       maxRetries: options.config.maxRetries,
+      circuitBreakerFailureThreshold: options.config.circuitBreakerFailureThreshold,
+      circuitBreakerCooldownMs: options.config.circuitBreakerCooldownMs,
       logger: app.log.child({
         component: "upstream-client",
         upstreamBaseUrl: model.baseUrl,

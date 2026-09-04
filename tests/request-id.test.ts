@@ -20,6 +20,10 @@ const baseConfig: AppConfig = {
   maxBodySizeKb: 1024,
   healthProbeEnabled: false,
   rateLimitRpm: 1,
+  circuitBreakerFailureThreshold: 5,
+  circuitBreakerCooldownMs: 30000,
+  rateLimitMapMaxEntries: 10000,
+  healthProbeQuorum: "all",
   gatewayAuthToken: "gateway-secret",
   workspace: { enabled: false },
   models: [
