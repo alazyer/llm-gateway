@@ -82,6 +82,11 @@ interface ResponsesRoutesOptions {
 // longer defined locally; see `src/errors.ts`.
 export { RouteError, GatewayError } from "../errors.js";
 import { RouteError } from "../errors.js";
+// Re-export the model-list builders from their canonical home
+// (`./model-records.js`) so any external consumer that previously imported them
+// from `responses.ts` continues to resolve — following the `RouteError`
+// re-export precedent above.
+export { createAnthropicModelsList, createModelsList } from "./model-records.js";
 import {
   readableStreamToAsyncIterable,
   translateAnthropicStream,
