@@ -41,6 +41,15 @@ export function toErrorMessage(error: unknown): string {
   return String(error);
 }
 
+/**
+ * Current wall-clock time in milliseconds. Promotes the shared `Date.now()`
+ * timing source so the three upstream clients (non-stream total latency +
+ * stream time-to-first-byte) and the metrics collector read from one place.
+ */
+export function nowMillis(): number {
+  return Date.now();
+}
+
 export function formatSseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }

@@ -7,6 +7,12 @@ const SKIP_AUTH_URLS = new Set([
   "/models",
   "/v1/models",
   "/ws/copilot-proxy",
+  // `/metrics` is registered with its own auth gate inside the route handler:
+  // when `metrics_auth_required` is true the handler enforces the gateway token
+  // via extractAuthToken + constantTimeEquals, so the global data-endpoint
+  // auth hook lets it through and the handler decides. Listed here so the global
+  // hook never short-circuits `/metrics` with a 401 before the handler runs.
+  "/metrics",
 ]);
 
 /** Single source of truth for the discovery paths that skip auth. */

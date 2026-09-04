@@ -11,8 +11,10 @@ import {
   createSseReadableStream,
   createUpstreamErrorMapper,
   ensureTrailingSlash,
+  nowMillis,
   resolveRequestOptions,
 } from "./transport.js";
+import { collectMetrics } from "../metrics/collector.js";
 
 // Re-export the shared helpers so existing import sites
 // (`app.ts`, `chain-executor.ts`, `ai-chat.ts`, `error-senders.ts`) continue to
@@ -76,7 +78,7 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
     this.instanceMaxRetries = options.maxRetries;
     this.instanceTimeoutMs = options.timeoutMs;
     this.mapError = createUpstreamErrorMapper({
-      surface: "/chat/completions",
+      surface: "/v1/chat/completions",
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
       timeoutErrorCtor: APIConnectionTimeoutError,
       apiErrorCtor: APIError,
@@ -90,14 +92,41 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
   ): Promise<ChatCompletionResponse> {
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    const startedAt = nowMillis();
     try {
       const response = await this.client.chat.completions.create(
         request as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
         requestOptions,
       );
 
+      const latencyMs = nowMillis() - startedAt;
+      this.logger?.info(
+        {
+          surface: "/v1/chat/completions",
+          model: request.model,
+          stream: false,
+          latencyMs,
+          requestId,
+        },
+        "Upstream non-stream response received.",
+      );
+      collectMetrics.upstreamLatencyMs.observe(
+        { surface: "/v1/chat/completions", model: request.model ?? "unknown", stream: "false" },
+        latencyMs,
+      );
       return response as unknown as ChatCompletionResponse;
     } catch (error) {
+      const latencyMs = nowMillis() - startedAt;
+      this.logger?.info(
+        {
+          surface: "/v1/chat/completions",
+          model: request.model,
+          stream: false,
+          latencyMs,
+          requestId,
+        },
+        "Upstream non-stream request failed.",
+      );
       throw this.mapError(error, request, false);
     }
   }
@@ -122,13 +151,14 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
 
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    const dispatchedAt = nowMillis();
     try {
       const stream = await this.client.chat.completions.create(
         streamingRequest as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
         requestOptions,
       );
 
-      const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController } = {};
+      const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void } = {};
       if (options?.timeoutMs !== undefined) {
         streamOpts.timeoutMs = options.timeoutMs;
       }
@@ -138,6 +168,23 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
       if (options?.abortController) {
         streamOpts.abortController = options.abortController;
       }
+      streamOpts.onFirstChunk = () => {
+        const ttfbMs = nowMillis() - dispatchedAt;
+        this.logger?.info(
+          {
+            surface: "/v1/chat/completions",
+            model: request.model,
+            stream: true,
+            ttfbMs,
+            requestId,
+          },
+          "Upstream stream first byte received.",
+        );
+        collectMetrics.upstreamLatencyMs.observe(
+          { surface: "/v1/chat/completions", model: request.model ?? "unknown", stream: "true" },
+          ttfbMs,
+        );
+      };
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
       throw this.mapError(error, request, true);

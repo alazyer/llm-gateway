@@ -78,6 +78,8 @@ const yamlGatewaySchema = z.object({
   max_body_size_kb: z.coerce.number().int().positive().default(1024),
   gateway_auth_token_env: z.string().trim().min(1).optional(),
   health_probe_enabled: z.boolean().default(false),
+  metrics_enabled: z.boolean().default(true),
+  metrics_auth_required: z.boolean().default(false),
   cors_origin: z.union([z.string(), z.array(z.string())]).optional(),
   workspace_enabled: z.boolean().default(false),
   copilot_proxy_enabled: z.boolean().default(false),
@@ -297,6 +299,8 @@ export interface AppConfig {
   gatewayAuthToken?: string;
   gatewayAuthTokenEnv?: string;
   healthProbeEnabled: boolean;
+  metricsEnabled?: boolean;
+  metricsAuthRequired?: boolean;
   corsOrigin?: string | string[];
   workspace: WorkspaceConfig;
   copilotProxy?: CopilotProxyConfig;
@@ -498,7 +502,7 @@ function normalizeModelChains(
 function loadYamlConfig(
   configPath: string,
   env: NodeJS.ProcessEnv,
-): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
+): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolve(configPath), "utf8");
@@ -548,13 +552,15 @@ function loadYamlConfig(
       );
   const defaultModel = parsed.default_model;
 
-  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
+  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
     models,
     modelChains,
     requestTimeoutMs: parsed.request_timeout_ms,
     maxRetries: parsed.max_retries,
     maxBodySizeKb: parsed.max_body_size_kb,
     healthProbeEnabled: parsed.health_probe_enabled,
+    metricsEnabled: parsed.metrics_enabled,
+    metricsAuthRequired: parsed.metrics_auth_required,
     workspace: {
       enabled: parsed.workspace_enabled,
     },
@@ -632,6 +638,8 @@ export function loadConfigForRuntime(
     maxRetries: 0,
     maxBodySizeKb: 1024,
     healthProbeEnabled: false,
+    metricsEnabled: true,
+    metricsAuthRequired: false,
     workspace: { enabled: false },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
     rateLimitRpm: 0,
@@ -680,6 +688,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRetries: configSource.maxRetries,
     maxBodySizeKb: configSource.maxBodySizeKb,
     healthProbeEnabled: configSource.healthProbeEnabled,
+    metricsEnabled: configSource.metricsEnabled,
+    metricsAuthRequired: configSource.metricsAuthRequired,
     workspace: configSource.workspace,
     copilotProxy: configSource.copilotProxy,
     rateLimitRpm: configSource.rateLimitRpm,

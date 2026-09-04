@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import websocket from "@fastify/websocket";
+import { randomUUID } from "node:crypto";
 
 import {
   DEFAULT_COPILOT_PROXY_CONFIG,
@@ -14,6 +15,7 @@ import { CopilotProxyConnectionRegistry } from "./copilot-proxy/registry.js";
 import { registerCopilotProxyWebsocket } from "./copilot-proxy/server.js";
 import { registerCorsHook } from "./cors.js";
 import { createIpRateLimiter } from "./rate-limit.js";
+import { collectMetrics, statusClassFromCode } from "./metrics/collector.js";
 import { responsesRoutes } from "./routes/responses.js";
 import { adminRoutes } from "./routes/admin.js";
 import { adminWorkspacesRoutes } from "./routes/admin-workspaces.js";
@@ -29,6 +31,26 @@ export interface CreateAppOptions {
   config: AppConfig;
   client?: ChatCompletionsTransport;
   fetchFn?: typeof fetch;
+}
+
+/**
+ * Derive the metric `surface` label from a request URL. Only the four data
+ * routes are labelled with their canonical surface; everything else (system
+ * paths like `/healthz`, `/metrics`, `/models`) collapses to `"system"` so the
+ * data-surface cardinality stays bounded and is not polluted by probes.
+ */
+function surfaceFromUrl(url: string): string {
+  const path = url.split("?")[0] ?? "";
+  if (path === "/v1/chat/completions") {
+    return "/v1/chat/completions";
+  }
+  if (path === "/v1/responses" || path === "/responses") {
+    return "/v1/responses";
+  }
+  if (path === "/v1/messages" || path === "/v1/messages/count_tokens") {
+    return "/v1/messages";
+  }
+  return "system";
 }
 
 function getCopilotProxyConfig(config: AppConfig): CopilotProxyConfig {
@@ -81,6 +103,8 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
       const retryAfter = result.retryAfterSeconds ?? 1;
       const path = request.url.split("?")[0] ?? "";
       const isAnthropic = path === "/v1/messages" || path === "/v1/messages/count_tokens";
+      // C7: count the rate-limit hit by surface.
+      collectMetrics.rateLimitHits.inc({ surface: surfaceFromUrl(request.url) });
       const body = isAnthropic
         ? {
             type: "error",
@@ -156,6 +180,8 @@ export function createApp(options: CreateAppOptions) {
     ...options.config,
     maxBodySizeKb,
     healthProbeEnabled: options.config.healthProbeEnabled ?? false,
+    metricsEnabled: options.config.metricsEnabled ?? true,
+    metricsAuthRequired: options.config.metricsAuthRequired ?? false,
     workspace: options.config.workspace ?? { enabled: false },
     modelChains: options.config.modelChains ?? [],
   };
@@ -168,6 +194,21 @@ export function createApp(options: CreateAppOptions) {
   const workspaceStorage = new InMemoryWorkspaceStorage();
   const app = Fastify({
     bodyLimit: config.maxBodySizeKb * 1024,
+    genReqId: (req) => {
+      // Honor an inbound X-Request-ID so callers can correlate end-to-end.
+      // Reject anything empty, over 128 chars, or carrying CR/LF control bytes
+      // (log-injection prevention) and fall back to a fresh UUID v4 instead.
+      const inbound = req.headers["x-request-id"];
+      if (
+        typeof inbound === "string" &&
+        inbound.length > 0 &&
+        inbound.length <= 128 &&
+        !/[\r\n]/.test(inbound)
+      ) {
+        return inbound;
+      }
+      return randomUUID();
+    },
     logger: {
       level: config.logLevel,
       redact: [
@@ -186,6 +227,37 @@ export function createApp(options: CreateAppOptions) {
   if (config.corsOrigin) {
     registerCorsHook(app, config.corsOrigin);
   }
+
+  // In-flight gauge: increment on request entry, decrement on response. The
+  // `dec` lives in the `onSend` hook below so every response path (including
+  // 429 short-circuits and errors) decrements exactly once.
+  app.addHook("onRequest", async (request: FastifyRequest) => {
+    collectMetrics.inFlight.inc({ surface: surfaceFromUrl(request.url) });
+  });
+
+  // Global onSend hook (B2 + C4):
+  //  - echo X-Request-ID idempotently (set-if-absent — a route that already set
+  //    the header wins), so every response — 2xx/4xx/5xx/429 — carries the id;
+  //  - increment the request counter by surface / method / status class.
+  app.addHook(
+    "onSend",
+    async (request: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+      const surface = surfaceFromUrl(request.url);
+      // In-flight gauge: balanced against the onRequest inc above.
+      collectMetrics.inFlight.dec({ surface });
+      // B2: echo the request id idempotently (do not overwrite a route-set value).
+      if (reply.getHeader("X-Request-ID") === undefined) {
+        reply.header("X-Request-ID", request.id);
+      }
+      // C4: request counter.
+      collectMetrics.requestsTotal.inc({
+        surface,
+        method: request.method,
+        status_class: statusClassFromCode(reply.statusCode),
+      });
+      return payload;
+    },
+  );
 
   // Admin guard runs before the rate-limit and data-endpoint auth hooks so that
   // /admin/* is fail-closed (401/403) regardless of the default-open data
@@ -212,6 +284,35 @@ export function createApp(options: CreateAppOptions) {
   } else if (config.gatewayAuthToken) {
     // When workspace is disabled, use the simpler gateway auth hook
     registerAuthHook(app, config.gatewayAuthToken);
+  }
+
+  // C3: Prometheus `/metrics` endpoint. Gated by `metricsEnabled` (default on):
+  // when disabled the route is not registered and `GET /metrics` 404s. When
+  // `metricsAuthRequired` is true, the handler enforces the gateway auth token
+  // (the global auth hook skips `/metrics`, so the gate lives here); when false
+  // the endpoint is unauthenticated. The rate-limit hook already early-returns
+  // on non-POST methods, so `GET /metrics` is never rate-limited.
+  if (config.metricsEnabled) {
+    app.get("/metrics", async (request: FastifyRequest, reply: FastifyReply) => {
+      if (config.metricsAuthRequired) {
+        const providedToken = extractAuthToken(request);
+        if (
+          !config.gatewayAuthToken ||
+          !providedToken ||
+          !constantTimeEquals(providedToken, config.gatewayAuthToken)
+        ) {
+          return reply.code(401).send({
+            error: {
+              message: "Metrics endpoint authentication is required.",
+              type: "authentication_error",
+            },
+          });
+        }
+      }
+      return reply
+        .type("text/plain; version=0.0.4; charset=utf-8")
+        .send(await collectMetrics.registry.metrics());
+    });
   }
 
   app.get("/healthz", async (_request, reply) => {

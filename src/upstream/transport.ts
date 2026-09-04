@@ -1,5 +1,7 @@
 import { APIError } from "openai";
 
+import { collectMetrics, statusClassFromCode } from "../metrics/collector.js";
+
 /**
  * Shared upstream-transport primitives — surface-agnostic.
  *
@@ -27,6 +29,10 @@ interface LoggerLike {
 }
 
 export type { LoggerLike };
+
+// Re-export the shared timing helper so the native clients (which already
+// import from this module) read from one source.
+export { nowMillis } from "../shared.js";
 
 /**
  * Per-call overrides applied to a single `createCompletion` /
@@ -128,12 +134,13 @@ export class UpstreamTimeoutError extends UpstreamHttpError {
  */
 export function createSseReadableStream(
   stream: AsyncIterable<unknown>,
-  opts?: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController },
+  opts?: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void },
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const timeoutMs = opts?.timeoutMs;
   const abortSignal = opts?.abortSignal;
   const abortController = opts?.abortController;
+  const onFirstChunk = opts?.onFirstChunk;
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -149,6 +156,11 @@ export function createSseReadableStream(
       // True once the controller has been errored or closed, so the timer
       // and abort listener are idempotent and never touch a finished stream.
       let finished = false;
+      // One-shot guard for `onFirstChunk`: the callback fires exactly once,
+      // immediately after the first data-chunk enqueue, before the watchdog
+      // is re-armed. It must NOT fire on stall (the stream is errored before
+      // any chunk arrives), on the `[DONE]` frame, or on an error frame.
+      let firstChunkFired = false;
 
       const clearWatchdog = (): void => {
         if (watchdog !== undefined) {
@@ -220,6 +232,15 @@ export function createSseReadableStream(
             break;
           }
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+          // Fire the first-chunk callback exactly once, after the first data
+          // chunk is enqueued and before the watchdog is re-armed. Used by the
+          // native clients to record stream time-to-first-byte (TTFB). The
+          // one-shot guard ensures subsequent chunks, the `[DONE]` frame, and
+          // error frames never re-fire it.
+          if (!firstChunkFired) {
+            firstChunkFired = true;
+            onFirstChunk?.();
+          }
           armWatchdog();
         }
 
@@ -382,6 +403,23 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
   const { surface, logger, timeoutErrorCtor, apiErrorCtor } = deps;
   const timeoutErrorName = timeoutErrorCtor.name;
 
+  /**
+   * Single error-instrumentation point for all three surfaces (C6): increment
+   * `gateway_upstream_errors_total` with the matching `error_kind` and
+   * `status_class`. `model` falls back to `"unknown"` so a request without a
+   * `model` field does not produce an unlabelled series.
+   */
+  const recordError = (errorKind: string, statusCode: number, model?: string): void => {
+    collectMetrics.upstreamErrorsTotal.inc(
+      {
+        surface,
+        model: model ?? "unknown",
+        status_class: statusClassFromCode(statusCode),
+        error_kind: errorKind,
+      },
+    );
+  };
+
   return function toUpstreamError(
     error: unknown,
     request: { model?: string },
@@ -415,6 +453,7 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
         },
         `Upstream ${surface} request timed out.`,
       );
+      recordError("timeout", 504, request.model);
       return new UpstreamTimeoutError(JSON.stringify({ message }));
     }
 
@@ -440,8 +479,19 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
         `Upstream ${surface} returned a non-success response.`,
       );
 
+      // C6: distinguish connection failures (no HTTP status — unreachable / DNS
+      // / TLS) from real upstream HTTP responses, so the error_kind label
+      // separates infrastructure failures from upstream-rejected requests.
+      const apiStatusCode = apiError.status ?? 502;
+      const isConnectionError = errorTypeName === "APIConnectionError";
+      recordError(
+        isConnectionError ? "connection" : "upstream_http",
+        apiStatusCode,
+        request.model,
+      );
+
       return new UpstreamHttpError(
-        apiError.status ?? 502,
+        apiStatusCode,
         errorTypeName,
         JSON.stringify(apiError.error ?? { message: apiError.message }),
       );
@@ -455,6 +505,7 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
       },
       `Failed to reach upstream ${surface}.`,
     );
+    recordError("connection", 502, request.model);
 
     return new Error(
       `Failed to reach upstream ${surface} endpoint: ${toErrorMessage(error)}`,

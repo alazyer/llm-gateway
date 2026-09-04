@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 import type { SQLInputValue } from "node:sqlite";
 import { getDatabase } from "./index.js";
+import type { LoggerLike } from "../upstream/transport.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -30,6 +31,39 @@ function nowSeconds(): number {
  */
 function nullIfUndefined<T>(value: T | undefined): T | null {
   return value === undefined ? null : value;
+}
+
+// ---------------------------------------------------------------------------
+// Repository logger (D1)
+// ---------------------------------------------------------------------------
+
+/**
+ * No-op logger used until {@link initRepositoryLogger} wires in the real
+ * Fastify logger at bootstrap. Mirrors the upstream clients' optional-logger
+ * pattern: repository tests that never call the setter fall back to this and
+ * must not break. All four severity methods are empty.
+ */
+const noopLogger: LoggerLike = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+/**
+ * Module-level logger resolved at call time by every status-transition site.
+ * Defaults to {@link noopLogger} until {@link initRepositoryLogger} overrides it.
+ */
+let repositoryLogger: LoggerLike = noopLogger;
+
+/**
+ * Inject the Fastify application logger so DB status transitions flow through
+ * `app.log` (and thus the gateway's redaction policy). Called once at bootstrap
+ * in `server.ts` after `createApp` returns. Free-function setter — the repository
+ * module is free functions with no class, so there is no constructor injection.
+ */
+export function initRepositoryLogger(logger: LoggerLike): void {
+  repositoryLogger = logger;
 }
 
 // ---------------------------------------------------------------------------
@@ -142,8 +176,16 @@ export function updateModelStatus(
      WHERE name = ?`,
   ).run(status, reason, now, now, name);
 
-  console.info(
-    `[db] Model status transition: name=${name} old_status=${oldStatus} new_status=${status} reason="${reason}" timestamp=${now}`,
+  repositoryLogger.info(
+    {
+      table: "models",
+      key: name,
+      from: oldStatus,
+      to: status,
+      reason,
+      timestamp: now,
+    },
+    "DB status transition",
   );
 }
 
@@ -238,8 +280,16 @@ export function reactivateOrInsertModel(model: ModelRow): void {
       model.name,
     );
 
-    console.info(
-      `[db] Model status transition: name=${model.name} old_status=inactive new_status=active reason="Copilot proxy reconnected" timestamp=${now}`,
+    repositoryLogger.info(
+      {
+        table: "models",
+        key: model.name,
+        from: "inactive",
+        to: "active",
+        reason: "Copilot proxy reconnected",
+        timestamp: now,
+      },
+      "DB status transition",
     );
   } else if (!existing) {
     // No row at all — insert fresh.
@@ -367,8 +417,16 @@ export function updateChainStatus(
      WHERE name = ?`,
   ).run(status, reason, now, now, name);
 
-  console.info(
-    `[db] Chain status transition: name=${name} old_status=${oldStatus} new_status=${status} reason="${reason}" timestamp=${now}`,
+  repositoryLogger.info(
+    {
+      table: "model_chains",
+      key: name,
+      from: oldStatus,
+      to: status,
+      reason,
+      timestamp: now,
+    },
+    "DB status transition",
   );
 }
 

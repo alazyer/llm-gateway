@@ -9,8 +9,10 @@ import {
   createSseReadableStream,
   createUpstreamErrorMapper,
   ensureTrailingSlash,
+  nowMillis,
   resolveRequestOptions,
 } from "./transport.js";
+import { collectMetrics } from "../metrics/collector.js";
 
 export interface MessagesClientOptions {
   baseUrl: string;
@@ -91,6 +93,7 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
   ): Promise<AnthropicApiResponse> {
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    const startedAt = nowMillis();
     try {
       // The gateway's `AnthropicMessagesRequest` contract is a structural
       // subset of the SDK's stricter `MessageCreateParams` (the SDK requires
@@ -103,8 +106,34 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
         requestOptions,
       );
 
+      const latencyMs = nowMillis() - startedAt;
+      this.logger?.info(
+        {
+          surface: "/v1/messages",
+          model: request.model,
+          stream: false,
+          latencyMs,
+          requestId,
+        },
+        "Upstream non-stream response received.",
+      );
+      collectMetrics.upstreamLatencyMs.observe(
+        { surface: "/v1/messages", model: request.model ?? "unknown", stream: "false" },
+        latencyMs,
+      );
       return response as unknown as AnthropicApiResponse;
     } catch (error) {
+      const latencyMs = nowMillis() - startedAt;
+      this.logger?.info(
+        {
+          surface: "/v1/messages",
+          model: request.model,
+          stream: false,
+          latencyMs,
+          requestId,
+        },
+        "Upstream non-stream request failed.",
+      );
       throw this.mapError(error, request, false);
     }
   }
@@ -129,6 +158,7 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
 
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    const dispatchedAt = nowMillis();
     try {
       // `messages.create({ stream: true })` returns a `Stream<RawMessageStreamEvent>`
       // — an async-iterable of native Anthropic stream events. Reuse
@@ -139,7 +169,7 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
         requestOptions,
       );
 
-      const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController } = {};
+      const streamOpts: { timeoutMs?: number; abortSignal?: AbortSignal; abortController?: AbortController; onFirstChunk?: () => void } = {};
       if (options?.timeoutMs !== undefined) {
         streamOpts.timeoutMs = options.timeoutMs;
       }
@@ -149,6 +179,23 @@ export class MessagesClient implements UpstreamTransport<AnthropicMessagesReques
       if (options?.abortController) {
         streamOpts.abortController = options.abortController;
       }
+      streamOpts.onFirstChunk = () => {
+        const ttfbMs = nowMillis() - dispatchedAt;
+        this.logger?.info(
+          {
+            surface: "/v1/messages",
+            model: request.model,
+            stream: true,
+            ttfbMs,
+            requestId,
+          },
+          "Upstream stream first byte received.",
+        );
+        collectMetrics.upstreamLatencyMs.observe(
+          { surface: "/v1/messages", model: request.model ?? "unknown", stream: "true" },
+          ttfbMs,
+        );
+      };
       return createSseReadableStream(stream as AsyncIterable<unknown>, streamOpts);
     } catch (error) {
       throw this.mapError(error, request, true);
