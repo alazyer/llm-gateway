@@ -230,6 +230,54 @@ export function refreshRuntimeModels(config: AppConfig, env: NodeJS.ProcessEnv):
   config.modelChains = modelChains;
 }
 
+/**
+ * Re-read the reloadable subset of the `gateway_config` DB singleton and mutate
+ * the shared {@link AppConfig} in-place. Called at bootstrap (via
+ * {@link applyDatabaseFallbackConfig}) and after every admin write to
+ * `PATCH /admin/database`, so bootstrap and post-bootstrap reload share one
+ * reader.
+ *
+ * The reloadable fields are exactly the gateway-level fields read through
+ * `config.<field>` at request/call time (timeouts, retries, circuit-breaker
+ * thresholds, health-probe settings, default model). Because every consumer
+ * closes over the same mutable `config` reference, an in-place mutation here is
+ * immediately visible to the next request — no restart, no hook re-registration.
+ *
+ * This does NOT refresh models/chains (that is {@link refreshRuntimeModels})
+ * and does NOT touch restart-required fields (CORS, auth `onRequest` hook,
+ * body-size limit, `gateway_auth_token_env`, `upstreamBaseUrl` — those are
+ * setup-bound; see the `gateway-config-reload` spec). `config.upstreamBaseUrl`
+ * is model-derived and owned by `refreshRuntimeModels`; it is intentionally not
+ * touched here.
+ *
+ * `default_model` is only overridden when the DB row carries a non-null value,
+ * preserving the existing "only override if non-null" stance from
+ * `applyDatabaseFallbackConfig` (a null `default_model` column leaves the
+ * in-memory value unchanged).
+ */
+export function refreshGatewaySettings(config: AppConfig, _env: NodeJS.ProcessEnv): void {
+  const row = getGatewayConfig();
+  if (!row) {
+    // No singleton row yet (should not happen post-bootstrap, but defensive):
+    // leave the in-memory config untouched, parity with getGatewayConfig
+    // returning null in other readers.
+    return;
+  }
+
+  config.requestTimeoutMs = row.request_timeout_ms;
+  config.maxRetries = row.max_retries;
+  config.circuitBreakerFailureThreshold = row.circuit_breaker_failure_threshold;
+  config.circuitBreakerCooldownMs = row.circuit_breaker_cooldown_ms;
+  config.healthProbeEnabled = fromSqlBool(row.health_probe_enabled);
+  config.healthProbeQuorum = parseHealthProbeQuorum(row.health_probe_quorum);
+
+  // Only override the default model when the column is non-null, mirroring
+  // applyDatabaseFallbackConfig:278 — a null column leaves the existing value.
+  if (row.default_model !== null) {
+    config.defaultModel = row.default_model;
+  }
+}
+
 export function applyDatabaseFallbackConfig(
   baseConfig: AppConfig,
   _sourcePresence: ConfigSourcePresence,
@@ -272,7 +320,11 @@ export function applyDatabaseFallbackConfig(
   };
 
   // Populate models + chains from the DB (mutates the shared object in place).
+  // refreshRuntimeModels runs BEFORE refreshGatewaySettings so the
+  // model-derived config.upstreamBaseUrl is current before the scalar
+  // default_model is written (Q2).
   refreshRuntimeModels(config, env);
+  refreshGatewaySettings(config, env);
   config.upstreamBaseUrl = config.models[0]?.baseUrl ?? baseConfig.upstreamBaseUrl;
 
   if (gatewayConfig.default_model !== null) {

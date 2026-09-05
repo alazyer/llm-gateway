@@ -17,11 +17,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
-import { applyDatabaseFallbackConfig } from "../src/runtime-config.js";
+import { applyDatabaseFallbackConfig, refreshGatewaySettings } from "../src/runtime-config.js";
 import { closeDatabase, openDatabase, getDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { seedFromConfig } from "../src/db/seed.js";
+import { getCircuitBreaker, resetCircuitBreakers } from "../src/upstream/circuit-breaker.js";
+import type { ModelIdentity } from "../src/upstream/circuit-breaker.js";
+import { getGatewayConfig, updateGatewayConfig } from "../src/db/repository.js";
 
 const GATEWAY_AUTH_TOKEN = "test-refresh-token";
 const BASE_ENV = {
@@ -107,6 +110,22 @@ async function listDiscoveryIds(app: ReturnType<typeof createApp>): Promise<stri
   const data = res.json() as { data: { id: string }[] };
   return data.data.map((m) => m.id);
 }
+
+/** PATCH /admin/database with the given partial body, returning the response. */
+async function patchDatabase(
+  app: ReturnType<typeof createApp>,
+  payload: Record<string, unknown>,
+): Promise<{ statusCode: number; json: () => Record<string, unknown> }> {
+  const res = await app.inject({
+    method: "PATCH",
+    url: "/admin/database",
+    headers: { "x-api-key": GATEWAY_AUTH_TOKEN },
+    payload,
+  });
+  return { statusCode: res.statusCode, json: () => res.json() as Record<string, unknown> };
+}
+
+const ADMIN_HEADERS = { "x-api-key": GATEWAY_AUTH_TOKEN };
 
 describe("Admin write → /v1/models refresh (no restart)", () => {
   it("a newly created model appears in discovery immediately", async () => {
@@ -294,5 +313,287 @@ describe("refreshRuntimeModels unit", () => {
     expect(config.models.map((m) => m.name).sort()).toEqual(["glm-5", "gpt-5"]);
     expect(config.models.find((m) => m.name === "gpt-5")!.inputModalities).toEqual(["text", "image"]);
     expect(config.modelChains).toEqual([]);
+  });
+});
+
+describe("refreshGatewaySettings unit", () => {
+  beforeEach(() => {
+    closeDatabase();
+    tempDir = join(tmpdir(), `llm-gateway-refresh-settings-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    resetCircuitBreakers();
+  });
+
+  it("re-reads reloadable gateway fields from the DB singleton and mutates config in-place", () => {
+    openDatabase({ GATEWAY_DB_PATH: join(tempDir, "unit.db") });
+    runMigrations(getDatabase(), allMigrations);
+    seedFromConfig({
+      ...baseConfig(),
+      models: [
+        {
+          name: "glm-5",
+          upstreamModel: "glm-5",
+          baseUrl: "https://provider.example/v1",
+          apiKey: "secret-key",
+          apiKeyEnv: "API_KEY",
+          ownedBy: "llm-gateway",
+          created: 1_718_000_000,
+          supportsTools: true,
+          supportsStreaming: true,
+          inputModalities: ["text"],
+          outputModalities: ["text"],
+          unknownFieldMode: "warn",
+          unknownFieldWindowRequests: 100,
+          status: "active",
+          statusReason: "Seeded",
+          statusChangedAt: 1_718_000_000,
+          upstreamSurface: "chat-completions",
+        },
+      ],
+    });
+
+    const config = applyDatabaseFallbackConfig(
+      baseConfig(),
+      { missingModels: false, missingModelChains: false },
+      BASE_ENV,
+    );
+
+    // Bootstrap already populated these from the DB singleton.
+    expect(config.requestTimeoutMs).toBe(30000);
+    expect(config.maxRetries).toBe(0);
+    expect(config.circuitBreakerFailureThreshold).toBe(5);
+    expect(config.healthProbeEnabled).toBe(false);
+
+    // Mutate the DB singleton and re-read it.
+    updateGatewayConfig({
+      request_timeout_ms: 60000,
+      max_retries: 4,
+      circuit_breaker_failure_threshold: 3,
+      circuit_breaker_cooldown_ms: 12000,
+      health_probe_enabled: 1,
+      health_probe_quorum: "majority",
+      default_model: "glm-5",
+    });
+
+    refreshGatewaySettings(config, BASE_ENV);
+
+    expect(config.requestTimeoutMs).toBe(60000);
+    expect(config.maxRetries).toBe(4);
+    expect(config.circuitBreakerFailureThreshold).toBe(3);
+    expect(config.circuitBreakerCooldownMs).toBe(12000);
+    expect(config.healthProbeEnabled).toBe(true);
+    expect(config.healthProbeQuorum).toBe("majority");
+    expect(config.defaultModel).toBe("glm-5");
+
+    // A null default_model column leaves the existing defaultModel unchanged
+    // (the "only override if non-null" stance).
+    updateGatewayConfig({ default_model: null });
+    refreshGatewaySettings(config, BASE_ENV);
+    expect(config.defaultModel).toBe("glm-5");
+  });
+
+  it("is a no-op when no gateway_config singleton row exists", () => {
+    openDatabase({ GATEWAY_DB_PATH: join(tempDir, "empty.db") });
+    runMigrations(getDatabase(), allMigrations);
+    // Note: no seedFromConfig, so no singleton row is ensured yet.
+
+    const config = baseConfig();
+    // Should not throw and should leave the reloadable fields untouched.
+    expect(() => refreshGatewaySettings(config, BASE_ENV)).not.toThrow();
+    expect(config.requestTimeoutMs).toBe(30000);
+    expect(config.maxRetries).toBe(0);
+  });
+});
+
+describe("circuit-breaker threshold reload: new entries only", () => {
+  beforeEach(() => {
+    closeDatabase();
+    tempDir = join(tmpdir(), `llm-gateway-cb-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    resetCircuitBreakers();
+  });
+
+  it("a new breaker uses the refreshed threshold; an existing breaker keeps its old settings", () => {
+    openDatabase({ GATEWAY_DB_PATH: join(tempDir, "cb.db") });
+    runMigrations(getDatabase(), allMigrations);
+    seedFromConfig({ ...baseConfig(), models: [] });
+
+    const config = applyDatabaseFallbackConfig(
+      baseConfig(),
+      { missingModels: false, missingModelChains: false },
+      BASE_ENV,
+    );
+    expect(config.circuitBreakerFailureThreshold).toBe(5);
+
+    const identityA: ModelIdentity = {
+      baseUrl: "https://a.example",
+      upstreamSurface: "chat-completions",
+      upstreamModel: "model-a",
+    };
+
+    // Create a breaker under the old threshold (5).
+    const oldBreaker = getCircuitBreaker(identityA, {
+      failureThreshold: config.circuitBreakerFailureThreshold,
+      cooldownMs: config.circuitBreakerCooldownMs,
+    });
+    expect(oldBreaker.state).toBe("closed");
+
+    // Lower the threshold via the DB and refresh the live config.
+    updateGatewayConfig({ circuit_breaker_failure_threshold: 3 });
+    refreshGatewaySettings(config, BASE_ENV);
+    expect(config.circuitBreakerFailureThreshold).toBe(3);
+
+    // A NEW model identity is seeded with the refreshed (lowered) threshold.
+    const identityB: ModelIdentity = {
+      baseUrl: "https://b.example",
+      upstreamSurface: "chat-completions",
+      upstreamModel: "model-b",
+    };
+    const newBreaker = getCircuitBreaker(identityB, {
+      failureThreshold: config.circuitBreakerFailureThreshold,
+      cooldownMs: config.circuitBreakerCooldownMs,
+    });
+
+    // Drive both breakers to 3 transient failures. The new breaker (threshold
+    // 3) opens; the old breaker (threshold 5) stays closed at 3.
+    const now = Date.now();
+    for (let i = 0; i < 3; i++) {
+      oldBreaker.recordFailure(503, now);
+      newBreaker.recordFailure(503, now);
+    }
+    expect(newBreaker.state).toBe("open");
+    expect(oldBreaker.state).toBe("closed");
+  });
+});
+
+describe("Admin PATCH /admin/database → runtime config refresh", () => {
+  beforeEach(() => {
+    closeDatabase();
+    tempDir = join(tmpdir(), `llm-gateway-patch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  });
+
+  it("GET /admin/database returns restart_required as an empty array (stable shape)", async () => {
+    const app = bootApp();
+    try {
+      const res = await app.inject({
+        method: "GET",
+        url: "/admin/database",
+        headers: ADMIN_HEADERS,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ restart_required: [] });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a reloadable-only write returns restart_required: [] and emits no restart-required log.warn", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      const res = await patchDatabase(app, { request_timeout_ms: 60000, max_retries: 4 });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ restart_required: [] });
+      // No restart-required warn was emitted for reloadable fields.
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("changing rate_limit_rpm emits a log.warn and includes it in restart_required", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      // The DB-sourced default rate_limit_rpm is 60; raise it to 120.
+      const res = await patchDatabase(app, { rate_limit_rpm: 120 });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.restart_required).toContain("rate_limit_rpm");
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("rate_limit_rpm changed but is not hot-reloadable"),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("changing max_body_size_kb and cors_origin each emit a warn and appear in restart_required", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      const res = await patchDatabase(app, {
+        max_body_size_kb: 2048,
+        cors_origin: "https://example.test",
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.restart_required).toEqual(
+        expect.arrayContaining(["max_body_size_kb", "cors_origin"]),
+      );
+      // One warn per changed restart-required field.
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a no-op write to a restart-required field does not appear in restart_required and emits no warn", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      // Read the live value, then write it back unchanged (a no-op): the field
+      // must NOT appear in restart_required and must NOT emit a log.warn.
+      const before = await app.inject({
+        method: "GET",
+        url: "/admin/database",
+        headers: ADMIN_HEADERS,
+      });
+      const liveRpm = (before.json() as { gateway_config: { rate_limit_rpm: number } }).gateway_config
+        .rate_limit_rpm;
+      const res = await patchDatabase(app, { rate_limit_rpm: liveRpm });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ restart_required: [] });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("changing a circuit-breaker threshold emits a log.info (new-entries-only) and NOT a restart_required entry", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      const infoSpy = vi.spyOn(app.log, "info").mockImplementation(() => undefined);
+      const res = await patchDatabase(app, { circuit_breaker_failure_threshold: 3 });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.restart_required).not.toContain("circuit_breaker_failure_threshold");
+      expect(body.restart_required).toEqual([]);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(infoSpy).toHaveBeenCalledWith(
+        expect.stringContaining("circuit_breaker_failure_threshold"),
+      );
+      expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining("new circuit-breaker entries only"));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a mixed reloadable + restart-required write reports only the restart-required subset", async () => {
+    const app = bootApp();
+    try {
+      const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
+      const res = await patchDatabase(app, {
+        request_timeout_ms: 90000,
+        cors_origin: "https://mixed.test",
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.restart_required).toEqual(["cors_origin"]);
+      // Exactly one warn — for cors_origin, not request_timeout_ms.
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("cors_origin"));
+    } finally {
+      await app.close();
+    }
   });
 });

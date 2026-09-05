@@ -38,7 +38,7 @@ import {
   parseInputModalities,
   parseOutputModalities,
 } from "../config.js";
-import { refreshRuntimeModels } from "../runtime-config.js";
+import { refreshRuntimeModels, refreshGatewaySettings } from "../runtime-config.js";
 import { getDatabase } from "../db/index.js";
 
 // ---------------------------------------------------------------------------
@@ -131,6 +131,12 @@ interface AdminDatabaseInfo {
   gateway_config: GatewayConfigInfo;
   model_count: number;
   chain_count: number;
+  /**
+   * Restart-required fields changed by this write. Always present: `[]` on
+   * GET (no write occurred) and on a PATCH that changed no restart-required
+   * fields. Stable across GET/PATCH so consumers can rely on the shape.
+   */
+  restart_required: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +225,13 @@ const patchGatewayConfigSchema = z.object({
       exclude: z.array(z.string()).optional(),
     })
     .optional(),
+  // Resilience / health columns (added by resilience-hardening). These are
+  // PATCHable so operators can tune them at runtime; their reload-vs-restart
+  // classification is handled by refreshGatewaySettings / restart_required.
+  circuit_breaker_failure_threshold: z.number().int().positive().optional(),
+  circuit_breaker_cooldown_ms: z.number().int().positive().optional(),
+  rate_limit_map_max_entries: z.number().int().positive().optional(),
+  health_probe_quorum: z.enum(["all", "majority"]).optional(),
 });
 
 /** Format a Zod error into a single human-readable string (parity with admin-workspaces). */
@@ -254,6 +267,109 @@ function parseBody<T>(
 // ---------------------------------------------------------------------------
 
 const START_TIME = Math.floor(Date.now() / 1000);
+
+/**
+ * `gateway_config` DB columns that are NOT hot-reloadable: their value is bound
+ * into a Fastify hook closure, a constructor option, or a plugin/store instance
+ * at `createApp` setup time and is not re-read per-request. A write that changes
+ * one of these persists (it takes effect on the next restart) but does not alter
+ * the live runtime — the handler surfaces such changes via `log.warn` and the
+ * `restart_required` response array. Matches the `gateway-config-reload` spec's
+ * restart-required classification (Decision 3).
+ */
+const RESTART_REQUIRED_FIELDS: ReadonlySet<string> = new Set([
+  "max_body_size_kb",
+  "cors_origin",
+  "gateway_auth_token_env",
+  "rate_limit_rpm",
+  "rate_limit_map_max_entries",
+  "copilot_proxy_enabled",
+  "copilot_proxy_require_token_auth",
+  "copilot_proxy_token_ttl_seconds",
+  "copilot_proxy_heartbeat_interval_ms",
+  "copilot_proxy_heartbeat_timeout_ms",
+  "copilot_proxy_max_inflight_per_connection",
+  "copilot_proxy_allowed_prefixes",
+  "workspace_enabled",
+  "copilot_import_enabled",
+  "copilot_import_model_filter",
+]);
+
+/**
+ * Circuit-breaker threshold/cooldown columns. These ARE reloadable (new breaker
+ * entries use the refreshed value), so they never appear in `restart_required`;
+ * the handler emits a separate `log.info` describing the new-entries-only
+ * contract when either changes (Decision 7).
+ */
+const CIRCUIT_BREAKER_RELOADABLE_FIELDS: ReadonlySet<string> = new Set([
+  "circuit_breaker_failure_threshold",
+  "circuit_breaker_cooldown_ms",
+]);
+
+/**
+ * Compare a freshly-written `partial` value (DB-stored form) against the live
+ * in-memory config value (also normalized to DB-stored form by
+ * {@link liveRestartRequiredValue}). Primitives use strict equality; objects
+ * and arrays fall back to JSON serialization so a normalised `cors_origin` /
+ * `copilot_proxy_allowed_prefixes` string compares correctly against its
+ * serialised counterpart.
+ */
+function valuesDiffer(written: unknown, live: unknown): boolean {
+  if (typeof written === "object" && written !== null) {
+    return JSON.stringify(written) !== JSON.stringify(live);
+  }
+  return written !== live;
+}
+
+/**
+ * The live in-memory config value for a restart-required field, normalized to a
+ * form comparable with the DB-stored `partial` value. Returns `undefined` when
+ * the field has no directly-comparable live config representation (the caller
+ * treats that as "changed" — a restart-required field with no live mirror is, by
+ * definition, not live).
+ *
+ * The diff is against the in-memory `config.<field>` (what the running gateway
+ * is actually using), not the pre-UPDATE DB row — for restart-required fields
+ * the in-memory value equals the bootstrap value until a restart (Q3).
+ */
+function liveRestartRequiredValue(field: string, config: AppConfig): unknown {
+  switch (field) {
+    case "max_body_size_kb":
+      return config.maxBodySizeKb;
+    case "cors_origin":
+      // config stores a string | string[] | undefined; the DB stores a
+      // serialised JSON string / raw string. Compare the serialised forms.
+      return serialiseCorsOrigin(config.corsOrigin);
+    case "gateway_auth_token_env":
+      return config.gatewayAuthTokenEnv ?? null;
+    case "rate_limit_rpm":
+      return config.rateLimitRpm;
+    case "rate_limit_map_max_entries":
+      return config.rateLimitMapMaxEntries;
+    case "copilot_proxy_enabled":
+      return boolToInt(config.copilotProxy?.enabled ?? false);
+    case "copilot_proxy_require_token_auth":
+      return boolToInt(config.copilotProxy?.requireTokenAuth ?? false);
+    case "copilot_proxy_token_ttl_seconds":
+      return config.copilotProxy?.tokenTtlSeconds;
+    case "copilot_proxy_heartbeat_interval_ms":
+      return config.copilotProxy?.heartbeatIntervalMs;
+    case "copilot_proxy_heartbeat_timeout_ms":
+      return config.copilotProxy?.heartbeatTimeoutMs;
+    case "copilot_proxy_max_inflight_per_connection":
+      return config.copilotProxy?.maxInflightPerConnection;
+    case "copilot_proxy_allowed_prefixes":
+      return serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? []);
+    case "workspace_enabled":
+      return boolToInt(config.workspace.enabled);
+    case "copilot_import_enabled":
+      return boolToInt(config.copilotImport?.enabled ?? false);
+    case "copilot_import_model_filter":
+      return serialiseModelFilter(config.copilotImport?.modelFilter ?? {});
+    default:
+      return undefined;
+  }
+}
 
 function modelRowToSummary(row: ModelRow): AdminModelSummary {
   return {
@@ -456,13 +572,21 @@ interface AdminRoutesOptions {
 
 export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, options) => {
   /**
-   * Rebuild the shared config's models/chains from the current DB state. Called
-   * after every successful model or chain write. Synchronous (no await between
-   * the write and the refresh within a handler), so the in-place array
-   * replacement is atomic from JS's single-threaded perspective.
+   * Rebuild the shared config's models/chains and re-read the reloadable
+   * gateway fields from the current DB state. Called after every successful
+   * model, chain, or gateway-config write. Synchronous (no await between the
+   * write and the refresh within a handler), so the in-place array replacement
+   * is atomic from JS's single-threaded perspective.
+   *
+   * `refreshRuntimeModels` runs BEFORE `refreshGatewaySettings` so the
+   * model-derived `config.upstreamBaseUrl` is current before the scalar
+   * `default_model` is written (Q2). Both reads are idempotent — a model write
+   * re-reading `gateway_config` and a config write rebuilding the model/chain
+   * arrays are no-ops in effect (Decision 6).
    */
   const refresh = (): void => {
     refreshRuntimeModels(options.config, process.env);
+    refreshGatewaySettings(options.config, process.env);
   };
 
   // =======================================================================
@@ -979,6 +1103,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       gateway_config: buildGatewayConfigInfo(gatewayConfig),
       model_count: models.length,
       chain_count: chains.length,
+      // GET never mutates state; restart_required is always [] so the response
+      // shape matches PATCH (Q4: stable shape across GET/PATCH).
+      restart_required: [],
     };
 
     return reply.send(info);
@@ -1057,6 +1184,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     if (body.copilot_import_model_filter !== undefined) {
       partial.copilot_import_model_filter = serialiseModelFilter(body.copilot_import_model_filter);
     }
+    if (body.circuit_breaker_failure_threshold !== undefined) {
+      partial.circuit_breaker_failure_threshold = body.circuit_breaker_failure_threshold;
+    }
+    if (body.circuit_breaker_cooldown_ms !== undefined) {
+      partial.circuit_breaker_cooldown_ms = body.circuit_breaker_cooldown_ms;
+    }
+    if (body.rate_limit_map_max_entries !== undefined) {
+      partial.rate_limit_map_max_entries = body.rate_limit_map_max_entries;
+    }
+    if (body.health_probe_quorum !== undefined) {
+      partial.health_probe_quorum = body.health_probe_quorum;
+    }
 
     if (Object.keys(partial).length === 0) {
       return reply.code(400).send({
@@ -1067,7 +1206,48 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
+    // Diff restart-required fields BEFORE the write so the comparison is against
+    // the live in-memory config value as it was immediately before the PATCH
+    // (Q3). A no-op write (same value the running gateway already uses) does
+    // NOT appear in restart_required and does NOT emit a log.warn.
+    const restartRequired: string[] = [];
+    for (const field of RESTART_REQUIRED_FIELDS) {
+      if (!(field in partial)) continue;
+      const live = liveRestartRequiredValue(field, options.config);
+      const written = partial[field as keyof Omit<GatewayConfigRow, "id">];
+      if (live === undefined || valuesDiffer(written, live)) {
+        restartRequired.push(field);
+      }
+    }
+
+    // Circuit-breaker threshold/cooldown changes are reloadable (new entries
+    // pick up the refreshed value), so they never appear in restart_required.
+    // Surface the new-entries-only contract via a single log.info per changed
+    // field (Decision 7, Q5).
+    const circuitBreakerChanged: string[] = [];
+    for (const field of CIRCUIT_BREAKER_RELOADABLE_FIELDS) {
+      if (field in partial) {
+        circuitBreakerChanged.push(field);
+      }
+    }
+
     updateGatewayConfig(partial);
+
+    // Reflect the write in the live runtime config for the reloadable subset
+    // (models first, then gateway settings) before constructing the response.
+    refresh();
+
+    for (const field of restartRequired) {
+      app.log.warn(
+        `${field} changed but is not hot-reloadable; restart required for it to take effect`,
+      );
+    }
+
+    for (const field of circuitBreakerChanged) {
+      app.log.info(
+        `${field} changed; applies to new circuit-breaker entries only; existing open breakers keep their previous threshold until they recover or the process restarts`,
+      );
+    }
 
     const updated = getGatewayConfig()!;
     const info: AdminDatabaseInfo = {
@@ -1075,6 +1255,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       gateway_config: buildGatewayConfigInfo(updated),
       model_count: getAllModels().length,
       chain_count: getAllChains().length,
+      restart_required: restartRequired,
     };
 
     return reply.send(info);
