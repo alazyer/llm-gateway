@@ -14,6 +14,7 @@ import {
 import { AiChatRouteError } from "../errors.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
+import { createIpRateLimiter } from "../rate-limit.js";
 import { setSseHeaders } from "../shared.js";
 import {
   filterActiveModels,
@@ -82,8 +83,6 @@ const LOCALIZED_MESSAGES = {
   UNAUTHORIZED: "Authentication is required to use Web AI Chat.",
   FORBIDDEN: "You do not have access to this chat session.",
 } as const;
-
-const userRateWindows = new Map<string, number[]>();
 
 const sendMessageBodySchema = z.object({
   sessionId: z.string().uuid().optional(),
@@ -244,27 +243,6 @@ function decodeMessageCursor(raw?: string): AiChatMessageCursor | undefined {
     throw new AiChatRouteError(400, "VALIDATION_ERROR", "Invalid message cursor.");
   }
   return { createdAt: parsed.createdAt, id: parsed.id };
-}
-
-function enforceRateLimit(userId: string): { limited: boolean; retryAfterSeconds?: number } {
-  const now = nowMillis();
-  const windowStart = now - RATE_LIMIT_WINDOW_MS;
-  const existing = userRateWindows.get(userId) ?? [];
-  const active = existing.filter((value) => value >= windowStart);
-
-  if (active.length >= RATE_LIMIT_MAX_REQUESTS) {
-    const oldest = active[0]!;
-    const retryAfterMs = Math.max(0, RATE_LIMIT_WINDOW_MS - (now - oldest));
-    userRateWindows.set(userId, active);
-    return {
-      limited: true,
-      retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
-    };
-  }
-
-  active.push(now);
-  userRateWindows.set(userId, active);
-  return { limited: false };
 }
 
 function isTransientUpstreamStatus(statusCode: number): boolean {
@@ -829,6 +807,19 @@ function ensureModelRuntimeReady(
 export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app, options) => {
   const clientCache = new Map<string, ChatCompletionsTransport>();
 
+  // Shared bounded rate limiter, scoped to the ai-chat plugin closure — a
+  // distinct instance from the gateway per-token limiter (different key, budget,
+  // and auth model; the two share the implementation, not the instance). Keyed on
+  // the `x-user-id` session identity (NOT the auth-token hash). The `check()`
+  // semantics match the legacy `enforceRateLimit` exactly (same window filter,
+  // same Retry-After derivation); the `maxEntries` eviction is additive (only
+  // triggers on overflow, so in-bounds traffic is unchanged).
+  const rateLimiter = createIpRateLimiter({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    maxRequests: RATE_LIMIT_MAX_REQUESTS,
+    maxEntries: options.config.rateLimitMapMaxEntries,
+  });
+
   const getClient = (model: GatewayModelConfig): ChatCompletionsTransport => {
     ensureModelRuntimeReady(model);
     if (options.client) {
@@ -895,7 +886,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
-    const { limited, retryAfterSeconds } = enforceRateLimit(userId);
+    const { limited, retryAfterSeconds } = rateLimiter.check(userId, nowMillis());
     if (limited) {
       writeAuditEvent(request, {
         actor: userId,
