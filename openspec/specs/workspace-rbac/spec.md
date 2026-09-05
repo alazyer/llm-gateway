@@ -25,6 +25,7 @@ treated as ineligible to serve requests.
 #### Scenario: Workspace is created and retrieved
 - **WHEN** a workspace is created via `createWorkspace({ name, displayName, ownerId, tags? })`
 - **THEN** storage SHALL return a `Workspace` with status `active`, generated id, and ISO timestamps
+- **AND** SHALL automatically add the owner as a member with the `owner` role and create a default model config (empty `allowedModels`, empty `aliases`)
 - **AND** `getWorkspace(id)` SHALL return that workspace
 
 #### Scenario: Non-active workspace is rejected on the request path
@@ -62,7 +63,7 @@ listable and revocable by id.
 
 #### Scenario: Expired token is invalid
 - **WHEN** a token's `expiresAt` is set and in the past
-- **THEN** `validateToken` SHALL treat the token as invalid
+- **THEN** `validateToken` SHALL treat the token as invalid and SHALL remove the expired token record from storage
 
 ### Requirement: Token scopes SHALL form a hierarchy and SHALL satisfy required scopes
 
@@ -173,7 +174,7 @@ with Zod schemas.
 
 #### Scenario: Admin list workspaces
 - **WHEN** an authenticated `GET /admin/workspaces?status=active&limit=10` is sent
-- **THEN** the route SHALL return a JSON array of matching workspaces
+- **THEN** the route SHALL return a JSON object with a `data` field containing an array of matching workspaces
 
 #### Scenario: Admin creates a workspace token
 - **WHEN** an authenticated `POST /admin/workspaces/:id/tokens` with `{ name, scopes, expiresAt? }` is sent

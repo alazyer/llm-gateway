@@ -55,7 +55,7 @@ strategy interface (`parse`, `format`, `translatorsFor`), `ParsedRequest`,
 (`hasAnthropicVersionHeader`, `getStatusFilter`, `hasUsableInput`,
 `hasUsableInputItemContent`, `hasUsableMessageContent`, `isResponseInput`,
 `isResponseInputItem`, `isResponseMessageItem`, `isResponsesTool`,
-`isResponseContentPart`, `isResponseRole`, `isResponseInputItem`),
+`isResponseContentPart`, `isResponseRole`),
 plus `buildTranslationOptions`, `wrapFieldErrors`, and `formatZodError`. It
 SHALL export the parsed-request types (`ParsedResponseRequest`,
 `ParsedAnthropicMessagesRequest`, `ParsedChatCompletionsRequest`).
