@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { Buffer } from "node:buffer";
 
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AppConfig, GatewayModelConfig } from "../config.js";
 import {
@@ -19,6 +19,7 @@ import {
   filterActiveModels,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
 } from "./model-resolution.js";
+import { sendRouteError } from "./error-senders.js";
 
 import {
   archiveAiChatSession,
@@ -762,7 +763,14 @@ function ensureOwnedSession(sessionId: string, userId: string): void {
   }
 }
 
-function toErrorPayload(error: AiChatRouteError, requestId: string): Record<string, unknown> {
+/**
+ * Build the SSE `error` event payload for the streaming terminal-error path.
+ * Byte-identical to the legacy `toErrorPayload` mapping (the JSON HTTP-error
+ * body's inner `error` object minus `retryAfterSeconds`, which the SSE event
+ * never carried). The unified `sendRouteError` is for the JSON HTTP-error path
+ * only; this keeps the stream `error` event payload unchanged.
+ */
+function toSseErrorPayload(error: AiChatRouteError, requestId: string): Record<string, unknown> {
   return {
     code: error.code,
     message: error.message,
@@ -807,12 +815,6 @@ function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): vo
     },
     "Web AI Chat audit event.",
   );
-}
-
-function sendRouteError(reply: FastifyReply, error: AiChatRouteError, requestId: string): FastifyReply {
-  return reply.code(error.statusCode).send({
-    error: toErrorPayload(error, requestId),
-  });
 }
 
 function ensureModelRuntimeReady(
@@ -875,7 +877,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const bodyResult = sendMessageBodySchema.safeParse(request.body);
@@ -890,7 +892,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const { limited, retryAfterSeconds } = enforceRateLimit(userId);
@@ -904,17 +906,23 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: "RATE_LIMITED",
       });
-      return reply.code(429).send({
-        error: {
-          code: "RATE_LIMITED",
-          message: localizedMessage("RATE_LIMITED"),
+      // Route the 429 through the unified sender: the AiChatRouteError carries
+      // retryAfterSeconds, and the "ai-chat" builder includes it ONLY when
+      // present — so the 429 body stays byte-identical to the legacy inline
+      // send (RATE_LIMITED + retryAfterSeconds), while non-429 bodies gain no
+      // extra key.
+      const rateLimitError = new AiChatRouteError(
+        429,
+        "RATE_LIMITED",
+        localizedMessage("RATE_LIMITED"),
+        {
           retryable: true,
-          requestId,
           retryCount: 0,
           errorClass: "RATE_LIMITED",
-          retryAfterSeconds,
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         },
-      });
+      );
+      return sendRouteError(reply, rateLimitError, request.log, "ai-chat", requestId);
     }
 
     const parsed = bodyResult.data;
@@ -932,7 +940,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     let routedModel: ReturnType<typeof resolveModel>;
@@ -949,7 +957,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: error.retryCount,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -975,7 +983,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     if (!existingSession) {
@@ -1047,7 +1055,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
             latencyMs: nowMillis() - requestStartedAt,
             streamInterrupted: false,
           });
-          return sendRouteError(reply, error, requestId);
+          return sendRouteError(reply, error, request.log, "ai-chat", requestId);
         }
         throw error;
       }
@@ -1103,7 +1111,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           latencyMs: nowMillis() - requestStartedAt,
           streamInterrupted: false,
         });
-        return sendRouteError(reply, terminalError, requestId);
+        return sendRouteError(reply, terminalError, request.log, "ai-chat", requestId);
       }
 
       const upstreamBody = JSON.parse(upstream.body) as Record<string, unknown>;
@@ -1298,7 +1306,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           charsSinceHeartbeat = 0;
         }
       }
-      frames.push(sseEvent("error", toErrorPayload(streamResult.error, terminalRequestId)));
+      frames.push(sseEvent("error", toSseErrorPayload(streamResult.error, terminalRequestId)));
       return reply.send(Readable.from(frames));
     }
 
@@ -1377,12 +1385,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), request.log, "ai-chat", requestId);
     }
 
     const queryResult = sessionListQuerySchema.safeParse(request.query);
     if (!queryResult.success) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), request.log, "ai-chat", requestId);
     }
 
     const limit = queryResult.data.limit;
@@ -1391,7 +1399,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       cursor = decodeSessionCursor(queryResult.data.cursor);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -1448,12 +1456,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
 
@@ -1479,7 +1487,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     try {
@@ -1495,7 +1503,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -1544,7 +1552,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: wrapped.errorClass,
       });
-      return sendRouteError(reply, wrapped, requestId);
+      return sendRouteError(reply, wrapped, request.log, "ai-chat", requestId);
     }
 
     // Record an audit event per applied mutation. Archive+rename in one
@@ -1600,12 +1608,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
     try {
@@ -1621,7 +1629,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -1659,12 +1667,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
     try {
@@ -1680,7 +1688,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -1707,7 +1715,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: wrapped.errorClass,
       });
-      return sendRouteError(reply, wrapped, requestId);
+      return sendRouteError(reply, wrapped, request.log, "ai-chat", requestId);
     }
 
     writeAuditEvent(request, {
@@ -1730,25 +1738,25 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     try {
       ensureOwnedSession(params.sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
 
     const queryResult = paginationQuerySchema.safeParse(request.query);
     if (!queryResult.success) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), request.log, "ai-chat", requestId);
     }
 
     const limit = queryResult.data.limit;
@@ -1757,7 +1765,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       cursor = decodeMessageCursor(queryResult.data.cursor);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
