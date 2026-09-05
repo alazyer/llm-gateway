@@ -11,7 +11,7 @@ import {
   type ChatCompletionsTransport,
   type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
-import { AiChatRouteError } from "../errors.js";
+import { AiChatRouteError, UpstreamCircuitOpenError } from "../errors.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 import { createIpRateLimiter } from "../rate-limit.js";
@@ -579,19 +579,34 @@ function decodeMessageContent(content: string): { text: string; attachments: AiC
   };
 }
 
-async function callChatCompletionsWithRetry(
-  request: FastifyRequest,
+/**
+ * Perform the upstream chat-completions call, delegating retry to the SDK
+ * `maxRetries` budget plus the client's circuit breaker (Decision 4). Replaces
+ * the retired hand-rolled `callChatCompletionsWithRetry` loop.
+ *
+ * `retryCount` is NOT observable on the thrown SDK error anywhere in the
+ * transport stack (`APIError` has no retry-count field; the error mapper drops
+ * it; `UpstreamHttpError` carries only statusCode/statusText/body). So it is
+ * derived deterministically: the SDK retries transient HTTP statuses
+ * (408/409/429/>=500) and connection errors; a terminal failure reaching this
+ * catch means the SDK exhausted that budget, so a transient terminal failure
+ * carries `retryCount = AI_CHAT_MAX_RETRIES`, and a non-retried failure
+ * (non-transient 4xx) carries `retryCount = 0`. Circuit-open short-circuits
+ * BEFORE any SDK call, so it carries `retryCount = 0`.
+ *
+ * HTTP-error failures are RETURNED (statusCode >= 400) so the route's existing
+ * `parseUpstreamError` / stream-payload handling builds the terminal envelope;
+ * network-connection failures are THROWN as `AiChatRouteError` (preserving the
+ * legacy `classifyNetworkFailure` taxonomy: APIConnectionError -> 503
+ * UPSTREAM_UNAVAILABLE).
+ */
+async function performUpstreamCall(
   payload: Record<string, unknown>,
   model: GatewayModelConfig,
   client: ChatCompletionsTransport,
   requestTimeoutMs: number,
   disconnectSignal?: AbortSignal,
 ): Promise<UpstreamCallResult> {
-  let lastStatusCode = 502;
-  let lastBody = "";
-  let lastHeaders: Record<string, unknown> = {};
-  let retryCount = 0;
-
   const upstreamRequest = {
     model: model.upstreamModel,
     messages: payload.messages as ChatCompletionRequest["messages"],
@@ -599,125 +614,85 @@ async function callChatCompletionsWithRetry(
   } as ChatCompletionRequest;
   const isStream = payload.stream === true;
 
-  // Per-call options: the gateway timeout always applies; the disconnect
-  // signal is forwarded only when provided (so a buffered ai-chat call can
-  // abort the upstream fetch on client disconnect).
-  const perCallOptions: PerRequestOptions = { timeoutMs: requestTimeoutMs };
+  // Per-call options: the gateway timeout always applies; the surface-owned
+  // retry budget is AI_CHAT_MAX_RETRIES (NOT ctx.config.maxRetries — baseConfig
+  // sets maxRetries: 0 and the existing tests assert 3 attempts / retryCount 2,
+  // so the per-call override preserves the budget). The disconnect signal is
+  // forwarded only when provided (so a buffered ai-chat call can abort the
+  // upstream fetch on client disconnect).
+  const perCallOptions: PerRequestOptions = {
+    timeoutMs: requestTimeoutMs,
+    maxRetries: AI_CHAT_MAX_RETRIES,
+  };
   if (disconnectSignal) {
     perCallOptions.signal = disconnectSignal;
   }
 
-  for (let attempt = 0; attempt <= AI_CHAT_MAX_RETRIES; attempt += 1) {
-    try {
-      if (isStream) {
-        const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
-        const body = await drainSseStream(stream);
-        lastStatusCode = 200;
-        lastBody = body;
-        lastHeaders = {};
-        return {
-          statusCode: 200,
-          body,
-          headers: lastHeaders,
-          retryCount,
-          errorClass: null,
-        };
-      }
-
-      const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
-      const body = JSON.stringify(response);
-      lastStatusCode = 200;
-      lastBody = body;
-      lastHeaders = {};
-      return {
-        statusCode: 200,
-        body,
-        headers: lastHeaders,
-        retryCount,
-        errorClass: null,
-      };
-    } catch (error) {
-      // ChatCompletionsClient surfaces non-2xx upstream responses as
-      // UpstreamHttpError (carrying statusCode/body) and network/TLS failures
-      // as a plain Error. The OpenAI SDK wraps connection failures
-      // (timeouts, DNS, TLS) as APIConnectionError/APIConnectionTimeoutError,
-      // which the client then surfaces as UpstreamHttpError with a synthetic
-      // 502 status and the SDK error name in `statusText` — detect those and
-      // route them through classifyNetworkFailure so timeouts map to 408 and
-      // other network failures to 503, preserving the route's error taxonomy.
-      const isConnectionFailure = error instanceof UpstreamHttpError
-        && (error.statusText === "APIConnectionError"
-          || error.statusText === "APIConnectionTimeoutError");
-      if (error instanceof UpstreamHttpError && !isConnectionFailure) {
-        lastStatusCode = error.statusCode;
-        lastBody = error.body;
-        lastHeaders = {};
-        const upstreamError = parseUpstreamError(error.statusCode, error.body);
-        if (!isTransientUpstreamStatus(error.statusCode) || attempt === AI_CHAT_MAX_RETRIES) {
-          return {
-            statusCode: error.statusCode,
-            body: error.body,
-            headers: lastHeaders,
-            retryCount,
-            errorClass: upstreamError.errorClass,
-          };
-        }
-        retryCount += 1;
-        request.log.info(
-          {
-            event: "ai_chat_retry",
-            attempt: attempt + 1,
-            maxRetries: AI_CHAT_MAX_RETRIES,
-            statusCode: error.statusCode,
-            retryCount,
-            errorClass: upstreamError.errorClass,
-          },
-          "Retrying transient upstream failure for Web AI Chat.",
-        );
-        continue;
-      }
-
-      const cause = isConnectionFailure
-        ? new Error(error.body || error.statusText)
-        : error;
-      if (isConnectionFailure && error.statusText === "APIConnectionTimeoutError") {
-        Object.defineProperty(cause, "name", { value: "AbortError" });
-      }
-      const classifiedError = classifyNetworkFailure(cause);
-      if (attempt === AI_CHAT_MAX_RETRIES) {
-        throw new AiChatRouteError(
-          classifiedError.statusCode,
-          classifiedError.code,
-          classifiedError.message,
-          {
-            retryable: true,
-            retryCount,
-            errorClass: classifiedError.code,
-          },
-        );
-      }
-      retryCount += 1;
-      request.log.info(
-        {
-          event: "ai_chat_retry",
-          attempt: attempt + 1,
-          maxRetries: AI_CHAT_MAX_RETRIES,
-          error: error instanceof Error ? error.message : "unknown",
-          retryCount,
-          errorClass: classifiedError.code,
-        },
-        "Retrying transient upstream network failure for Web AI Chat.",
-      );
+  try {
+    if (isStream) {
+      const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
+      const body = await drainSseStream(stream);
+      return { statusCode: 200, body, headers: {}, retryCount: 0, errorClass: null };
     }
-  }
+    const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
+    return { statusCode: 200, body: JSON.stringify(response), headers: {}, retryCount: 0, errorClass: null };
+  } catch (error) {
+    // Circuit-open: the per-model breaker short-circuited BEFORE any SDK call
+    // (no retry budget consumed). Map into the legacy envelope as
+    // upstream-unavailable 503, routed through the unified sender.
+    if (error instanceof UpstreamCircuitOpenError) {
+      throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", error.message, {
+        retryable: true,
+        retryCount: 0,
+        errorClass: "UPSTREAM_UNAVAILABLE",
+      });
+    }
 
-  return {
-    statusCode: lastStatusCode,
-    body: lastBody,
-    headers: lastHeaders,
-    retryCount,
-    errorClass: "UPSTREAM_UNAVAILABLE",
-  };
+    // The SDK surfaces non-2xx upstream responses AND mapped connection/timeout
+    // failures as `UpstreamHttpError` (carrying statusCode/body/statusText). A
+    // genuine connection failure carries statusText "APIConnectionError" — route
+    // it through `classifyNetworkFailure` so it surfaces as 503
+    // UPSTREAM_UNAVAILABLE (preserving the legacy taxonomy), thrown as an
+    // AiChatRouteError like the retired loop did.
+    if (error instanceof UpstreamHttpError) {
+      const isConnectionFailure = error.statusText === "APIConnectionError"
+        || error.statusText === "APIConnectionTimeoutError";
+      // The SDK exhausted its retries on a transient failure (transient HTTP
+      // status or a connection error, which surfaces as a transient 502). A
+      // terminal transient failure therefore carries retryCount = AI_CHAT_MAX_RETRIES;
+      // a non-retried non-transient 4xx carries 0.
+      const retryCount = isTransientUpstreamStatus(error.statusCode) ? AI_CHAT_MAX_RETRIES : 0;
+
+      if (isConnectionFailure) {
+        const classified = classifyNetworkFailure(new Error(error.body || error.statusText));
+        throw new AiChatRouteError(classified.statusCode, classified.code, classified.message, {
+          retryable: true,
+          retryCount,
+          errorClass: classified.code,
+        });
+      }
+
+      // HTTP error: return the status/body so the route's existing
+      // `parseUpstreamError` handling builds the terminal envelope (the same
+      // path the retired loop's return fed).
+      return {
+        statusCode: error.statusCode,
+        body: error.body,
+        headers: {},
+        retryCount,
+        errorClass: parseUpstreamError(error.statusCode, error.body).errorClass,
+      };
+    }
+
+    // A plain Error (not mapped by the transport) is an unexpected connection
+    // failure — classify it and throw, preserving the legacy taxonomy.
+    const classified = classifyNetworkFailure(error);
+    throw new AiChatRouteError(classified.statusCode, classified.code, classified.message, {
+      retryable: true,
+      retryCount: AI_CHAT_MAX_RETRIES,
+      errorClass: classified.code,
+    });
+  }
 }
 
 /**
@@ -1043,7 +1018,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         // tokens until the provider itself closes).
         const disconnectController = new AbortController();
         request.raw.once("close", () => disconnectController.abort());
-        upstream = await callChatCompletionsWithRetry(request, {
+        upstream = await performUpstreamCall({
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
         }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
@@ -1196,7 +1171,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     try {
       const disconnectController = new AbortController();
       request.raw.once("close", () => disconnectController.abort());
-      upstream = await callChatCompletionsWithRetry(request, {
+      upstream = await performUpstreamCall({
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
       }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
