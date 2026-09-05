@@ -11,6 +11,7 @@ import {
   type ChatCompletionsTransport,
   type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
+import { AiChatRouteError } from "../errors.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 import { setSseHeaders } from "../shared.js";
@@ -151,39 +152,6 @@ const updateSessionBodySchema = z
   .refine((value) => value.title !== undefined || value.archived !== undefined, {
     message: "At least one of `title` or `archived` must be provided.",
   });
-
-class AiChatRouteError extends Error {
-  public readonly statusCode: number;
-  public readonly code: string;
-  public readonly retryable: boolean;
-  public readonly retryCount: number;
-  public readonly errorClass: string;
-
-  public constructor(
-    statusCode: number,
-    code: string,
-    message: string,
-    options: boolean | {
-      retryable?: boolean;
-      retryCount?: number;
-      errorClass?: string;
-    } = false,
-  ) {
-    super(message);
-    this.name = "AiChatRouteError";
-    this.statusCode = statusCode;
-    this.code = code;
-    if (typeof options === "boolean") {
-      this.retryable = options;
-      this.retryCount = 0;
-      this.errorClass = code;
-      return;
-    }
-    this.retryable = options.retryable ?? false;
-    this.retryCount = options.retryCount ?? 0;
-    this.errorClass = options.errorClass ?? code;
-  }
-}
 
 interface UpstreamCallResult {
   statusCode: number;
