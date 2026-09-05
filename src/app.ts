@@ -19,7 +19,7 @@ import { collectMetrics, statusClassFromCode } from "./metrics/collector.js";
 import { responsesRoutes } from "./routes/responses.js";
 import { adminRoutes } from "./routes/admin.js";
 import { adminWorkspacesRoutes } from "./routes/admin-workspaces.js";
-import { InMemoryWorkspaceStorage } from "./workspace/storage.js";
+import { InMemoryWorkspaceStorage, DbWorkspaceStorage } from "./workspace/storage.js";
 import { registerWorkspaceContext } from "./workspace/context.js";
 import { registerWorkspaceAuth } from "./workspace/auth.js";
 import { registerUsageTracking } from "./workspace/usage.js";
@@ -205,7 +205,14 @@ export function createApp(options: CreateAppOptions) {
     maxTokens: copilotProxyConfig.maxTokens,
   });
   const copilotProxyRegistry = new CopilotProxyConnectionRegistry({ allowedPrefixes: copilotProxyConfig.allowedPrefixes });
-  const workspaceStorage = new InMemoryWorkspaceStorage();
+  // Select the workspace storage backend. DB-backed persistence is opt-in via
+  // `WORKSPACE_STORAGE_BACKEND=db`; the default is in-memory (current behavior).
+  // The seam is already gated by `config.workspace.enabled` at the registration
+  // sites below, so when workspace is disabled no storage is constructed.
+  const workspaceStorage =
+    config.workspace.enabled && config.workspace.storageBackend === "db"
+      ? new DbWorkspaceStorage()
+      : new InMemoryWorkspaceStorage();
   const app = Fastify({
     bodyLimit: config.maxBodySizeKb * 1024,
     genReqId: (req) => {

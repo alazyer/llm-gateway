@@ -82,6 +82,7 @@ const yamlGatewaySchema = z.object({
   metrics_auth_required: z.boolean().default(false),
   cors_origin: z.union([z.string(), z.array(z.string())]).optional(),
   workspace_enabled: z.boolean().default(false),
+  workspace_storage_backend: z.enum(["memory", "db"]).default("memory"),
   copilot_proxy_enabled: z.boolean().default(false),
   copilot_proxy_require_token_auth: z.boolean().default(true),
   copilot_proxy_token_ttl_seconds: z.coerce.number().int().positive().default(86400),
@@ -289,6 +290,8 @@ export interface GatewayModelConfig {
 
 export interface WorkspaceConfig {
   enabled: boolean;
+  /** Storage backend selection. Defaults to "memory" (current behavior); "db" opts into SQLite persistence. */
+  storageBackend?: "memory" | "db";
 }
 
 export interface AppConfig {
@@ -575,6 +578,7 @@ function loadYamlConfig(
     metricsAuthRequired: parsed.metrics_auth_required,
     workspace: {
       enabled: parsed.workspace_enabled,
+      storageBackend: parsed.workspace_storage_backend,
     },
     copilotProxy: {
       enabled: parsed.copilot_proxy_enabled,
@@ -656,7 +660,7 @@ export function loadConfigForRuntime(
     healthProbeEnabled: false,
     metricsEnabled: true,
     metricsAuthRequired: false,
-    workspace: { enabled: false },
+    workspace: { enabled: false, storageBackend: "memory" },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
     rateLimitRpm: 60,
     circuitBreakerFailureThreshold: 5,
