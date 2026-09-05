@@ -18,6 +18,7 @@ import { createIpRateLimiter } from "../rate-limit.js";
 import { setSseHeaders } from "../shared.js";
 import {
   filterActiveModels,
+  findConfiguredModel,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
 } from "./model-resolution.js";
 import { sendRouteError } from "./error-senders.js";
@@ -428,11 +429,24 @@ function resolveModel(
     ? clientModel
     : (sessionModel ?? clientModel ?? config.defaultModel ?? null);
 
-  const findActive = (name: string | null): GatewayModelConfig | undefined =>
-    name ? activeModels.find((model) => model.name === name) : undefined;
+  // Delegate the name→model lookup to the shared `findConfiguredModel`, then
+  // reject a matched-but-INACTIVE model as unroutable — preserving the legacy
+  // `activeModels.find(...)` active-set semantics (a matched inactive model MUST
+  // NOT be routed to). `findConfiguredModel` searches `config.models` (the
+  // unfiltered set); the active gate here is what keeps the lookup routable.
+  const findRoutable = (name: string | null): GatewayModelConfig | undefined => {
+    if (!name) {
+      return undefined;
+    }
+    const matched = findConfiguredModel(config, name);
+    if (!matched || matched.status === "inactive") {
+      return undefined;
+    }
+    return matched;
+  };
 
   if (desired) {
-    const matched = findActive(desired);
+    const matched = findRoutable(desired);
     if (!matched) {
       throw new AiChatRouteError(
         400,
@@ -445,7 +459,7 @@ function resolveModel(
 
   // No explicit model: default, else first active.
   const fallback = config.defaultModel
-    ? findActive(config.defaultModel) ?? activeModels[0]!
+    ? findRoutable(config.defaultModel) ?? activeModels[0]!
     : activeModels[0]!;
   return { model: fallback, stampedModel: fallback.name };
 }
