@@ -43,7 +43,7 @@ import {
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 30;
-const MAX_TRANSIENT_RETRIES = 2;
+const AI_CHAT_MAX_RETRIES = 2;
 const STREAM_HEARTBEAT_INTERVAL_CHARS = 1;
 const LEGACY_QUICK_VALIDATION_MESSAGES_PATH = "/api/ai-chat/quick-validation/messages";
 const AUTO_TITLE_MAX_LENGTH = 60;
@@ -607,7 +607,7 @@ async function callChatCompletionsWithRetry(
     perCallOptions.signal = disconnectSignal;
   }
 
-  for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+  for (let attempt = 0; attempt <= AI_CHAT_MAX_RETRIES; attempt += 1) {
     try {
       if (isStream) {
         const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
@@ -653,7 +653,7 @@ async function callChatCompletionsWithRetry(
         lastBody = error.body;
         lastHeaders = {};
         const upstreamError = parseUpstreamError(error.statusCode, error.body);
-        if (!isTransientUpstreamStatus(error.statusCode) || attempt === MAX_TRANSIENT_RETRIES) {
+        if (!isTransientUpstreamStatus(error.statusCode) || attempt === AI_CHAT_MAX_RETRIES) {
           return {
             statusCode: error.statusCode,
             body: error.body,
@@ -667,7 +667,7 @@ async function callChatCompletionsWithRetry(
           {
             event: "ai_chat_retry",
             attempt: attempt + 1,
-            maxRetries: MAX_TRANSIENT_RETRIES,
+            maxRetries: AI_CHAT_MAX_RETRIES,
             statusCode: error.statusCode,
             retryCount,
             errorClass: upstreamError.errorClass,
@@ -684,7 +684,7 @@ async function callChatCompletionsWithRetry(
         Object.defineProperty(cause, "name", { value: "AbortError" });
       }
       const classifiedError = classifyNetworkFailure(cause);
-      if (attempt === MAX_TRANSIENT_RETRIES) {
+      if (attempt === AI_CHAT_MAX_RETRIES) {
         throw new AiChatRouteError(
           classifiedError.statusCode,
           classifiedError.code,
@@ -701,7 +701,7 @@ async function callChatCompletionsWithRetry(
         {
           event: "ai_chat_retry",
           attempt: attempt + 1,
-          maxRetries: MAX_TRANSIENT_RETRIES,
+          maxRetries: AI_CHAT_MAX_RETRIES,
           error: error instanceof Error ? error.message : "unknown",
           retryCount,
           errorClass: classifiedError.code,
