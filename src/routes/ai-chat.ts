@@ -605,7 +605,7 @@ async function performUpstreamCall(
   model: GatewayModelConfig,
   client: ChatCompletionsTransport,
   requestTimeoutMs: number,
-  disconnectSignal?: AbortSignal,
+  request: FastifyRequest,
 ): Promise<UpstreamCallResult> {
   const upstreamRequest = {
     model: model.upstreamModel,
@@ -614,27 +614,62 @@ async function performUpstreamCall(
   } as ChatCompletionRequest;
   const isStream = payload.stream === true;
 
+  // Disconnect detection: abort the upstream fetch ONLY on a genuine mid-flight
+  // client disconnect, never on the spurious early `'close'`.
+  //
+  // In Fastify, `request.raw`'s `'close'` event fires as part of normal request
+  // lifecycle — once the request body is fully consumed, BEFORE the upstream
+  // stream is established. Registering the listener eagerly (before the `await`
+  // below) forwards that spurious early `'close'`, aborting the controller
+  // before the OpenAI SDK even makes its upstream call. The SDK then sees
+  // `signal.aborted === true` at call time and throws `APIUserAbortError`
+  // (mapped to a 502 → `UPSTREAM_UNAVAILABLE`) on EVERY request — the COM-434
+  // defect that previously broke the direct-model routes (see
+  // `createUpstreamDisconnectController` in `request-pipeline.ts` and the
+  // `e2e-streaming-regression` suite).
+  //
+  // Fix: defer `arm()` until AFTER the SDK call resolves (the upstream
+  // fetch/stream is established). A close that fired before that point is a
+  // normal body-consumed close and must NOT abort; only a close that fires
+  // while we are genuinely mid-flight aborts. This mirrors the deferred-`arm`
+  // pattern used by the direct-model branch and `executeChainStream`.
+  let armed = false;
+  const disconnectController = new AbortController();
+  const armDisconnect = (): void => {
+    if (armed) {
+      return;
+    }
+    armed = true;
+    request.raw.once("close", () => disconnectController.abort());
+  };
+
   // Per-call options: the gateway timeout always applies; the surface-owned
   // retry budget is AI_CHAT_MAX_RETRIES (NOT ctx.config.maxRetries — baseConfig
   // sets maxRetries: 0 and the existing tests assert 3 attempts / retryCount 2,
   // so the per-call override preserves the budget). The disconnect signal is
-  // forwarded only when provided (so a buffered ai-chat call can abort the
-  // upstream fetch on client disconnect).
+  // forwarded so a buffered ai-chat call can abort the upstream fetch on a
+  // genuine mid-flight client disconnect (armed after the SDK call resolves).
   const perCallOptions: PerRequestOptions = {
     timeoutMs: requestTimeoutMs,
     maxRetries: AI_CHAT_MAX_RETRIES,
+    signal: disconnectController.signal,
   };
-  if (disconnectSignal) {
-    perCallOptions.signal = disconnectSignal;
-  }
 
   try {
     if (isStream) {
       const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
+      // Arm only after the upstream stream is established — a `'close'` fired
+      // during the `await` above is the normal body-consumed close, not a
+      // disconnect, and must not abort the now-live upstream fetch.
+      armDisconnect();
       const body = await drainSseStream(stream);
       return { statusCode: 200, body, headers: {}, retryCount: 0, errorClass: null };
     }
     const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
+    // Non-stream: the response already resolved, so arming is a harmless no-op
+    // (a later close aborts an already-settled call). Kept for symmetry and so a
+    // future lazy/non-buffered non-stream path is covered.
+    armDisconnect();
     return { statusCode: 200, body: JSON.stringify(response), headers: {}, retryCount: 0, errorClass: null };
   } catch (error) {
     // Circuit-open: the per-model breaker short-circuited BEFORE any SDK call
@@ -1012,16 +1047,14 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const requestStartedAt = nowMillis();
       let upstream;
       try {
-        // Abort the upstream fetch if the client disconnects while the gateway
-        // is buffering the response (ai-chat drains the full stream before
-        // replying, so a disconnect here would otherwise waste provider
-        // tokens until the provider itself closes).
-        const disconnectController = new AbortController();
-        request.raw.once("close", () => disconnectController.abort());
+        // Disconnect detection is deferred inside `performUpstreamCall` (armed
+        // only after the upstream fetch resolves): a client disconnect while the
+        // gateway buffers the response aborts the upstream fetch, but the
+        // spurious early `'close'` from normal body consumption does not.
         upstream = await performUpstreamCall({
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
+        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
           writeAuditEvent(request, {
@@ -1169,12 +1202,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestStartedAt = nowMillis();
     let upstream;
     try {
-      const disconnectController = new AbortController();
-      request.raw.once("close", () => disconnectController.abort());
+      // See the non-stream branch above: disconnect detection is deferred
+      // inside `performUpstreamCall` so the normal body-consumed `'close'`
+      // does not abort the upstream stream before it is established.
       upstream = await performUpstreamCall({
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
+      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         upstream = {

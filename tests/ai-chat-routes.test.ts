@@ -1354,4 +1354,70 @@ describe("Web AI Chat session titles", () => {
       await app.close();
     }
   });
+
+  // Regression: COM-434-style premature client-disconnect abort on the WEB AI
+  // chat path. The direct-model routes (`/v1/messages`, `/v1/chat/completions`,
+  // `/v1/responses`) were fixed via the deferred `arm()` in
+  // `createUpstreamDisconnectController` (request-pipeline.ts), but the web AI
+  // chat route (`/api/ai-chat/messages`) still registered a
+  // `request.raw.once("close", ...)` listener EAGERLY before `await`ing the
+  // upstream call. In Fastify, `request.raw`'s `'close'` fires as part of normal
+  // request lifecycle once the body is consumed — BEFORE the upstream stream is
+  // established — so the AbortController aborted before the OpenAI SDK made its
+  // upstream call, and the SDK threw `APIUserAbortError` → 502
+  // `UPSTREAM_UNAVAILABLE` on EVERY streaming web-chat request (3ms latency, the
+  // "Model unavailable" symptom from the web UI).
+  //
+  // `app.inject` does NOT reproduce the real `request.raw` close timing, so this
+  // test starts the app on a real listening socket and issues a real HTTP
+  // streaming request — the only harness that reproduces the spurious early
+  // `'close'` (see the `e2e-streaming-regression` suite's header comment).
+  it("does NOT abort the upstream streaming call on the spurious body-consumed close (web chat regression)", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        createSseStream([
+          'data: {"id":"chatcmpl_disc","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}\n\n',
+          'data: {"id":"chatcmpl_disc","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+
+    const app = createApp({ config: baseConfig(), fetchFn: fetchMock as typeof fetch });
+    try {
+      await app.listen({ port: 0, host: "127.0.0.1" });
+      const address = app.server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Failed to bind web-chat regression listener.");
+      }
+      const base = `http://127.0.0.1:${address.port}`;
+
+      const response = await fetch(`${base}/api/ai-chat/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": GATEWAY_AUTH_TOKEN,
+          "x-user-id": "user-disc-regression",
+        },
+        body: JSON.stringify({
+          prompt: "hi",
+          stream: true,
+          clientMessageId: randomUUID(),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const text = await response.text();
+
+      // The defect surfaced as 502 "APIUserAbortError" / "UPSTREAM_UNAVAILABLE".
+      // A healthy streaming web-chat call must return 200 with real deltas.
+      expect(response.status, `got ${response.status}: ${text.slice(0, 200)}`).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(text, `no delta in stream: ${text.slice(0, 200)}`).toContain("event: delta");
+      expect(text, `unexpected failure marker: ${text.slice(0, 200)}`).not.toContain("UPSTREAM_UNAVAILABLE");
+      expect(text).not.toContain("APIUserAbortError");
+    } finally {
+      await app.close();
+    }
+  });
 });
