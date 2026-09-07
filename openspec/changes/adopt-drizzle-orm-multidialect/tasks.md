@@ -10,8 +10,8 @@
 
 ## 2. Connection and transaction layer
 
-- [ ] 2.1 Create `src/db/client.ts` with `openDatabase`/`getDatabase`/`closeDatabase` returning a `DrizzleDb` union (SQLite via better-sqlite3 + WAL + foreign_keys, cached by path; Postgres via `pg.Pool` from `DATABASE_URL`; `closeDatabase` async); verify `pnpm typecheck`
-- [ ] 2.2 Create `src/db/transactions.ts` with async `runInTransaction<T>` wrapping `getDatabase().transaction`; verify `pnpm typecheck`
+- [x] 2.1 Create `src/db/client.ts` with `openDatabase`/`getDatabase`/`closeDatabase` returning a `DrizzleDb` union (SQLite via better-sqlite3 + WAL + foreign_keys, cached by path; Postgres via `pg.Pool` from `DATABASE_URL`; `closeDatabase` async); verify `pnpm typecheck`
+- [x] 2.2 Create `src/db/transactions.ts` with async `runInTransaction<T>` wrapping `getDatabase().transaction`; verify `pnpm typecheck`
 
 ## 3. Async migration runner and Postgres baseline
 
