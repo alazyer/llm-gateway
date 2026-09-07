@@ -1,0 +1,67 @@
+# Tasks
+
+## 1. Dependencies and schema definitions
+
+- [ ] 1.1 Add `drizzle-orm`, `better-sqlite3`, `pg`, `@types/pg` to dependencies and `drizzle-kit`, `@types/better-sqlite3` to devDependencies in `package.json`; verify `pnpm install` succeeds
+- [ ] 1.2 Create `src/db/dialect.ts` with `getDialect(env)` reading `DB_DIALECT` (default `sqlite`), validating `sqlite|postgres`; verify `pnpm typecheck`
+- [ ] 1.3 Create `src/db/schema/sqlite-tables.ts` defining all 12 tables via `drizzle-orm/sqlite-core` (booleans→`integer({mode:"boolean"})`, JSON cols→`text({mode:"json"})`); verify `pnpm typecheck`
+- [ ] 1.4 Create `src/db/schema/pg-tables.ts` defining the same tables via `drizzle-orm/pg-core` (`boolean()`, `jsonb()`, `serial()` for `workspace_usage_records.id`); verify `pnpm typecheck`
+- [ ] 1.5 Create `src/db/schema/index.ts` re-exporting the dialect-appropriate tables; create root `drizzle.config.ts`; verify `pnpm typecheck`
+
+## 2. Connection and transaction layer
+
+- [ ] 2.1 Create `src/db/client.ts` with `openDatabase`/`getDatabase`/`closeDatabase` returning a `DrizzleDb` union (SQLite via better-sqlite3 + WAL + foreign_keys, cached by path; Postgres via `pg.Pool` from `DATABASE_URL`; `closeDatabase` async); verify `pnpm typecheck`
+- [ ] 2.2 Create `src/db/transactions.ts` with async `runInTransaction<T>` wrapping `getDatabase().transaction`; verify `pnpm typecheck`
+
+## 3. Async migration runner and Postgres baseline
+
+- [ ] 3.1 Make `Migration.up` async `(db: DrizzleDb) => Promise<void>` and `runMigrations` async; make `getCurrentVersion` dialect-conditional (`sqlite_master` ↔ `information_schema`); verify `pnpm typecheck`
+- [ ] 3.2 Create `src/db/migrations/013-postgres-baseline.ts` (no-op on SQLite; full-schema `CREATE TABLE IF NOT EXISTS` on Postgres); register in `all.ts`; verify `pnpm typecheck`
+
+## 4. Convert ai-chat-audit repository
+
+- [ ] 4.1 Rewrite `insertAiChatAuditEvent` in `src/db/ai-chat-audit-repository.ts` as async Drizzle insert; make `writeAuditEvent()` in `src/routes/ai-chat.ts` async and `await` at call sites; verify `pnpm test:unit` and `pnpm typecheck`
+
+## 5. Convert ai-chat repository
+
+- [ ] 5.1 Rewrite all functions in `src/db/ai-chat-repository.ts` as async Drizzle; remove the sync `runInTransaction` (moved to `src/db/transactions.ts`); verify `pnpm typecheck`
+- [ ] 5.2 Update `src/routes/ai-chat.ts`: make `ensureOwnedSession()` async, add `await` at ~15 call sites, switch the two `runInTransaction` callers to `await runInTransaction(async () => {...})`; verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 5.3 Update `src/workspace/storage.ts` `runInTransaction` import source; replace any raw `getDatabase().prepare(...)` in ai-chat tests with Drizzle queries; verify `pnpm test:unit`
+
+## 6. Convert main repository (the big one)
+
+- [ ] 6.1 Rewrite all functions in `src/db/repository.ts` as async Drizzle; verify `pnpm typecheck`
+- [ ] 6.2 Replace hand-written row interfaces in `src/db/types.ts` with Drizzle inferred types (`typeof schema.X.$inferSelect`); verify `pnpm typecheck`
+- [ ] 6.3 Make `runtime-config.ts` functions async; drop `fromSqlBool`; switch to camelCase property access; verify `pnpm typecheck`
+- [ ] 6.4 Update `src/routes/admin.ts`: async `refresh()` closure, `await` at call sites, drop `boolToInt`, camelCase property access; verify `pnpm typecheck`
+- [ ] 6.5 Make `copilot-proxy/registry.ts` persistence methods async; `await` in callers; verify `pnpm typecheck`
+- [ ] 6.6 Make `src/db/seed.ts` async with `db.transaction`; drop `boolToInt`; verify `pnpm typecheck`
+- [ ] 6.7 Update `src/server.ts` to `await runMigrations`; update ai-chat / admin / model-chain / copilot-proxy / robustness test files (await, boolean true/false, camelCase); verify `pnpm test:unit` and `pnpm typecheck`
+
+## 7. Convert DbWorkspaceStorage and interface
+
+- [ ] 7.1 Make the `WorkspaceStorage` interface methods return `Promise`s; make `InMemoryWorkspaceStorage` async; verify `pnpm typecheck`
+- [ ] 7.2 Reimplement `DbWorkspaceStorage` with Drizzle (omit `LIMIT` for unbounded, `substr` via `sql\`...\``, `.onConflictDoUpdate`, `.returning()` for deletes); verify `pnpm typecheck`
+- [ ] 7.3 Add `await` in `src/workspace/auth.ts`, `context.ts`, `rbac.ts`, `usage.ts` and `src/routes/admin-workspaces.ts`; update workspace tests; verify `pnpm test:unit` and `pnpm typecheck`
+
+## 8. Switch boot and migrations to Drizzle client
+
+- [ ] 8.1 Switch `src/server.ts` to import `openDatabase`/`closeDatabase`/`runMigrations` from new locations; `await closeDatabase()` in SIGINT/SIGTERM handlers; verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 8.2 Reduce `src/db/index.ts` to a re-export of `src/db/client.ts` (or delete if unused); verify `pnpm typecheck`
+- [ ] 8.3 Rewrite migration 001–012 `up(db)` bodies to use `db.run(sql\`...\`)` / `db.execute(sql\`...\`)`; verify `pnpm test:unit` and `pnpm typecheck`
+
+## 9. PostgreSQL config and CI
+
+- [ ] 9.1 Add `DB_DIALECT`, `DATABASE_URL`, `GATEWAY_DB_PATH` to the env schema in `src/config.ts` with a `superRefine` requiring `DATABASE_URL` when `DB_DIALECT=postgres`; update `.env.example`; verify `pnpm typecheck`
+- [ ] 9.2 Add `apk add --no-cache python3 make g++` to the Dockerfile deps stage; verify the image builds
+- [ ] 9.3 Add a `unit-pg` vitest project (`DB_DIALECT=postgres`, `TEST_DATABASE_URL`); add a `postgres:16-alpine` service container to CI running `unit-pg`; verify `pnpm vitest run --project unit-pg` passes locally against a Postgres instance
+
+## 10. Cleanup
+
+- [ ] 10.1 Remove `node:sqlite` imports, `boolToInt`, `fromSqlBool`, `serialiseCorsOrigin`/`serialisePrefixes`/`serialiseModelFilter` (where columns are now JSON-mode), `nullIfUndefined`, and the `SQLInputValue` import; verify `pnpm typecheck`
+- [ ] 10.2 Run the full suite on both dialects (`pnpm test:unit` + `pnpm vitest run --project unit-pg`) and `pnpm typecheck`; verify all pass
+
+## 11. End-to-end verification
+
+- [ ] 11.1 SQLite smoke: boot with default `DB_DIALECT=sqlite`, hit `/healthz`, create a model via `/admin/models`, restart, confirm persistence
+- [ ] 11.2 PostgreSQL smoke: boot with `DB_DIALECT=postgres DATABASE_URL=...`, exercise the same admin + ai-chat + workspace flows; verify migration parity (identical table shapes on both dialects via Drizzle introspection)
