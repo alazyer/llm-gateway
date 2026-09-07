@@ -468,3 +468,40 @@ Notes:
 - `POST /v1/messages?beta=true` is the main Claude Code runtime path, and Claude starts with `stream: true`, so streaming support is part of the practical validation path.
 - `POST /v1/messages/count_tokens` returns an estimated `{ "input_tokens": number }` response for Anthropic-compatible clients.
 - `POST /v1/messages` maps Anthropic tool definitions and tool results onto OpenAI-compatible chat-completions tool calls, so Claude Code can use the gateway when the upstream provider supports tool calling.
+
+## Testing
+
+The repo splits tests into three tiers:
+
+| Tier | What it covers | Command |
+| --- | --- | --- |
+| **Unit** | Translation, routing, config, and auth logic. Parallel-safe, no sockets. | `pnpm test:unit` |
+| **E2e** | Boots the real gateway on an OS-assigned port (`app.listen({ port: 0 })`) and exercises all three surfaces over **real HTTP**, upstream stubbed via the `fetchFn` seam. | `pnpm test:e2e` |
+| **E2e (live)** | Same matrix against a **real** gateway + live upstream LLM. Opt-in; skipped unless `E2E_BASE_URL` is set. | `pnpm test:e2e:live` |
+
+### Always-on gate
+
+`pnpm test` runs **both** the unit and e2e projects — the e2e suite is part of the default gate, not opt-in. The e2e project runs serially (one fork, no file parallelism) so the bound ports never collide and a streaming close-timing regression is not masked by parallel teardown noise.
+
+### No-egress guarantee
+
+The e2e stub (`tests/e2e/stub-upstream.ts`) is injected as the gateway's `fetchFn` at the OpenAI SDK boundary. It returns canned chat-completion payloads and **throws on any non-stubbed URL**. If the gateway ever attempts a real upstream call during the e2e suite, the test fails immediately — there is no silent fall-through to the network.
+
+### Self-verify recipe
+
+Before considering work on the gateway done, run:
+
+```bash
+pnpm test:unit   # fast logic gate
+pnpm test:e2e    # real-HTTP routing + streaming on all surfaces
+```
+
+To validate against a live upstream, start the gateway on a non-default port (to avoid clashing with a dev instance) and run the live suite against it, then stop the instance:
+
+```bash
+PORT=3001 pnpm dev &
+E2E_BASE_URL=http://localhost:3001 pnpm test:e2e:live
+# stop the PORT=3001 instance when done
+```
+
+The live suite sends `Hi` and `List all files in the current directory` to each of `POST /v1/responses`, `POST /v1/messages`, and `POST /v1/chat/completions` (non-streaming and streaming). A task is considered successful when all three endpoints respond successfully to both prompts.

@@ -6,7 +6,10 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run --project unit --project e2e",
+    "test:unit": "vitest run --project unit",
+    "test:e2e": "vitest run --project e2e",
+    "test:e2e:live": "vitest run --project live",
     "build": "npm run build --workspace @llm-gateway/shared && npm run build:gateway && npm run build --workspace llm-gateway-copilot-proxy",
     "build:gateway": "tsc -p tsconfig.json",
     "dev": "tsx watch src/server.ts",
