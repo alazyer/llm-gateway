@@ -60,6 +60,7 @@ All Fastify route handlers across `admin.ts`, `ai-chat.ts`, and `admin-workspace
 
 ### D8. Phasing: per-repository-module, leaves first
 - Each phase is independently mergeable; `pnpm test:unit` (SQLite) stays green after each. Order: schema/client/migrations (additive) → `ai-chat-audit-repository` (1 fn) → `ai-chat-repository` → `repository.ts` (the big one) → `DbWorkspaceStorage` → boot switch → Postgres config/CI → cleanup. See tasks.md.
+- **Additive-only for shared-signature code.** A repository function becoming async breaks every synchronous caller, so each module conversion is one atomic step (repo + callers + its tests together). The migration runner is the special case: its sync `Migration`/`runMigrations` signature is consumed by ~21 test `beforeEach` blocks and a test-constructed migration, so the signature change, the 001–012 body rewrites, and all caller updates MUST land in one atomic commit. To keep intermediate phases green, Phase 2 adds the new async runner as **standalone un-wired dead code** (a `MigrationAsync`/`runMigrationsAsync` parallel export + migration 013), leaving the existing sync runner and 001–012 untouched; Phase 8 performs the atomic swap (collapse the parallel async exports back into the canonical names, rewrite the 12 bodies to the Drizzle `sql` API, and update `server.ts` + all test setup + the migration test in one step).
 
 ## Risks / Trade-offs
 

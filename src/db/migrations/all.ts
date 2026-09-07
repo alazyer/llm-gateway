@@ -1,5 +1,8 @@
 import type { Migration } from "./index.js";
 
+import type { MigrationAsync } from "./index.js";
+import { migration013PostgresBaseline } from "./013-postgres-baseline.js";
+
 import { migration001Initial } from "./001-initial.js";
 import { migration002AiChat } from "./002-ai-chat.js";
 import { migration003AiChatAuditEvents } from "./003-ai-chat-audit-events.js";
@@ -31,3 +34,23 @@ export const allMigrations: Migration[] = [
   migration011GatewayConfigResilience,
   migration012WorkspacePersistence,
 ];
+
+// ---------------------------------------------------------------------------
+// Async (multi-dialect) migration registry — additive, not yet wired into boot
+// ---------------------------------------------------------------------------
+//
+// Phase 2 introduces the async Drizzle runner as standalone code. Migrations
+// 001–012 remain synchronous (`Migration`) until Phase 8 converts them. The
+// only async migration today is the PostgreSQL baseline (013), which brings a
+// fresh Postgres database to schema parity. Phase 8 collapses this registry
+// into `allMigrations` once 001–012 are converted.
+
+/**
+ * Ordered list of async migrations. Currently only the Postgres baseline; the
+ * historical 001–012 join this list in Phase 8 when they are converted to
+ * `MigrationAsync`.
+ */
+export const allAsyncMigrations: MigrationAsync[] = [
+  migration013PostgresBaseline,
+];
+

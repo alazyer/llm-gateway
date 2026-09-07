@@ -15,8 +15,8 @@
 
 ## 3. Async migration runner and Postgres baseline
 
-- [ ] 3.1 Make `Migration.up` async `(db: DrizzleDb) => Promise<void>` and `runMigrations` async; make `getCurrentVersion` dialect-conditional (`sqlite_master` ↔ `information_schema`); verify `pnpm typecheck`
-- [ ] 3.2 Create `src/db/migrations/013-postgres-baseline.ts` (no-op on SQLite; full-schema `CREATE TABLE IF NOT EXISTS` on Postgres); register in `all.ts`; verify `pnpm typecheck`
+- [x] 3.1 Add a NEW async migration runner as standalone additive code (does not touch the existing sync `Migration`/`runMigrations`/`getCurrentVersion`): define `MigrationAsync` with `up: (db: DrizzleDb) => Promise<void>`, async `runMigrationsAsync`, async `getCurrentVersionAsync` (dialect-conditional `sqlite_master` ↔ `information_schema`); verify `pnpm typecheck`
+- [x] 3.2 Create `src/db/migrations/013-postgres-baseline.ts` as a `MigrationAsync` (no-op on SQLite; full-schema `CREATE TABLE IF NOT EXISTS` on Postgres); register in a new `allAsync` registry (the existing sync `allMigrations` is untouched); verify `pnpm typecheck`
 
 ## 4. Convert ai-chat-audit repository
 
@@ -44,11 +44,14 @@
 - [ ] 7.2 Reimplement `DbWorkspaceStorage` with Drizzle (omit `LIMIT` for unbounded, `substr` via `sql\`...\``, `.onConflictDoUpdate`, `.returning()` for deletes); verify `pnpm typecheck`
 - [ ] 7.3 Add `await` in `src/workspace/auth.ts`, `context.ts`, `rbac.ts`, `usage.ts` and `src/routes/admin-workspaces.ts`; update workspace tests; verify `pnpm test:unit` and `pnpm typecheck`
 
-## 8. Switch boot and migrations to Drizzle client
+## 8. Atomic migration + boot swap to Drizzle client
 
-- [ ] 8.1 Switch `src/server.ts` to import `openDatabase`/`closeDatabase`/`runMigrations` from new locations; `await closeDatabase()` in SIGINT/SIGTERM handlers; verify `pnpm test:unit` and `pnpm typecheck`
-- [ ] 8.2 Reduce `src/db/index.ts` to a re-export of `src/db/client.ts` (or delete if unused); verify `pnpm typecheck`
-- [ ] 8.3 Rewrite migration 001–012 `up(db)` bodies to use `db.run(sql\`...\`)` / `db.execute(sql\`...\`)`; verify `pnpm test:unit` and `pnpm typecheck`
+This phase is one atomic swap (the sync migration runner has ~21 test callers and a test-constructed `Migration`, so the signature change, body rewrites, and all callers MUST move together to keep the suite green):
+
+- [ ] 8.1 Convert migrations 001–012 to the `MigrationAsync` type: rewrite each `up(db)` body from `db.exec("...")`/`db.prepare(...).run()` to `db.run(sql\`...\`)` (SQLite) / `db.execute(sql\`...\`)` (Postgres); merge the additive `MigrationAsync`/`runMigrationsAsync`/`getCurrentVersionAsync` from Phase 3 back into the canonical `Migration`/`runMigrations`/`getCurrentVersion` exports (remove the temporary parallel names); verify `pnpm typecheck`
+- [ ] 8.2 Update every `runMigrations` caller to `await runMigrations(...)`: `src/server.ts` boot, `tests/db/migrations.test.ts` (async `Migration` `up`, replace `db.prepare(...)` direct queries with Drizzle `db.all(sql\`...\`)`), and the ~20 other test `beforeEach` blocks; verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 8.3 Switch `src/server.ts` to import `openDatabase`/`closeDatabase`/`runMigrations` from `src/db/client.ts`/`src/db/transactions.ts`/`src/db/migrations/index.ts`; `await closeDatabase()` in SIGINT/SIGTERM handlers; verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 8.4 Reduce `src/db/index.ts` to a re-export of `src/db/client.ts` (or delete if unused); verify `pnpm typecheck`
 
 ## 9. PostgreSQL config and CI
 
