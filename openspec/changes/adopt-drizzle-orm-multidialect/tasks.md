@@ -2,8 +2,8 @@
 
 ## 1. Dependencies and schema definitions
 
-- [ ] 1.1 Add `drizzle-orm`, `better-sqlite3`, `pg`, `@types/pg` to dependencies and `drizzle-kit`, `@types/better-sqlite3` to devDependencies in `package.json`; verify `pnpm install` succeeds
-- [ ] 1.2 Create `src/db/dialect.ts` with `getDialect(env)` reading `DB_DIALECT` (default `sqlite`), validating `sqlite|postgres`; verify `pnpm typecheck`
+- [x] 1.1 Add `drizzle-orm`, `better-sqlite3`, `pg`, `@types/pg` to dependencies and `drizzle-kit`, `@types/better-sqlite3` to devDependencies in `package.json`; verify `pnpm install` succeeds
+- [x] 1.2 Create `src/db/dialect.ts` with `getDialect(env)` reading `DB_DIALECT` (default `sqlite`), validating `sqlite|postgres`; verify `pnpm typecheck`
 - [ ] 1.3 Create `src/db/schema/sqlite-tables.ts` defining all 12 tables via `drizzle-orm/sqlite-core` (booleans→`integer({mode:"boolean"})`, JSON cols→`text({mode:"json"})`); verify `pnpm typecheck`
 - [ ] 1.4 Create `src/db/schema/pg-tables.ts` defining the same tables via `drizzle-orm/pg-core` (`boolean()`, `jsonb()`, `serial()` for `workspace_usage_records.id`); verify `pnpm typecheck`
 - [ ] 1.5 Create `src/db/schema/index.ts` re-exporting the dialect-appropriate tables; create root `drizzle.config.ts`; verify `pnpm typecheck`
