@@ -32,20 +32,33 @@ treated as ineligible to serve requests.
 - **WHEN** a request carries a workspace token whose workspace has status `suspended` or `deleted`
 - **THEN** the workspace auth hook SHALL reject the request with HTTP 401
 
-### Requirement: Workspace model configuration SHALL allow per-tenant model allow-lists and aliases
+### Requirement: Workspace model configuration SHALL be storable, admin-managed, and injected onto the request context
 
 Each workspace MAY have a `WorkspaceModelConfig` (`allowedModels: string[]`,
-`aliases: Record<string, string>`). An empty `allowedModels` SHALL mean all
-global models are allowed; a non-empty list SHALL restrict to those models.
-Aliases SHALL map a request model name to a target model name.
+`aliases: Record<string, string>`) created with the workspace (default empty
+`allowedModels`, empty `aliases`), retrievable and settable via the admin API
+(`GET/PUT /admin/workspaces/:id/models`, `GET/PUT /admin/workspaces/:id/aliases`).
+On the request path the config SHALL be injected onto
+`request.workspaceModelConfig` by both the workspace auth hook (token path)
+and the workspace context hook (`X-Workspace-Id` path).
 
-#### Scenario: Model config restricts allowed models
-- **WHEN** a workspace has `allowedModels: ["glm-5.1"]`
-- **THEN** requests authenticated with that workspace's token SHALL only resolve to `glm-5.1`
+`allowedModels` and `aliases` describe a workspace's intended model allow-list
+and name mapping, but enforcement is NOT wired on the request path today: no
+route handler reads `request.workspaceModelConfig.allowedModels` to restrict
+model resolution, and `aliases` are not resolved against the requested model
+at request time. The config is therefore stored, admin-managed, and injected
+as data, but does not yet gate model selection. (An empty `allowedModels`
+consequently has no restrictive effect — all globally configured models remain
+reachable, since no enforcement reads the field.)
 
-#### Scenario: Empty allowedModels allows all global models
+#### Scenario: Model config is stored, injected, and admin-retrievable
+- **WHEN** a workspace has a `WorkspaceModelConfig` (e.g. `allowedModels: ["glm-5.1"]`, `aliases: { "gpt-4": "glm-5.1" }`)
+- **THEN** the config SHALL be retrievable via the admin API and SHALL be injected onto `request.workspaceModelConfig` for requests authenticated with that workspace's token (or carrying its `X-Workspace-Id`)
+- **AND** the `allowedModels`/`aliases` values SHALL NOT yet be read to restrict or rewrite the resolved model, because request-path enforcement is not implemented
+
+#### Scenario: Empty allowedModels leaves all global models reachable
 - **WHEN** a workspace has `allowedModels: []`
-- **THEN** the workspace SHALL be permitted to use any globally configured model
+- **THEN** the workspace SHALL be permitted to use any globally configured model (no enforcement reads the field, so an empty list imposes no restriction)
 
 ### Requirement: Workspace tokens SHALL be `wks_`-prefixed, SHA-256-hashed at rest, and scope-bounded
 
