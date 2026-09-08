@@ -163,7 +163,7 @@ export function registerCopilotProxyWebsocket(
       }
     };
     let cleanedUp = false;
-    const cleanupConnection = () => {
+    const cleanupConnection = async (): Promise<void> => {
       if (cleanedUp) {
         return;
       }
@@ -171,7 +171,7 @@ export function registerCopilotProxyWebsocket(
       cleanedUp = true;
       clearInterval(heartbeatInterval);
       clearHeartbeatTimeout();
-      options.registry.removeConnection(connectionId);
+      await options.registry.removeConnection(connectionId);
       request.log.info({ connectionId }, "Closed Copilot proxy WebSocket connection.");
     };
 
@@ -185,7 +185,7 @@ export function registerCopilotProxyWebsocket(
       }, options.config.heartbeatTimeoutMs);
     }, options.config.heartbeatIntervalMs);
 
-    socket.on("message", (data) => {
+    socket.on("message", async (data) => {
       let parsed: unknown;
       try {
         parsed = parseJsonMessage(data);
@@ -224,7 +224,7 @@ export function registerCopilotProxyWebsocket(
       if (parsed.type === "register" || parsed.type === "status_update") {
         const models = getRegistrationModels(parsed);
         try {
-          options.registry.replaceRegistration(connectionId, models);
+          await options.registry.replaceRegistration(connectionId, models);
         } catch (error) {
           request.log.warn(
             { connectionId, error: error instanceof Error ? error.message : String(error) },

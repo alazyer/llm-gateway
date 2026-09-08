@@ -39,7 +39,24 @@ import {
   parseOutputModalities,
 } from "../config.js";
 import { refreshRuntimeModels, refreshGatewaySettings } from "../runtime-config.js";
-import { getDatabase } from "../db/index.js";
+import { runInTransaction } from "../db/transactions.js";
+
+// ---------------------------------------------------------------------------
+// Read-view row shapes
+// ---------------------------------------------------------------------------
+//
+// Repository queries `SELECT *` and return the hand-written row interfaces from
+// `src/db/types.ts` (snake_case column names, number-encoded booleans, JSON
+// stored as TEXT strings). Those same interfaces are also the *write* shape
+// passed to insert/update functions. These aliases name the read view so the
+// mappers' intent is clear, but they are structurally identical to the write
+// shapes — the mappers convert number→boolean and parse JSON strings on the
+// way out to the web-facing response.
+
+type ModelRead = ModelRow;
+type ChainRead = ModelChainRow;
+type ChainModelRead = ChainModelRow;
+type GatewayConfigRead = GatewayConfigRow;
 
 // ---------------------------------------------------------------------------
 // Response shape types
@@ -371,7 +388,7 @@ function liveRestartRequiredValue(field: string, config: AppConfig): unknown {
   }
 }
 
-function modelRowToSummary(row: ModelRow): AdminModelSummary {
+function modelRowToSummary(row: ModelRead): AdminModelSummary {
   return {
     name: row.name,
     upstream_model: row.upstream_model,
@@ -387,7 +404,7 @@ function modelRowToSummary(row: ModelRow): AdminModelSummary {
   };
 }
 
-function modelRowToDetail(row: ModelRow): AdminModelDetail {
+function modelRowToDetail(row: ModelRead): AdminModelDetail {
   return {
     ...modelRowToSummary(row),
     api_key_env: row.api_key_env,
@@ -404,7 +421,7 @@ function modelRowToDetail(row: ModelRow): AdminModelDetail {
   };
 }
 
-function chainRowToSummary(row: ModelChainRow, activeModels: number, totalModels: number): AdminChainSummary {
+function chainRowToSummary(row: ChainRead, activeModels: number, totalModels: number): AdminChainSummary {
   return {
     name: row.name,
     status: row.status,
@@ -419,8 +436,8 @@ function chainRowToSummary(row: ModelChainRow, activeModels: number, totalModels
 }
 
 function chainRowToDetail(
-  row: ModelChainRow,
-  chainModels: ChainModelRow[],
+  row: ChainRead,
+  chainModels: ChainModelRead[],
   modelStatusByName: Map<string, string>,
 ): AdminChainDetail {
   let activeCount = 0;
@@ -447,10 +464,10 @@ function chainRowToDetail(
  * After a model status change, recalculate the status of all chains that
  * reference the affected model (REQ-CHAIN-007).
  */
-function recalculateAffectedChains(modelName: string): void {
-  const affectedChains = getChainsReferencingModel(modelName);
+async function recalculateAffectedChains(modelName: string): Promise<void> {
+  const affectedChains = await getChainsReferencingModel(modelName);
   for (const chainName of affectedChains) {
-    recalculateChainStatus(chainName);
+    await recalculateChainStatus(chainName);
   }
 }
 
@@ -496,42 +513,52 @@ function serialiseModelFilter(filter: {
   return JSON.stringify(filter);
 }
 
-/** Parse a stored JSON string into a string array (defensive; falls back to []). */
-function parseStringArray(value: string): string[] {
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
-      return parsed;
+/** Parse a stored value into a string array (defensive; falls back to []).
+ *  Accepts either an already-parsed array (Drizzle JSON-mode column) or a JSON string. */
+function parseStringArray(value: unknown): string[] {
+  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
+    return value;
+  }
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
+        return parsed;
+      }
+    } catch {
+      // Fall through.
     }
-  } catch {
-    // Fall through.
   }
   return [];
 }
 
-/** Parse a stored model-filter JSON string into the { include?, exclude? } shape. */
-function parseModelFilter(value: string): { include?: string[]; exclude?: string[] } {
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      const filter: { include?: string[]; exclude?: string[] } = {};
-      if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
-        filter.include = obj.include;
-      }
-      if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
-        filter.exclude = obj.exclude;
-      }
-      return filter;
+/** Parse a stored value into the { include?, exclude? } shape.
+ *  Accepts either an already-parsed object (Drizzle JSON-mode column) or a JSON string. */
+function parseModelFilter(value: unknown): { include?: string[]; exclude?: string[] } {
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value) as unknown;
+    } catch {
+      return {};
     }
-  } catch {
-    // Fall through.
+  }
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    const filter: { include?: string[]; exclude?: string[] } = {};
+    if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
+      filter.include = obj.include;
+    }
+    if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
+      filter.exclude = obj.exclude;
+    }
+    return filter;
   }
   return {};
 }
 
 /** Build the web-facing gateway_config info from a DB row (shared by GET + PATCH). */
-function buildGatewayConfigInfo(row: GatewayConfigRow): GatewayConfigInfo {
+function buildGatewayConfigInfo(row: GatewayConfigRead): GatewayConfigInfo {
   return {
     id: row.id,
     default_model: row.default_model,
@@ -584,9 +611,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
    * re-reading `gateway_config` and a config write rebuilding the model/chain
    * arrays are no-ops in effect (Decision 6).
    */
-  const refresh = (): void => {
-    refreshRuntimeModels(options.config, process.env);
-    refreshGatewaySettings(options.config, process.env);
+  const refresh = async (): Promise<void> => {
+    await refreshRuntimeModels(options.config, process.env);
+    await refreshGatewaySettings(options.config, process.env);
   };
 
   // =======================================================================
@@ -597,7 +624,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.get("/admin/models", async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
     const filters = parseListFilters(query);
-    const models = getModelsFiltered(filters);
+    const models = (await getModelsFiltered(filters)) as ModelRead[];
     const summaries = models.map(modelRowToSummary);
     return reply.send({ models: summaries });
   });
@@ -605,7 +632,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // GET /admin/models/:name — single model detail
   app.get("/admin/models/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -626,7 +653,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getModelByName(body.name);
+    const existing = await getModelByName(body.name);
     if (existing) {
       return reply.code(409).send({
         error: {
@@ -662,9 +689,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       updated_at: now,
     };
 
-    insertModel(row);
-    refresh();
-    const created = getModelByName(body.name)!;
+    await insertModel(row);
+    await refresh();
+    const created = (await getModelByName(body.name)) as ModelRead;
     return reply.code(201).send({ model: modelRowToDetail(created) });
   });
 
@@ -676,7 +703,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getModelByName(name);
+    const existing = (await getModelByName(name)) as ModelRead | null;
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -714,13 +741,13 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       partial.status_reason = body.status_reason;
     }
 
-    updateModel(name, partial);
+    await updateModel(name, partial);
 
     if (statusChanged) {
-      recalculateAffectedChains(name);
+      await recalculateAffectedChains(name);
     }
-    refresh();
-    const updated = getModelByName(name)!;
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({ model: modelRowToDetail(updated) });
   });
 
@@ -728,7 +755,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.delete("/admin/models/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
 
-    const existing = getModelByName(name);
+    const existing = await getModelByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -739,19 +766,19 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     // Find affected chains before deleting (CASCADE removes chain_models refs).
-    const affectedChains = getChainsReferencingModel(name);
+    const affectedChains = await getChainsReferencingModel(name);
 
-    deleteModel(name);
+    await deleteModel(name);
 
     // Recalculate affected chain statuses (some may now be inactive/empty).
     for (const chainName of affectedChains) {
-      const chain = getChainByName(chainName);
+      const chain = await getChainByName(chainName);
       if (chain) {
-        recalculateChainStatus(chainName);
+        await recalculateChainStatus(chainName);
       }
       // If the chain no longer exists (shouldn't happen, but defensive), skip.
     }
-    refresh();
+    await refresh();
     return reply.code(200).send({
       message: `Model '${name}' deleted successfully.`,
       affected_chains: affectedChains,
@@ -761,7 +788,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // POST /admin/models/:name/activate — activate model
   app.post("/admin/models/:name/activate", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -779,10 +806,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    updateModelStatus(name, "active", "Activated via admin API");
-    recalculateAffectedChains(name);
-    refresh();
-    const updated = getModelByName(name)!;
+    await updateModelStatus(name, "active", "Activated via admin API");
+    await recalculateAffectedChains(name);
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({
       model: modelRowToSummary(updated),
       message: `Model '${name}' activated successfully.`,
@@ -792,7 +819,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // POST /admin/models/:name/deactivate — deactivate model
   app.post("/admin/models/:name/deactivate", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -810,10 +837,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    updateModelStatus(name, "inactive", "Deactivated via admin API");
-    recalculateAffectedChains(name);
-    refresh();
-    const updated = getModelByName(name)!;
+    await updateModelStatus(name, "inactive", "Deactivated via admin API");
+    await recalculateAffectedChains(name);
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({
       model: modelRowToSummary(updated),
       message: `Model '${name}' deactivated successfully.`,
@@ -828,22 +855,26 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.get("/admin/chains", async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
     const filters = parseListFilters(query);
-    const chains = getChainsFiltered(filters);
-    const summaries = chains.map((chain) => {
-      const chainModels = getChainModels(chain.name);
-      const activeCount = chainModels.filter((cm) => {
-        const model = getModelByName(cm.model_name);
-        return model?.status === "active";
-      }).length;
+    const chains = (await getChainsFiltered(filters)) as ChainRead[];
+    const summaries = await Promise.all(chains.map(async (chain) => {
+      const chainModels = (await getChainModels(chain.name)) as ChainModelRead[];
+      const activeCount = (
+        await Promise.all(
+          chainModels.map(async (cm) => {
+            const model = await getModelByName(cm.model_name);
+            return model?.status === "active";
+          }),
+        )
+      ).filter(Boolean).length;
       return chainRowToSummary(chain, activeCount, chainModels.length);
-    });
+    }));
     return reply.send({ chains: summaries });
   });
 
   // GET /admin/chains/:name — single chain detail
   app.get("/admin/chains/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const chain = getChainByName(name);
+    const chain = (await getChainByName(name)) as ChainRead | null;
 
     if (!chain) {
       return reply.code(404).send({
@@ -854,10 +885,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    const chainModels = getChainModels(name);
+    const chainModels = (await getChainModels(name)) as ChainModelRead[];
     const modelStatusByName = new Map<string, string>();
     for (const cm of chainModels) {
-      const model = getModelByName(cm.model_name);
+      const model = await getModelByName(cm.model_name);
       if (model) {
         modelStatusByName.set(cm.model_name, model.status);
       }
@@ -875,7 +906,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
     // Validate that all referenced models exist
     for (const m of body.models) {
-      const model = getModelByName(m.model_name);
+      const model = await getModelByName(m.model_name);
       if (!model) {
         return reply.code(400).send({
           error: {
@@ -886,7 +917,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       }
     }
 
-    const existing = getChainByName(body.name);
+    const existing = await getChainByName(body.name);
     if (existing) {
       return reply.code(409).send({
         error: {
@@ -916,24 +947,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       max_retries: m.max_retries ?? null,
     }));
 
-    const db = getDatabase();
-    db.exec("BEGIN TRANSACTION");
-    try {
-      insertChain(chainRow, chainModelRows);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
+    await runInTransaction(async () => {
+      await insertChain(chainRow, chainModelRows);
+    });
 
     // Recalculate the chain status based on model statuses
-    recalculateChainStatus(body.name);
-    refresh();
-    const created = getChainByName(body.name)!;
-    const createdModels = getChainModels(body.name);
+    await recalculateChainStatus(body.name);
+    await refresh();
+    const created = (await getChainByName(body.name)) as ChainRead;
+    const createdModels = (await getChainModels(body.name)) as ChainModelRead[];
     const modelStatusByName = new Map<string, string>();
     for (const cm of createdModels) {
-      const model = getModelByName(cm.model_name);
+      const model = await getModelByName(cm.model_name);
       if (model) {
         modelStatusByName.set(cm.model_name, model.status);
       }
@@ -950,7 +975,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getChainByName(name);
+    const existing = await getChainByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -963,7 +988,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     // Validate model references if models are being updated
     if (body.models) {
       for (const m of body.models) {
-        const model = getModelByName(m.model_name);
+        const model = await getModelByName(m.model_name);
         if (!model) {
           return reply.code(400).send({
             error: {
@@ -975,9 +1000,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       }
     }
 
-    const db = getDatabase();
-    db.exec("BEGIN TRANSACTION");
-    try {
+    await runInTransaction(async () => {
       // Update chain-level fields
       const partial: Partial<Omit<ModelChainRow, "name">> = {};
       if (body.timeout_ms !== undefined) partial.timeout_ms = body.timeout_ms;
@@ -985,7 +1008,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       if (body.chain_timeout_ms !== undefined) partial.chain_timeout_ms = body.chain_timeout_ms;
 
       if (Object.keys(partial).length > 0) {
-        updateChain(name, partial);
+        await updateChain(name, partial);
       }
 
       // Replace model membership if provided
@@ -997,23 +1020,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
           timeout_ms: m.timeout_ms ?? null,
           max_retries: m.max_retries ?? null,
         }));
-        replaceChainModels(name, chainModelRows);
+        await replaceChainModels(name, chainModelRows);
       }
-
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
+    });
 
     // Recalculate chain status after membership/config change
-    recalculateChainStatus(name);
-    refresh();
-    const updated = getChainByName(name)!;
-    const updatedModels = getChainModels(name);
+    await recalculateChainStatus(name);
+    await refresh();
+    const updated = (await getChainByName(name)) as ChainRead;
+    const updatedModels = (await getChainModels(name)) as ChainModelRead[];
     const modelStatusByName = new Map<string, string>();
     for (const cm of updatedModels) {
-      const model = getModelByName(cm.model_name);
+      const model = await getModelByName(cm.model_name);
       if (model) {
         modelStatusByName.set(cm.model_name, model.status);
       }
@@ -1026,7 +1044,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.delete("/admin/chains/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
 
-    const existing = getChainByName(name);
+    const existing = await getChainByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -1036,8 +1054,8 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    deleteChain(name);
-    refresh();
+    await deleteChain(name);
+    await refresh();
     return reply.code(200).send({
       message: `Chain '${name}' deleted successfully.`,
     });
@@ -1049,9 +1067,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // GET /admin/status — gateway status summary
   app.get("/admin/status", async (_request, reply) => {
-    const models = getAllModels();
-    const chains = getAllChains();
-    const gatewayConfig = getGatewayConfig();
+    const models = (await getAllModels()) as ModelRead[];
+    const chains = (await getAllChains()) as ChainRead[];
+    const gatewayConfig = (await getGatewayConfig()) as GatewayConfigRead | null;
 
     const activeModels = models.filter((m) => m.status === "active").length;
     const inactiveModels = models.filter((m) => m.status === "inactive").length;
@@ -1085,9 +1103,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // GET /admin/database — database info
   app.get("/admin/database", async (_request, reply) => {
-    const gatewayConfig = getGatewayConfig();
-    const models = getAllModels();
-    const chains = getAllChains();
+    const gatewayConfig = (await getGatewayConfig()) as GatewayConfigRead | null;
+    const models = (await getAllModels()) as ModelRead[];
+    const chains = (await getAllChains()) as ChainRead[];
 
     if (!gatewayConfig) {
       return reply.code(503).send({
@@ -1118,7 +1136,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getGatewayConfig();
+    const existing = await getGatewayConfig();
     if (!existing) {
       return reply.code(503).send({
         error: {
@@ -1231,11 +1249,11 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       }
     }
 
-    updateGatewayConfig(partial);
+    await updateGatewayConfig(partial);
 
     // Reflect the write in the live runtime config for the reloadable subset
     // (models first, then gateway settings) before constructing the response.
-    refresh();
+    await refresh();
 
     for (const field of restartRequired) {
       app.log.warn(
@@ -1249,12 +1267,12 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       );
     }
 
-    const updated = getGatewayConfig()!;
+    const updated = (await getGatewayConfig()) as GatewayConfigRead;
     const info: AdminDatabaseInfo = {
       type: "sqlite",
       gateway_config: buildGatewayConfigInfo(updated),
-      model_count: getAllModels().length,
-      chain_count: getAllChains().length,
+      model_count: ((await getAllModels()) as ModelRead[]).length,
+      chain_count: ((await getAllChains()) as ChainRead[]).length,
       restart_required: restartRequired,
     };
 

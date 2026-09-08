@@ -148,7 +148,7 @@ export class CopilotProxyConnectionRegistry {
     });
   }
 
-  public removeConnection(connectionId: string): void {
+  public async removeConnection(connectionId: string): Promise<void> {
     for (const [requestId, pending] of this.pendingRequests.entries()) {
       if (pending.connectionId === connectionId) {
         pending.queue.push({
@@ -169,7 +169,7 @@ export class CopilotProxyConnectionRegistry {
 
     // Mark models as inactive and recalculate affected chains (Phase 5).
     if (this.persistenceEnabled) {
-      this.persistDisconnect(connectionId);
+      await this.persistDisconnect(connectionId);
     }
 
     this.connections.delete(connectionId);
@@ -196,7 +196,7 @@ export class CopilotProxyConnectionRegistry {
     }
   }
 
-  public replaceRegistration(connectionId: string, models: CopilotProxyModel[]): void {
+  public async replaceRegistration(connectionId: string, models: CopilotProxyModel[]): Promise<void> {
     const connection = this.connections.get(connectionId);
     if (!connection) {
       throw new Error(`Copilot proxy connection \`${connectionId}\` is not registered.`);
@@ -213,7 +213,7 @@ export class CopilotProxyConnectionRegistry {
 
     // Persist model reactivation/insertion (Phase 5).
     if (this.persistenceEnabled) {
-      this.persistRegistration(connectionId, models);
+      await this.persistRegistration(connectionId, models);
     }
   }
 
@@ -375,7 +375,7 @@ export class CopilotProxyConnectionRegistry {
    * Persist model registration/reactivation to the database.
    * Called from `replaceRegistration` when persistence is enabled.
    */
-  private persistRegistration(connectionId: string, models: CopilotProxyModel[]): void {
+  private async persistRegistration(connectionId: string, models: CopilotProxyModel[]): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
 
     for (const model of models) {
@@ -413,12 +413,12 @@ export class CopilotProxyConnectionRegistry {
       };
 
       try {
-        reactivateOrInsertModel(modelRow);
+        await reactivateOrInsertModel(modelRow);
 
         // Recalculate chains that reference this model.
-        const chainNames = getChainsReferencingModel(model.id);
+        const chainNames = await getChainsReferencingModel(model.id);
         for (const chainName of chainNames) {
-          recalculateChainStatus(chainName);
+          await recalculateChainStatus(chainName);
         }
       } catch (error) {
         console.error(
@@ -435,9 +435,9 @@ export class CopilotProxyConnectionRegistry {
    * recalculate affected chain statuses.
    * Called from `removeConnection` when persistence is enabled.
    */
-  private persistDisconnect(connectionId: string): void {
+  private async persistDisconnect(connectionId: string): Promise<void> {
     try {
-      const models = getModelsByConnection(connectionId);
+      const models = await getModelsByConnection(connectionId);
       const affectedChains = new Set<string>();
 
       for (const model of models) {
@@ -446,10 +446,10 @@ export class CopilotProxyConnectionRegistry {
           continue;
         }
 
-        updateModelStatus(model.name, "inactive", "Copilot proxy connection closed");
+        await updateModelStatus(model.name, "inactive", "Copilot proxy connection closed");
 
         // Collect chains that need recalculation.
-        const chainNames = getChainsReferencingModel(model.name);
+        const chainNames = await getChainsReferencingModel(model.name);
         for (const chainName of chainNames) {
           affectedChains.add(chainName);
         }
@@ -457,7 +457,7 @@ export class CopilotProxyConnectionRegistry {
 
       // Recalculate all affected chains.
       for (const chainName of affectedChains) {
-        recalculateChainStatus(chainName);
+        await recalculateChainStatus(chainName);
       }
     } catch (error) {
       console.error(

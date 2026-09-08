@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -8,8 +8,10 @@ import type { Migration } from "./index.js";
 export const migration003AiChatAuditEvents: Migration = {
   version: 3,
   name: "ai_chat_audit_events",
-  up(db: DatabaseSync): void {
-    db.exec(`
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_audit_events (
         id                  TEXT    PRIMARY KEY,
         actor               TEXT    NOT NULL,
@@ -25,7 +27,7 @@ export const migration003AiChatAuditEvents: Migration = {
       )
     `);
 
-    db.exec(`
+    await raw.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_audit_events_session_timestamp
       ON ai_chat_audit_events(session_id, timestamp DESC, id DESC)
     `);

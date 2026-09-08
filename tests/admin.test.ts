@@ -111,17 +111,17 @@ function baseConfig(token: string | undefined): AppConfig {
   };
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-admin-hardening-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+  await runMigrations(db, allMigrations);
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }

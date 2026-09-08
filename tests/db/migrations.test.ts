@@ -12,9 +12,10 @@ import { existsSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 
+import { sql } from "drizzle-orm";
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 
-import { openDatabase, closeDatabase, getDatabase } from "../../src/db/index.js";
+import { openDatabase, closeDatabase, getDatabase, type DrizzleDb } from "../../src/db/index.js";
 import { runMigrations, getCurrentVersion, type Migration } from "../../src/db/migrations/index.js";
 import { allMigrations } from "../../src/db/migrations/all.js";
 import { seedFromConfig } from "../../src/db/seed.js";
@@ -27,15 +28,29 @@ import {
   getGatewayConfig,
 } from "../../src/db/repository.js";
 
+/**
+ * Structural view of the raw-SQL methods on a `DrizzleDb` (see
+ * `src/db/migrations/index.ts` for why the union needs a structural cast).
+ */
+interface RawSqlDb {
+  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
+  get(query: ReturnType<typeof sql>): Promise<unknown>;
+  run(query: ReturnType<typeof sql>): Promise<unknown>;
+}
+
+function rawSql(db: DrizzleDb): RawSqlDb {
+  return db as unknown as RawSqlDb;
+}
+
 let tempDir: string;
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-migrations-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -62,25 +77,25 @@ describe("Fresh database creation", () => {
     expect(existsSync(deepPath)).toBe(true);
   });
 
-  it("enables WAL mode", () => {
+  it("enables WAL mode", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "wal.db") });
-    const row = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+    const row = (await rawSql(db).get(sql`PRAGMA journal_mode`)) as { journal_mode: string };
     expect(row.journal_mode).toBe("wal");
   });
 
-  it("enables foreign keys", () => {
+  it("enables foreign keys", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fk.db") });
-    const row = db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
+    const row = (await rawSql(db).get(sql`PRAGMA foreign_keys`)) as { foreign_keys: number };
     expect(row.foreign_keys).toBe(1);
   });
 
-  it("creates all expected tables after migration", () => {
+  it("creates all expected tables after migration", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "tables.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-      .all() as { name: string }[];
+    const tables = (await rawSql(db).all(
+      sql`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`,
+    )) as { name: string }[];
     const tableNames = tables.map((t) => t.name);
 
     expect(tableNames).toContain("schema_migrations");
@@ -99,9 +114,9 @@ describe("Fresh database creation", () => {
 // ---------------------------------------------------------------------------
 
 describe("Seeding from YAML", () => {
-  it("seeds models from AppConfig", () => {
+  it("seeds models from AppConfig", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "seed.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const config: AppConfig = {
       host: "127.0.0.1",
@@ -161,9 +176,9 @@ outputModalities: ["text"],
       ],
     };
 
-    seedFromConfig(config);
+    await seedFromConfig(config);
 
-    const models = getAllModels();
+    const models = await getAllModels();
     expect(models).toHaveLength(2);
     expect(models.map((m) => m.name).sort()).toEqual(["glm-5", "gpt-5"]);
 
@@ -173,9 +188,9 @@ outputModalities: ["text"],
     }
   });
 
-  it("seeds chains from AppConfig", () => {
+  it("seeds chains from AppConfig", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "seed-chains.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const config: AppConfig = {
       host: "127.0.0.1",
@@ -251,21 +266,21 @@ outputModalities: ["text"],
       ],
     };
 
-    seedFromConfig(config);
+    await seedFromConfig(config);
 
-    const chains = getAllChains();
+    const chains = await getAllChains();
     expect(chains).toHaveLength(1);
     expect(chains[0]!.name).toBe("fallback");
 
-    const chainModels = getChainModels("fallback");
+    const chainModels = await getChainModels("fallback");
     expect(chainModels).toHaveLength(2);
     expect(chainModels[0]!.model_name).toBe("glm-5");
     expect(chainModels[1]!.model_name).toBe("gpt-5");
   });
 
-  it("seeds gateway config from AppConfig", () => {
+  it("seeds gateway config from AppConfig", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "seed-config.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const config: AppConfig = {
       host: "127.0.0.1",
@@ -309,9 +324,9 @@ outputModalities: ["text"],
       ],
     };
 
-    seedFromConfig(config);
+    await seedFromConfig(config);
 
-    const gwConfig = getGatewayConfig()!;
+    const gwConfig = (await getGatewayConfig())!;
     expect(gwConfig).not.toBeNull();
     expect(gwConfig.default_model).toBe("glm-5");
     expect(gwConfig.request_timeout_ms).toBe(60000);
@@ -326,56 +341,60 @@ outputModalities: ["text"],
 // ---------------------------------------------------------------------------
 
 describe("Schema upgrade", () => {
-  it("reports version 0 for a fresh database", () => {
+  it("reports version 0 for a fresh database", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fresh.db") });
-    expect(getCurrentVersion(db)).toBe(0);
+    expect(await getCurrentVersion(db)).toBe(0);
   });
 
-  it("applies all pending migrations from scratch", () => {
+  it("applies all pending migrations from scratch", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "migrate.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const version = getCurrentVersion(db);
+    const version = await getCurrentVersion(db);
     expect(version).toBe(allMigrations[allMigrations.length - 1]!.version);
   });
 
-  it("records each applied migration version", () => {
+  it("records each applied migration version", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "versions.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const rows = db.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as SchemaMigrationRow[];
+    const rows = (await rawSql(db).all(
+      sql`SELECT version FROM schema_migrations ORDER BY version`,
+    )) as SchemaMigrationRow[];
     const versions = rows.map((r) => r.version);
     const expected = allMigrations.map((m) => m.version);
     expect(versions).toEqual(expected);
   });
 
-  it("does not re-apply already-applied migrations", () => {
+  it("does not re-apply already-applied migrations", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "idempotent.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const rows = db.prepare("SELECT COUNT(*) AS cnt FROM schema_migrations").get() as unknown as { cnt: number };
+    const rows = (await rawSql(db).get(
+      sql`SELECT COUNT(*) AS cnt FROM schema_migrations`,
+    )) as unknown as { cnt: number };
     expect(rows.cnt).toBe(allMigrations.length);
   });
 
-  it("rolls back a failed migration and throws", () => {
+  it("rolls back a failed migration and throws", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fail.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const badMigration: Migration = {
       version: 999,
       name: "will_fail",
-      up() {
+      async up() {
         throw new Error("Intentional failure");
       },
     };
 
-    expect(() => runMigrations(db, [...allMigrations, badMigration])).toThrow(
+    await expect(runMigrations(db, [...allMigrations, badMigration])).rejects.toThrow(
       "Migration 999 (will_fail) failed",
     );
 
-    const exists = db.prepare("SELECT 1 FROM schema_migrations WHERE version = 999").get();
+    const exists = await rawSql(db).get(sql`SELECT 1 FROM schema_migrations WHERE version = 999`);
     expect(exists).toBeUndefined();
   });
 });
@@ -385,9 +404,9 @@ describe("Schema upgrade", () => {
 // ---------------------------------------------------------------------------
 
 describe("Idempotent seeding", () => {
-  it("seeds successfully on first call", () => {
+  it("seeds successfully on first call", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "idempotent.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const config: AppConfig = {
       host: "127.0.0.1",
@@ -427,13 +446,13 @@ outputModalities: ["text"],
       ],
     };
 
-    seedFromConfig(config);
-    expect(getAllModels()).toHaveLength(1);
+    await seedFromConfig(config);
+    expect(await getAllModels()).toHaveLength(1);
   });
 
-  it("throws on second seed attempt (duplicate keys)", () => {
+  it("throws on second seed attempt (duplicate keys)", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "double-seed.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     const config: AppConfig = {
       host: "127.0.0.1",
@@ -473,7 +492,7 @@ outputModalities: ["text"],
       ],
     };
 
-    seedFromConfig(config);
-    expect(() => seedFromConfig(config)).toThrow();
+    await seedFromConfig(config);
+    await expect(seedFromConfig(config)).rejects.toThrow();
   });
 });

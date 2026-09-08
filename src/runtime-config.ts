@@ -13,8 +13,59 @@ import {
 } from "./db/repository.js";
 import type { ChainModelRow, GatewayConfigRow, ModelRow } from "./db/types.js";
 
+/** Coerce a stored integer (0/1) boolean column to a `boolean`. */
 function fromSqlBool(value: number): boolean {
   return value === 1;
+}
+
+/**
+ * CamelCase + native-boolean view of the `gateway_config` row as returned by
+ * the Drizzle repository. The persisted row type in `src/db/types.ts` still uses
+ * snake_case + integer booleans (the legacy shape); this view reflects what the
+ * Drizzle queries actually return so property access is type-safe here.
+ */
+interface GatewayConfigView {
+  id: number;
+  defaultModel: string | null;
+  requestTimeoutMs: number;
+  maxRetries: number;
+  maxBodySizeKb: number;
+  gatewayAuthTokenEnv: string | null;
+  healthProbeEnabled: boolean;
+  corsOrigin: string | null;
+  copilotProxyEnabled: boolean;
+  copilotProxyRequireTokenAuth: boolean;
+  copilotProxyTokenTtlSeconds: number;
+  copilotProxyHeartbeatIntervalMs: number;
+  copilotProxyHeartbeatTimeoutMs: number;
+  copilotProxyMaxInflightPerConnection: number;
+  /** Already-parsed array (Drizzle JSON mode); may be a string for legacy rows. */
+  copilotProxyAllowedPrefixes: string[] | string;
+  workspaceEnabled: boolean;
+  rateLimitRpm: number;
+  copilotImportEnabled: boolean;
+  /** Already-parsed object (Drizzle JSON mode); may be a string for legacy rows. */
+  copilotImportModelFilter: CopilotImportModelFilter | string;
+  circuitBreakerFailureThreshold: number;
+  circuitBreakerCooldownMs: number;
+  rateLimitMapMaxEntries: number;
+  healthProbeQuorum: string;
+}
+
+/** Coerce a possibly-string legacy JSON column value into an array of strings. */
+function toStringArray(value: string[] | string): string[] {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+      return parsed;
+    }
+  } catch {
+    // Fall through.
+  }
+  return [];
 }
 
 function createDefaultGatewayConfigRow(): GatewayConfigRow {
@@ -48,15 +99,58 @@ function createDefaultGatewayConfigRow(): GatewayConfigRow {
   };
 }
 
-function ensureGatewayConfigRow(): GatewayConfigRow {
-  const existing = getGatewayConfig();
+/**
+ * Map a persisted `gateway_config` row (snake_case column names, integer-encoded
+ * booleans, JSON stored as TEXT) into the camelCase `GatewayConfigView` this
+ * module consumes (native booleans). The raw-SQL repository returns the legacy
+ * snake_case shape; this mapper performs the actual key + type conversion that
+ * the `as unknown as GatewayConfigView` cast alone does not.
+ */
+function mapGatewayConfigView(row: GatewayConfigRow): GatewayConfigView {
+  return {
+    id: row.id,
+    defaultModel: row.default_model,
+    requestTimeoutMs: row.request_timeout_ms,
+    maxRetries: row.max_retries,
+    maxBodySizeKb: row.max_body_size_kb,
+    gatewayAuthTokenEnv: row.gateway_auth_token_env,
+    healthProbeEnabled: fromSqlBool(row.health_probe_enabled),
+    corsOrigin: row.cors_origin,
+    copilotProxyEnabled: fromSqlBool(row.copilot_proxy_enabled),
+    copilotProxyRequireTokenAuth: fromSqlBool(row.copilot_proxy_require_token_auth),
+    copilotProxyTokenTtlSeconds: row.copilot_proxy_token_ttl_seconds,
+    copilotProxyHeartbeatIntervalMs: row.copilot_proxy_heartbeat_interval_ms,
+    copilotProxyHeartbeatTimeoutMs: row.copilot_proxy_heartbeat_timeout_ms,
+    copilotProxyMaxInflightPerConnection: row.copilot_proxy_max_inflight_per_connection,
+    copilotProxyAllowedPrefixes: row.copilot_proxy_allowed_prefixes,
+    workspaceEnabled: fromSqlBool(row.workspace_enabled),
+    rateLimitRpm: row.rate_limit_rpm,
+    copilotImportEnabled: fromSqlBool(row.copilot_import_enabled),
+    copilotImportModelFilter: row.copilot_import_model_filter,
+    circuitBreakerFailureThreshold: row.circuit_breaker_failure_threshold,
+    circuitBreakerCooldownMs: row.circuit_breaker_cooldown_ms,
+    rateLimitMapMaxEntries: row.rate_limit_map_max_entries,
+    healthProbeQuorum: row.health_probe_quorum,
+  };
+}
+
+/**
+ * Ensure the `gateway_config` singleton row exists, inserting defaults when it
+ * does not. Returns the row as a camelCase view (booleans native, JSON columns
+ * auto-parsed).
+ */
+async function ensureGatewayConfigRow(): Promise<GatewayConfigView> {
+  const existing = await getGatewayConfig();
   if (existing) {
-    return existing;
+    return mapGatewayConfigView(existing);
   }
 
   const defaults = createDefaultGatewayConfigRow();
-  insertGatewayConfig(defaults);
-  return defaults;
+  await insertGatewayConfig(defaults);
+  // Re-read so the returned row carries the persisted values (and any DB
+  // defaults) rather than the in-memory `defaults` object.
+  const inserted = await getGatewayConfig();
+  return mapGatewayConfigView(inserted ?? defaults);
 }
 
 function parseCorsOrigin(value: string | null): string | string[] | undefined {
@@ -80,25 +174,33 @@ function parseCorsOrigin(value: string | null): string | string[] | undefined {
  * Parse the `copilot_import_model_filter` JSON column into the
  * `{ include?, exclude? }` shape. Falls back to an empty filter on any parse
  * error or shape mismatch, mirroring `parseCorsOrigin`'s defensive stance.
+ *
+ * Accepts either an already-parsed object (Drizzle JSON mode) or a raw JSON
+ * string (legacy/default rows).
  */
-function parseModelFilter(value: string): CopilotImportModelFilter {
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      const filter: CopilotImportModelFilter = {};
-      if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
-        filter.include = obj.include;
-      }
-      if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
-        filter.exclude = obj.exclude;
-      }
-      return filter;
+function parseModelFilter(value: CopilotImportModelFilter | string): CopilotImportModelFilter {
+  const parsed: unknown = typeof value === "string" ? safeJsonParse(value) : value;
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    const filter: CopilotImportModelFilter = {};
+    if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
+      filter.include = obj.include;
     }
-  } catch {
-    // Fall through to the empty filter.
+    if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
+      filter.exclude = obj.exclude;
+    }
+    return filter;
   }
   return {};
+}
+
+/** Best-effort JSON parse returning `null` on failure. */
+function safeJsonParse(value: string): unknown {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -199,13 +301,13 @@ function mapChainModels(
  * NOT refreshed here; they are governed by the gateway-config singleton and are
  * not changed by model/chain writes.
  */
-export function refreshRuntimeModels(config: AppConfig, env: NodeJS.ProcessEnv): void {
-  const models = getModelsFiltered({ source: "static" }).map((row) => mapDbModelToGatewayModel(row, env));
+export async function refreshRuntimeModels(config: AppConfig, env: NodeJS.ProcessEnv): Promise<void> {
+  const models = (await getModelsFiltered({ source: "static" })).map((row) => mapDbModelToGatewayModel(row, env));
   const modelByName = new Map(models.map((model) => [model.name, model]));
 
-  const modelChains = getAllChains().map((chainRow) => {
+  const modelChains = await Promise.all((await getAllChains()).map(async (chainRow) => {
     const chainModels = mapChainModels(
-      getChainModels(chainRow.name).sort((left, right) => left.position - right.position),
+      (await getChainModels(chainRow.name)).sort((left, right) => left.position - right.position),
       modelByName,
       chainRow.timeout_ms,
       chainRow.max_retries,
@@ -224,7 +326,7 @@ export function refreshRuntimeModels(config: AppConfig, env: NodeJS.ProcessEnv):
       activeModels,
       totalModels: chainModels.length,
     };
-  });
+  }));
 
   config.models = models;
   config.modelChains = modelChains;
@@ -255,8 +357,12 @@ export function refreshRuntimeModels(config: AppConfig, env: NodeJS.ProcessEnv):
  * `applyDatabaseFallbackConfig` (a null `default_model` column leaves the
  * in-memory value unchanged).
  */
-export function refreshGatewaySettings(config: AppConfig, _env: NodeJS.ProcessEnv): void {
-  const row = getGatewayConfig();
+export async function refreshGatewaySettings(config: AppConfig, _env: NodeJS.ProcessEnv): Promise<void> {
+  const existing = await getGatewayConfig();
+  if (!existing) {
+    return;
+  }
+  const row = mapGatewayConfigView(existing);
   if (!row) {
     // No singleton row yet (should not happen post-bootstrap, but defensive):
     // leave the in-memory config untouched, parity with getGatewayConfig
@@ -264,56 +370,56 @@ export function refreshGatewaySettings(config: AppConfig, _env: NodeJS.ProcessEn
     return;
   }
 
-  config.requestTimeoutMs = row.request_timeout_ms;
-  config.maxRetries = row.max_retries;
-  config.circuitBreakerFailureThreshold = row.circuit_breaker_failure_threshold;
-  config.circuitBreakerCooldownMs = row.circuit_breaker_cooldown_ms;
-  config.healthProbeEnabled = fromSqlBool(row.health_probe_enabled);
-  config.healthProbeQuorum = parseHealthProbeQuorum(row.health_probe_quorum);
+  config.requestTimeoutMs = row.requestTimeoutMs;
+  config.maxRetries = row.maxRetries;
+  config.circuitBreakerFailureThreshold = row.circuitBreakerFailureThreshold;
+  config.circuitBreakerCooldownMs = row.circuitBreakerCooldownMs;
+  config.healthProbeEnabled = row.healthProbeEnabled;
+  config.healthProbeQuorum = parseHealthProbeQuorum(row.healthProbeQuorum);
 
   // Only override the default model when the column is non-null, mirroring
   // applyDatabaseFallbackConfig:278 — a null column leaves the existing value.
-  if (row.default_model !== null) {
-    config.defaultModel = row.default_model;
+  if (row.defaultModel !== null) {
+    config.defaultModel = row.defaultModel;
   }
 }
 
-export function applyDatabaseFallbackConfig(
+export async function applyDatabaseFallbackConfig(
   baseConfig: AppConfig,
   _sourcePresence: ConfigSourcePresence,
   env: NodeJS.ProcessEnv = process.env,
-): AppConfig {
-  const gatewayConfig = ensureGatewayConfigRow();
+): Promise<AppConfig> {
+  const gatewayConfig = await ensureGatewayConfigRow();
 
   const config: AppConfig = {
     ...baseConfig,
-    requestTimeoutMs: gatewayConfig.request_timeout_ms,
-    maxRetries: gatewayConfig.max_retries,
-    maxBodySizeKb: gatewayConfig.max_body_size_kb,
-    healthProbeEnabled: gatewayConfig.health_probe_enabled === 1,
+    requestTimeoutMs: gatewayConfig.requestTimeoutMs,
+    maxRetries: gatewayConfig.maxRetries,
+    maxBodySizeKb: gatewayConfig.maxBodySizeKb,
+    healthProbeEnabled: gatewayConfig.healthProbeEnabled,
     copilotProxy: {
-      enabled: gatewayConfig.copilot_proxy_enabled === 1,
-      requireTokenAuth: gatewayConfig.copilot_proxy_require_token_auth === 1,
-      tokenTtlSeconds: gatewayConfig.copilot_proxy_token_ttl_seconds,
-      heartbeatIntervalMs: gatewayConfig.copilot_proxy_heartbeat_interval_ms,
-      heartbeatTimeoutMs: gatewayConfig.copilot_proxy_heartbeat_timeout_ms,
-      maxInflightPerConnection: gatewayConfig.copilot_proxy_max_inflight_per_connection,
-      allowedPrefixes: JSON.parse(gatewayConfig.copilot_proxy_allowed_prefixes) as string[],
+      enabled: gatewayConfig.copilotProxyEnabled,
+      requireTokenAuth: gatewayConfig.copilotProxyRequireTokenAuth,
+      tokenTtlSeconds: gatewayConfig.copilotProxyTokenTtlSeconds,
+      heartbeatIntervalMs: gatewayConfig.copilotProxyHeartbeatIntervalMs,
+      heartbeatTimeoutMs: gatewayConfig.copilotProxyHeartbeatTimeoutMs,
+      maxInflightPerConnection: gatewayConfig.copilotProxyMaxInflightPerConnection,
+      allowedPrefixes: toStringArray(gatewayConfig.copilotProxyAllowedPrefixes),
       // The DB gateway_config row does not store a max_tokens column; carry
       // the cap resolved from YAML/env (default 10,000) through the DB fallback.
       maxTokens: baseConfig.copilotProxy?.maxTokens ?? 10_000,
     },
     workspace: {
-      enabled: gatewayConfig.workspace_enabled === 1,
+      enabled: gatewayConfig.workspaceEnabled,
     },
-    rateLimitRpm: gatewayConfig.rate_limit_rpm,
-    circuitBreakerFailureThreshold: gatewayConfig.circuit_breaker_failure_threshold,
-    circuitBreakerCooldownMs: gatewayConfig.circuit_breaker_cooldown_ms,
-    rateLimitMapMaxEntries: gatewayConfig.rate_limit_map_max_entries,
-    healthProbeQuorum: parseHealthProbeQuorum(gatewayConfig.health_probe_quorum),
+    rateLimitRpm: gatewayConfig.rateLimitRpm,
+    circuitBreakerFailureThreshold: gatewayConfig.circuitBreakerFailureThreshold,
+    circuitBreakerCooldownMs: gatewayConfig.circuitBreakerCooldownMs,
+    rateLimitMapMaxEntries: gatewayConfig.rateLimitMapMaxEntries,
+    healthProbeQuorum: parseHealthProbeQuorum(gatewayConfig.healthProbeQuorum),
     copilotImport: {
-      enabled: gatewayConfig.copilot_import_enabled === 1,
-      modelFilter: parseModelFilter(gatewayConfig.copilot_import_model_filter),
+      enabled: gatewayConfig.copilotImportEnabled,
+      modelFilter: parseModelFilter(gatewayConfig.copilotImportModelFilter),
     },
     models: [],
     modelChains: [],
@@ -323,25 +429,25 @@ export function applyDatabaseFallbackConfig(
   // refreshRuntimeModels runs BEFORE refreshGatewaySettings so the
   // model-derived config.upstreamBaseUrl is current before the scalar
   // default_model is written (Q2).
-  refreshRuntimeModels(config, env);
-  refreshGatewaySettings(config, env);
+  await refreshRuntimeModels(config, env);
+  await refreshGatewaySettings(config, env);
   config.upstreamBaseUrl = config.models[0]?.baseUrl ?? baseConfig.upstreamBaseUrl;
 
-  if (gatewayConfig.default_model !== null) {
-    config.defaultModel = gatewayConfig.default_model;
+  if (gatewayConfig.defaultModel !== null) {
+    config.defaultModel = gatewayConfig.defaultModel;
   }
 
-  if (gatewayConfig.gateway_auth_token_env !== null) {
-    config.gatewayAuthTokenEnv = gatewayConfig.gateway_auth_token_env;
+  if (gatewayConfig.gatewayAuthTokenEnv !== null) {
+    config.gatewayAuthTokenEnv = gatewayConfig.gatewayAuthTokenEnv;
   }
 
-  const corsOrigin = parseCorsOrigin(gatewayConfig.cors_origin);
+  const corsOrigin = parseCorsOrigin(gatewayConfig.corsOrigin);
   if (corsOrigin !== undefined) {
     config.corsOrigin = corsOrigin;
   }
 
-  if (gatewayConfig.gateway_auth_token_env) {
-    const token = env[gatewayConfig.gateway_auth_token_env];
+  if (gatewayConfig.gatewayAuthTokenEnv) {
+    const token = env[gatewayConfig.gatewayAuthTokenEnv];
     if (token) {
       config.gatewayAuthToken = token;
     }

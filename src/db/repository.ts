@@ -1,9 +1,9 @@
 /**
  * Repository layer that abstracts database reads and writes.
  *
- * All functions use the singleton database connection from `src/db/index.ts`.
- * Status transitions are logged at INFO level with structured fields per
- * REQ-LIFECYCLE-009 and REQ-CHAIN-010.
+ * All functions use the singleton Drizzle database connection from
+ * `src/db/client.ts`. Status transitions are logged at INFO level with
+ * structured fields per REQ-LIFECYCLE-009 and REQ-CHAIN-010.
  */
 
 import type {
@@ -12,8 +12,8 @@ import type {
   ChainModelRow,
   GatewayConfigRow,
 } from "./types.js";
-import type { SQLInputValue } from "node:sqlite";
-import { getDatabase } from "./index.js";
+import { sql } from "drizzle-orm";
+import { getDatabase } from "./client.js";
 import type { LoggerLike } from "../upstream/transport.js";
 
 // ---------------------------------------------------------------------------
@@ -26,11 +26,23 @@ function nowSeconds(): number {
 }
 
 /**
- * Normalize the result of `.get()` from `undefined` (node:sqlite convention)
+ * Normalize the result of a `.get()`-style query from `undefined` (no row)
  * to `null`, so callers see a consistent "not found" value.
  */
 function nullIfUndefined<T>(value: T | undefined): T | null {
   return value === undefined ? null : value;
+}
+
+/**
+ * Structural view of the raw-SQL methods the repository needs. The union
+ * `DrizzleDb` exposes SQLite-only (`run`/`all`) and Postgres-only (`execute`)
+ * members, which TypeScript cannot reconcile on a union. All methods exist on
+ * both dialects at runtime; this structural cast lets us call through the union.
+ */
+interface RawSqlDb {
+  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
+  get(query: ReturnType<typeof sql>): Promise<unknown>;
+  run(query: ReturnType<typeof sql>): Promise<unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -73,80 +85,55 @@ export function initRepositoryLogger(logger: LoggerLike): void {
 /**
  * Return all models from the database.
  */
-export function getAllModels(): ModelRow[] {
+export async function getAllModels(): Promise<ModelRow[]> {
   const db = getDatabase();
-  return db
-    .prepare("SELECT * FROM models ORDER BY name")
-    .all() as unknown as ModelRow[];
+  const raw = db as unknown as RawSqlDb;
+  return raw.all(sql`SELECT * FROM models ORDER BY name`) as Promise<ModelRow[]>;
 }
 
 /**
  * Look up a single model by its primary key.
  * Returns `null` when no matching row exists.
  */
-export function getModelByName(name: string): ModelRow | null {
+export async function getModelByName(name: string): Promise<ModelRow | null> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
   return nullIfUndefined(
-    db
-      .prepare("SELECT * FROM models WHERE name = ?")
-      .get(name) as unknown as ModelRow | undefined,
+    (await raw.get(sql`SELECT * FROM models WHERE name = ${name}`)) as ModelRow | undefined,
   );
 }
 
 /**
  * Return only models with `status = 'active'`.
  */
-export function getActiveModels(): ModelRow[] {
+export async function getActiveModels(): Promise<ModelRow[]> {
   const db = getDatabase();
-  return db
-    .prepare("SELECT * FROM models WHERE status = 'active' ORDER BY name")
-    .all() as unknown as ModelRow[];
+  const raw = db as unknown as RawSqlDb;
+  return raw.all(sql`SELECT * FROM models WHERE status = 'active' ORDER BY name`) as Promise<ModelRow[]>;
 }
 
 /**
  * Insert a new model row.
  * Throws if a model with the same `name` already exists (PRIMARY KEY conflict).
  */
-export function insertModel(model: ModelRow): void {
+export async function insertModel(model: ModelRow): Promise<void> {
   const db = getDatabase();
-  db.prepare(
-    `INSERT INTO models (
+  const raw = db as unknown as RawSqlDb;
+  await raw.run(sql`
+    INSERT INTO models (
        name, upstream_model, base_url, api_key_env, owned_by, created,
        supports_tools, supports_streaming, input_modalities, output_modalities, unknown_field_mode,
        unknown_field_window_requests, source, source_prefix, connection_id,
        status, status_reason, status_changed_at, capabilities_json, max_input_tokens, upstream_surface, updated_at
      ) VALUES (
-       ?, ?, ?, ?, ?, ?,
-       ?, ?, ?, ?, ?,
-       ?, ?, ?, ?,
-       ?, ?, ?, ?, ?, ?, ?
-     )`,
-  ).run(
-    model.name,
-    model.upstream_model,
-    model.base_url,
-    model.api_key_env,
-    model.owned_by,
-    model.created,
-    model.supports_tools,
-    model.supports_streaming,
-    model.input_modalities,
-    model.output_modalities,
-    model.unknown_field_mode,
-    model.unknown_field_window_requests,
-    model.source,
-    model.source_prefix,
-    model.connection_id,
-    model.status,
-    model.status_reason,
-    model.status_changed_at,
-    model.capabilities_json,
-    // Coerce undefined → null; node:sqlite rejects undefined but accepts null,
-    // and the column is nullable (NULL = "context window unknown").
-    model.max_input_tokens ?? null,
-    model.upstream_surface,
-    model.updated_at,
-  );
+       ${model.name}, ${model.upstream_model}, ${model.base_url}, ${model.api_key_env}, ${model.owned_by}, ${model.created},
+       ${model.supports_tools}, ${model.supports_streaming}, ${model.input_modalities}, ${model.output_modalities}, ${model.unknown_field_mode},
+       ${model.unknown_field_window_requests}, ${model.source}, ${model.source_prefix}, ${model.connection_id},
+       ${model.status}, ${model.status_reason}, ${model.status_changed_at}, ${model.capabilities_json},
+       ${model.max_input_tokens ?? null},
+       ${model.upstream_surface}, ${model.updated_at}
+     )
+  `);
 }
 
 /**
@@ -155,14 +142,15 @@ export function insertModel(model: ModelRow): void {
  * Per REQ-LIFECYCLE-009, status transitions are logged with the model name,
  * old status, new status, reason, and timestamp.
  */
-export function updateModelStatus(
+export async function updateModelStatus(
   name: string,
   status: "active" | "inactive",
   reason: string,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  const existing = getModelByName(name);
+  const existing = await getModelByName(name);
   if (!existing) {
     throw new Error(`Cannot update status: model '${name}' not found`);
   }
@@ -170,11 +158,11 @@ export function updateModelStatus(
   const oldStatus = existing.status;
   const now = nowSeconds();
 
-  db.prepare(
-    `UPDATE models
-     SET status = ?, status_reason = ?, status_changed_at = ?, updated_at = ?
-     WHERE name = ?`,
-  ).run(status, reason, now, now, name);
+  await raw.run(sql`
+    UPDATE models
+    SET status = ${status}, status_reason = ${reason}, status_changed_at = ${now}, updated_at = ${now}
+    WHERE name = ${name}
+  `);
 
   repositoryLogger.info(
     {
@@ -193,29 +181,29 @@ export function updateModelStatus(
  * Update a model's connection ID and capabilities (used for Copilot proxy
  * registration / reconnection).
  */
-export function updateModelConnection(
+export async function updateModelConnection(
   name: string,
   connectionId: string | null,
   capabilitiesJson: string | null,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
   const now = nowSeconds();
 
-  db.prepare(
-    `UPDATE models
-     SET connection_id = ?, capabilities_json = ?, updated_at = ?
-     WHERE name = ?`,
-  ).run(connectionId, capabilitiesJson, now, name);
+  await raw.run(sql`
+    UPDATE models
+    SET connection_id = ${connectionId}, capabilities_json = ${capabilitiesJson}, updated_at = ${now}
+    WHERE name = ${name}
+  `);
 }
 
 /**
  * Return all models associated with the given Copilot proxy connection ID.
  */
-export function getModelsByConnection(connectionId: string): ModelRow[] {
+export async function getModelsByConnection(connectionId: string): Promise<ModelRow[]> {
   const db = getDatabase();
-  return db
-    .prepare("SELECT * FROM models WHERE connection_id = ? ORDER BY name")
-    .all(connectionId) as unknown as ModelRow[];
+  const raw = db as unknown as RawSqlDb;
+  return raw.all(sql`SELECT * FROM models WHERE connection_id = ${connectionId} ORDER BY name`) as Promise<ModelRow[]>;
 }
 
 /**
@@ -227,58 +215,40 @@ export function getModelsByConnection(connectionId: string): ModelRow[] {
  *   connection ID, capabilities, and `status_reason="Copilot proxy reconnected"`.
  * - If no matching inactive model exists, insert a new row.
  */
-export function reactivateOrInsertModel(model: ModelRow): void {
+export async function reactivateOrInsertModel(model: ModelRow): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
   const existing = nullIfUndefined(
-    db
-      .prepare(
-        "SELECT * FROM models WHERE name = ? AND source = 'copilot-proxy'",
-      )
-      .get(model.name) as unknown as ModelRow | undefined,
+    (await raw.get(sql`SELECT * FROM models WHERE name = ${model.name} AND source = 'copilot-proxy'`)) as
+      | ModelRow
+      | undefined,
   );
 
   if (existing && existing.status === "inactive") {
     // Reactivate: update status, connection, capabilities.
     const now = nowSeconds();
-    db.prepare(
-      `UPDATE models
-       SET status = 'active',
-           status_reason = 'Copilot proxy reconnected',
-           status_changed_at = ?,
-           connection_id = ?,
-           capabilities_json = ?,
-           updated_at = ?,
-           upstream_model = ?,
-           base_url = ?,
-           api_key_env = ?,
-           owned_by = ?,
-           supports_tools = ?,
-           supports_streaming = ?,
-           input_modalities = ?,
-           output_modalities = ?,
-           unknown_field_mode = ?,
-           unknown_field_window_requests = ?,
-           source_prefix = ?
-       WHERE name = ?`,
-    ).run(
-      now,
-      model.connection_id,
-      model.capabilities_json,
-      now,
-      model.upstream_model,
-      model.base_url,
-      model.api_key_env,
-      model.owned_by,
-      model.supports_tools,
-      model.supports_streaming,
-      model.input_modalities,
-      model.output_modalities,
-      model.unknown_field_mode,
-      model.unknown_field_window_requests,
-      model.source_prefix,
-      model.name,
-    );
+    await raw.run(sql`
+      UPDATE models
+      SET status = 'active',
+          status_reason = 'Copilot proxy reconnected',
+          status_changed_at = ${now},
+          connection_id = ${model.connection_id},
+          capabilities_json = ${model.capabilities_json},
+          updated_at = ${now},
+          upstream_model = ${model.upstream_model},
+          base_url = ${model.base_url},
+          api_key_env = ${model.api_key_env},
+          owned_by = ${model.owned_by},
+          supports_tools = ${model.supports_tools},
+          supports_streaming = ${model.supports_streaming},
+          input_modalities = ${model.input_modalities},
+          output_modalities = ${model.output_modalities},
+          unknown_field_mode = ${model.unknown_field_mode},
+          unknown_field_window_requests = ${model.unknown_field_window_requests},
+          source_prefix = ${model.source_prefix}
+      WHERE name = ${model.name}
+    `);
 
     repositoryLogger.info(
       {
@@ -293,12 +263,12 @@ export function reactivateOrInsertModel(model: ModelRow): void {
     );
   } else if (!existing) {
     // No row at all — insert fresh.
-    insertModel(model);
+    await insertModel(model);
   }
   // If existing and already active, we still update the connection/capabilities
   // but do not log a status transition (no status change).
   else {
-    updateModelConnection(
+    await updateModelConnection(
       model.name,
       model.connection_id,
       model.capabilities_json,
@@ -313,36 +283,33 @@ export function reactivateOrInsertModel(model: ModelRow): void {
 /**
  * Return all chains from the database.
  */
-export function getAllChains(): ModelChainRow[] {
+export async function getAllChains(): Promise<ModelChainRow[]> {
   const db = getDatabase();
-  return db
-    .prepare("SELECT * FROM model_chains ORDER BY name")
-    .all() as unknown as ModelChainRow[];
+  const raw = db as unknown as RawSqlDb;
+  return raw.all(sql`SELECT * FROM model_chains ORDER BY name`) as Promise<ModelChainRow[]>;
 }
 
 /**
  * Look up a single chain by its primary key.
  * Returns `null` when no matching row exists.
  */
-export function getChainByName(name: string): ModelChainRow | null {
+export async function getChainByName(name: string): Promise<ModelChainRow | null> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
   return nullIfUndefined(
-    db
-      .prepare("SELECT * FROM model_chains WHERE name = ?")
-      .get(name) as unknown as ModelChainRow | undefined,
+    (await raw.get(sql`SELECT * FROM model_chains WHERE name = ${name}`)) as
+      | ModelChainRow
+      | undefined,
   );
 }
 
 /**
  * Return the ordered list of chain-model associations for a given chain.
  */
-export function getChainModels(chainName: string): ChainModelRow[] {
+export async function getChainModels(chainName: string): Promise<ChainModelRow[]> {
   const db = getDatabase();
-  return db
-    .prepare(
-      "SELECT * FROM chain_models WHERE chain_name = ? ORDER BY position",
-    )
-    .all(chainName) as unknown as ChainModelRow[];
+  const raw = db as unknown as RawSqlDb;
+  return raw.all(sql`SELECT * FROM chain_models WHERE chain_name = ${chainName} ORDER BY position`) as Promise<ChainModelRow[]>;
 }
 
 /**
@@ -350,43 +317,25 @@ export function getChainModels(chainName: string): ChainModelRow[] {
  * Note: This function does NOT manage its own transaction. The caller is
  * responsible for wrapping calls in a transaction if atomicity is required.
  */
-export function insertChain(
+export async function insertChain(
   chain: ModelChainRow,
   models: ChainModelRow[],
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  const insertChainStmt = db.prepare(
-    `INSERT INTO model_chains (
+  await raw.run(sql`
+    INSERT INTO model_chains (
        name, timeout_ms, max_retries, chain_timeout_ms,
        status, status_reason, status_changed_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-
-  const insertModelStmt = db.prepare(
-    `INSERT INTO chain_models (chain_name, position, model_name, timeout_ms, max_retries)
-     VALUES (?, ?, ?, ?, ?)`,
-  );
-
-  insertChainStmt.run(
-    chain.name,
-    chain.timeout_ms,
-    chain.max_retries,
-    chain.chain_timeout_ms,
-    chain.status,
-    chain.status_reason,
-    chain.status_changed_at,
-    chain.updated_at,
-  );
+     ) VALUES (${chain.name}, ${chain.timeout_ms}, ${chain.max_retries}, ${chain.chain_timeout_ms}, ${chain.status}, ${chain.status_reason}, ${chain.status_changed_at}, ${chain.updated_at})
+  `);
 
   for (const m of models) {
-    insertModelStmt.run(
-      m.chain_name,
-      m.position,
-      m.model_name,
-      m.timeout_ms,
-      m.max_retries,
-    );
+    await raw.run(sql`
+      INSERT INTO chain_models (chain_name, position, model_name, timeout_ms, max_retries)
+      VALUES (${m.chain_name}, ${m.position}, ${m.model_name}, ${m.timeout_ms}, ${m.max_retries})
+    `);
   }
 }
 
@@ -396,14 +345,15 @@ export function insertChain(
  * Per REQ-LIFECYCLE-009 / REQ-CHAIN-010, status transitions are logged with
  * the chain name, old status, new status, reason, and timestamp.
  */
-export function updateChainStatus(
+export async function updateChainStatus(
   name: string,
   status: "active" | "degraded" | "inactive",
   reason: string,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  const existing = getChainByName(name);
+  const existing = await getChainByName(name);
   if (!existing) {
     throw new Error(`Cannot update status: chain '${name}' not found`);
   }
@@ -411,11 +361,11 @@ export function updateChainStatus(
   const oldStatus = existing.status;
   const now = nowSeconds();
 
-  db.prepare(
-    `UPDATE model_chains
-     SET status = ?, status_reason = ?, status_changed_at = ?, updated_at = ?
-     WHERE name = ?`,
-  ).run(status, reason, now, now, name);
+  await raw.run(sql`
+    UPDATE model_chains
+    SET status = ${status}, status_reason = ${reason}, status_changed_at = ${now}, updated_at = ${now}
+    WHERE name = ${name}
+  `);
 
   repositoryLogger.info(
     {
@@ -435,14 +385,13 @@ export function updateChainStatus(
  * Used to recalculate chain statuses when a model's status changes
  * (REQ-CHAIN-007).
  */
-export function getChainsReferencingModel(modelName: string): string[] {
+export async function getChainsReferencingModel(modelName: string): Promise<string[]> {
   const db = getDatabase();
-  const rows = db
-    .prepare(
-      "SELECT DISTINCT chain_name FROM chain_models WHERE model_name = ? ORDER BY chain_name",
-    )
-    .all(modelName) as unknown as { chain_name: string }[];
-  return rows.map((r) => r.chain_name);
+  const raw = db as unknown as RawSqlDb;
+  const rows = (await raw.all(sql`SELECT DISTINCT chain_name FROM chain_models WHERE model_name = ${modelName} ORDER BY chain_name`)) as
+    | { chain_name: string }[]
+    | undefined;
+  return (rows ?? []).map((r) => r.chain_name);
 }
 
 /**
@@ -450,11 +399,12 @@ export function getChainsReferencingModel(modelName: string): string[] {
  * primary key). Only the keys present in `partial` are updated; other columns
  * remain unchanged.  `updated_at` is always set to the current timestamp.
  */
-export function updateModel(
+export async function updateModel(
   name: string,
   partial: Partial<Omit<ModelRow, "name">>,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
   const allowedKeys: ReadonlyArray<keyof Omit<ModelRow, "name">> = [
     "upstream_model",
@@ -480,30 +430,28 @@ export function updateModel(
     "updated_at",
   ];
 
-  const setClauses: string[] = [];
-  const values: SQLInputValue[] = [];
-
+  // Build one SQL fragment per updated column, binding the value as a parameter.
+  // Each fragment is `column = ${value}`; sql.raw emits the column name as a
+  // safe identifier (it comes from the static allowedKeys allowlist, not user
+  // input), and ${value} is a bound parameter.
+  const fragments: ReturnType<typeof sql>[] = [];
   for (const key of allowedKeys) {
     if (key in partial) {
-      setClauses.push(`${key} = ?`);
-      values.push(partial[key] as SQLInputValue);
+      const value = partial[key] as unknown;
+      fragments.push(sql`${sql.raw(key as string)} = ${value}`);
     }
   }
 
-  if (setClauses.length === 0) {
+  if (fragments.length === 0) {
     return; // Nothing to update.
   }
 
   // Always bump updated_at unless the caller explicitly set it.
   if (!("updated_at" in partial)) {
-    setClauses.push("updated_at = ?");
-    values.push(nowSeconds());
+    fragments.push(sql`updated_at = ${nowSeconds()}`);
   }
 
-  values.push(name); // WHERE name = ?
-
-  db.prepare(`UPDATE models SET ${setClauses.join(", ")} WHERE name = ?`)
-    .run(...values);
+  await raw.run(sql`UPDATE models SET ${sql.join(fragments, sql`, `)} WHERE name = ${name}`);
 }
 
 /**
@@ -511,9 +459,10 @@ export function updateModel(
  * CASCADE will remove any chain_models rows referencing this model.
  * After deletion, the caller should recalculate affected chain statuses.
  */
-export function deleteModel(name: string): void {
+export async function deleteModel(name: string): Promise<void> {
   const db = getDatabase();
-  db.prepare("DELETE FROM models WHERE name = ?").run(name);
+  const raw = db as unknown as RawSqlDb;
+  await raw.run(sql`DELETE FROM models WHERE name = ${name}`);
 }
 
 /**
@@ -521,27 +470,22 @@ export function deleteModel(name: string): void {
  * Both parameters are optional; when omitted, no filter is applied for that
  * dimension.
  */
-export function getModelsFiltered(
+export async function getModelsFiltered(
   filters: { status?: string; source?: string },
-): ModelRow[] {
+): Promise<ModelRow[]> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  const clauses: string[] = [];
-  const values: SQLInputValue[] = [];
-
+  const conditions: ReturnType<typeof sql>[] = [];
   if (filters.status) {
-    clauses.push("status = ?");
-    values.push(filters.status);
+    conditions.push(sql`status = ${filters.status}`);
   }
   if (filters.source) {
-    clauses.push("source = ?");
-    values.push(filters.source);
+    conditions.push(sql`source = ${filters.source}`);
   }
 
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  return db
-    .prepare(`SELECT * FROM models ${where} ORDER BY name`)
-    .all(...values) as unknown as ModelRow[];
+  const where = conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
+  return raw.all(sql`SELECT * FROM models ${where} ORDER BY name`) as Promise<ModelRow[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -553,11 +497,12 @@ export function getModelsFiltered(
  * Only the keys present in `partial` are updated; other columns remain
  * unchanged.  `updated_at` is always set to the current timestamp.
  */
-export function updateChain(
+export async function updateChain(
   name: string,
   partial: Partial<Omit<ModelChainRow, "name">>,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
   const allowedKeys: ReadonlyArray<keyof Omit<ModelChainRow, "name">> = [
     "timeout_ms",
@@ -569,64 +514,52 @@ export function updateChain(
     "updated_at",
   ];
 
-  const setClauses: string[] = [];
-  const values: SQLInputValue[] = [];
-
+  const fragments: ReturnType<typeof sql>[] = [];
   for (const key of allowedKeys) {
     if (key in partial) {
-      setClauses.push(`${key} = ?`);
-      values.push(partial[key] as SQLInputValue);
+      const value = partial[key] as unknown;
+      fragments.push(sql`${sql.raw(key as string)} = ${value}`);
     }
   }
 
-  if (setClauses.length === 0) {
+  if (fragments.length === 0) {
     return;
   }
 
   if (!("updated_at" in partial)) {
-    setClauses.push("updated_at = ?");
-    values.push(nowSeconds());
+    fragments.push(sql`updated_at = ${nowSeconds()}`);
   }
 
-  values.push(name);
-
-  db.prepare(`UPDATE model_chains SET ${setClauses.join(", ")} WHERE name = ?`)
-    .run(...values);
+  await raw.run(sql`UPDATE model_chains SET ${sql.join(fragments, sql`, `)} WHERE name = ${name}`);
 }
 
 /**
  * Delete a chain and its associated chain_models rows (CASCADE).
  */
-export function deleteChain(name: string): void {
+export async function deleteChain(name: string): Promise<void> {
   const db = getDatabase();
-  db.prepare("DELETE FROM model_chains WHERE name = ?").run(name);
+  const raw = db as unknown as RawSqlDb;
+  await raw.run(sql`DELETE FROM model_chains WHERE name = ${name}`);
 }
 
 /**
  * Replace the chain_models entries for a given chain.
  * Deletes all existing entries and inserts the new set atomically.
  */
-export function replaceChainModels(
+export async function replaceChainModels(
   chainName: string,
   models: ChainModelRow[],
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  db.prepare("DELETE FROM chain_models WHERE chain_name = ?").run(chainName);
-
-  const insertStmt = db.prepare(
-    `INSERT INTO chain_models (chain_name, position, model_name, timeout_ms, max_retries)
-     VALUES (?, ?, ?, ?, ?)`,
-  );
+  await raw.run(sql`DELETE FROM chain_models WHERE chain_name = ${chainName}`);
 
   for (const m of models) {
-    insertStmt.run(
-      m.chain_name,
-      m.position,
-      m.model_name,
-      m.timeout_ms,
-      m.max_retries,
-    );
+    await raw.run(sql`
+      INSERT INTO chain_models (chain_name, position, model_name, timeout_ms, max_retries)
+      VALUES (${m.chain_name}, ${m.position}, ${m.model_name}, ${m.timeout_ms}, ${m.max_retries})
+    `);
   }
 }
 
@@ -634,34 +567,29 @@ export function replaceChainModels(
  * Return chains filtered by status and/or source of their constituent models.
  * The `source` filter checks whether ANY model in the chain has that source.
  */
-export function getChainsFiltered(
+export async function getChainsFiltered(
   filters: { status?: string; source?: string },
-): ModelChainRow[] {
+): Promise<ModelChainRow[]> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
   if (!filters.status && !filters.source) {
     return getAllChains();
   }
 
-  const clauses: string[] = [];
-  const values: SQLInputValue[] = [];
-
+  const conditions: ReturnType<typeof sql>[] = [];
   if (filters.status) {
-    clauses.push("mc.status = ?");
-    values.push(filters.status);
+    conditions.push(sql`mc.status = ${filters.status}`);
   }
 
   if (filters.source) {
-    clauses.push(
-      "mc.name IN (SELECT DISTINCT cm.chain_name FROM chain_models cm JOIN models m ON cm.model_name = m.name WHERE m.source = ?)",
+    conditions.push(
+      sql`mc.name IN (SELECT DISTINCT cm.chain_name FROM chain_models cm JOIN models m ON cm.model_name = m.name WHERE m.source = ${filters.source})`,
     );
-    values.push(filters.source);
   }
 
-  const where = `WHERE ${clauses.join(" AND ")}`;
-  return db
-    .prepare(`SELECT mc.* FROM model_chains mc ${where} ORDER BY mc.name`)
-    .all(...values) as unknown as ModelChainRow[];
+  const where = sql`WHERE ${sql.join(conditions, sql` AND `)}`;
+  return raw.all(sql`SELECT mc.* FROM model_chains mc ${where} ORDER BY mc.name`) as Promise<ModelChainRow[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -671,12 +599,13 @@ export function getChainsFiltered(
 /**
  * Return the singleton gateway config row, or `null` if none exists yet.
  */
-export function getGatewayConfig(): GatewayConfigRow | null {
+export async function getGatewayConfig(): Promise<GatewayConfigRow | null> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
   return nullIfUndefined(
-    db
-      .prepare("SELECT * FROM gateway_config WHERE id = 1")
-      .get() as unknown as GatewayConfigRow | undefined,
+    (await raw.get(sql`SELECT * FROM gateway_config WHERE id = 1`)) as
+      | GatewayConfigRow
+      | undefined,
   );
 }
 
@@ -684,10 +613,11 @@ export function getGatewayConfig(): GatewayConfigRow | null {
  * Insert the initial gateway config row.
  * Throws if a row already exists (singleton constraint).
  */
-export function insertGatewayConfig(config: GatewayConfigRow): void {
+export async function insertGatewayConfig(config: GatewayConfigRow): Promise<void> {
   const db = getDatabase();
-  db.prepare(
-    `INSERT INTO gateway_config (
+  const raw = db as unknown as RawSqlDb;
+  await raw.run(sql`
+    INSERT INTO gateway_config (
        id, default_model, request_timeout_ms, max_retries, max_body_size_kb,
        gateway_auth_token_env, health_probe_enabled, cors_origin,
        copilot_proxy_enabled, copilot_proxy_require_token_auth,
@@ -699,42 +629,31 @@ export function insertGatewayConfig(config: GatewayConfigRow): void {
        copilot_import_enabled, copilot_import_model_filter,
        circuit_breaker_failure_threshold, circuit_breaker_cooldown_ms,
        rate_limit_map_max_entries, health_probe_quorum
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    config.id,
-    config.default_model,
-    config.request_timeout_ms,
-    config.max_retries,
-    config.max_body_size_kb,
-    config.gateway_auth_token_env,
-    config.health_probe_enabled,
-    config.cors_origin,
-    config.copilot_proxy_enabled,
-    config.copilot_proxy_require_token_auth,
-    config.copilot_proxy_token_ttl_seconds,
-    config.copilot_proxy_heartbeat_interval_ms,
-    config.copilot_proxy_heartbeat_timeout_ms,
-    config.copilot_proxy_max_inflight_per_connection,
-    config.copilot_proxy_allowed_prefixes,
-    config.workspace_enabled,
-    config.rate_limit_rpm,
-    config.copilot_import_enabled,
-    config.copilot_import_model_filter,
-    config.circuit_breaker_failure_threshold,
-    config.circuit_breaker_cooldown_ms,
-    config.rate_limit_map_max_entries,
-    config.health_probe_quorum,
-  );
+     ) VALUES (
+       ${config.id}, ${config.default_model}, ${config.request_timeout_ms}, ${config.max_retries}, ${config.max_body_size_kb},
+       ${config.gateway_auth_token_env}, ${config.health_probe_enabled}, ${config.cors_origin},
+       ${config.copilot_proxy_enabled}, ${config.copilot_proxy_require_token_auth},
+       ${config.copilot_proxy_token_ttl_seconds}, ${config.copilot_proxy_heartbeat_interval_ms},
+       ${config.copilot_proxy_heartbeat_timeout_ms},
+       ${config.copilot_proxy_max_inflight_per_connection},
+       ${config.copilot_proxy_allowed_prefixes},
+       ${config.workspace_enabled}, ${config.rate_limit_rpm},
+       ${config.copilot_import_enabled}, ${config.copilot_import_model_filter},
+       ${config.circuit_breaker_failure_threshold}, ${config.circuit_breaker_cooldown_ms},
+       ${config.rate_limit_map_max_entries}, ${config.health_probe_quorum}
+     )
+  `);
 }
 
 /**
  * Partially update the gateway config singleton row.
  * Only the keys present in `partial` are updated; other columns remain unchanged.
  */
-export function updateGatewayConfig(
+export async function updateGatewayConfig(
   partial: Partial<Omit<GatewayConfigRow, "id">>,
-): void {
+): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
   const allowedKeys: ReadonlyArray<keyof Omit<GatewayConfigRow, "id">> = [
     "default_model",
@@ -761,24 +680,19 @@ export function updateGatewayConfig(
     "health_probe_quorum",
   ];
 
-  const setClauses: string[] = [];
-  const values: SQLInputValue[] = [];
-
+  const fragments: ReturnType<typeof sql>[] = [];
   for (const key of allowedKeys) {
     if (key in partial) {
-      setClauses.push(`${key} = ?`);
-      values.push(partial[key] as SQLInputValue);
+      const value = partial[key] as unknown;
+      fragments.push(sql`${sql.raw(key as string)} = ${value}`);
     }
   }
 
-  if (setClauses.length === 0) {
+  if (fragments.length === 0) {
     return; // Nothing to update.
   }
 
-  values.push(1); // WHERE id = 1
-
-  db.prepare(`UPDATE gateway_config SET ${setClauses.join(", ")} WHERE id = ?`)
-    .run(...values);
+  await raw.run(sql`UPDATE gateway_config SET ${sql.join(fragments, sql`, `)} WHERE id = 1`);
 }
 
 // ---------------------------------------------------------------------------
@@ -795,25 +709,26 @@ export function updateGatewayConfig(
  *
  * The chain row is updated in-place and the transition is logged.
  */
-export function recalculateChainStatus(chainName: string): void {
+export async function recalculateChainStatus(chainName: string): Promise<void> {
   const db = getDatabase();
+  const raw = db as unknown as RawSqlDb;
 
-  const chainModels = getChainModels(chainName);
+  const chainModels = await getChainModels(chainName);
   if (chainModels.length === 0) {
     // Edge case: chain with no models. Treat as inactive.
-    updateChainStatus(chainName, "inactive", "No models in chain");
+    await updateChainStatus(chainName, "inactive", "No models in chain");
     return;
   }
 
   const modelNames = chainModels.map((cm) => cm.model_name);
 
   // Look up the status of each model in the chain.
-  const placeholders = modelNames.map(() => "?").join(", ");
-  const modelRows = db
-    .prepare(`SELECT name, status FROM models WHERE name IN (${placeholders})`)
-    .all(...modelNames) as unknown as { name: string; status: string }[];
+  const inList = sql.join(modelNames.map((n) => sql`${n}`), sql`, `);
+  const modelRows = (await raw.all(sql`SELECT name, status FROM models WHERE name IN (${inList})`)) as
+    | { name: string; status: string }[]
+    | undefined;
 
-  const statusByName = new Map(modelRows.map((r) => [r.name, r.status]));
+  const statusByName = new Map((modelRows ?? []).map((r) => [r.name, r.status]));
 
   let activeCount = 0;
   const inactiveNames: string[] = [];
@@ -831,11 +746,11 @@ export function recalculateChainStatus(chainName: string): void {
   const inactiveCount = inactiveNames.length;
 
   if (activeCount === total) {
-    updateChainStatus(chainName, "active", "All models active");
+    await updateChainStatus(chainName, "active", "All models active");
   } else if (activeCount === 0) {
-    updateChainStatus(chainName, "inactive", "All models inactive");
+    await updateChainStatus(chainName, "inactive", "All models inactive");
   } else {
-    updateChainStatus(
+    await updateChainStatus(
       chainName,
       "degraded",
       `${inactiveCount} of ${total} models inactive: ${inactiveNames.join(", ")}`,

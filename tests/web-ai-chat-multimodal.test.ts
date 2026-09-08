@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -74,15 +75,15 @@ function nonStreamAssistantResponse(): Response {
   }), { status: 200, headers: { "content-type": "application/json" } });
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-mm-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -163,8 +164,11 @@ describe("Web AI Chat multimodal input", () => {
 
       // No session or user message persisted.
       const db = getDatabase();
-      const sessions = db.prepare("SELECT COUNT(*) AS n FROM ai_chat_sessions").get() as { n: number };
-      const messages = db.prepare("SELECT COUNT(*) AS n FROM ai_chat_messages").get() as { n: number };
+      const raw = db as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ n: number }>;
+      };
+      const sessions = await raw.get(sql`SELECT COUNT(*) AS n FROM ai_chat_sessions`);
+      const messages = await raw.get(sql`SELECT COUNT(*) AS n FROM ai_chat_messages`);
       expect(sessions.n).toBe(0);
       expect(messages.n).toBe(0);
     } finally {
@@ -256,12 +260,12 @@ describe("Web AI Chat multimodal input", () => {
     }
   });
 
-  it("round-trips a stored multimodal envelope and flat text identically", () => {
+  it("round-trips a stored multimodal envelope and flat text identically", async () => {
     // Direct DB persistence (bypassing the route) to exercise the read path's
     // envelope decode + fallback for both shapes.
     const db = getDatabase();
     const now = 1_718_000_000;
-    insertAiChatSession({
+    await insertAiChatSession({
       id: "sess-rt",
       user_id: "user-rt",
       created_at: now,
@@ -271,7 +275,7 @@ describe("Web AI Chat multimodal input", () => {
     });
 
     // Multimodal envelope (what the route writes via encodeMessageContent).
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: "msg-mm",
       session_id: "sess-rt",
       user_id: "user-rt",
@@ -288,7 +292,7 @@ describe("Web AI Chat multimodal input", () => {
     });
 
     // Plain text (what text-only messages and old rows store).
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: "msg-text",
       session_id: "sess-rt",
       user_id: "user-rt",
@@ -304,9 +308,10 @@ describe("Web AI Chat multimodal input", () => {
       created_at: now + 1,
     });
 
-    const rows = db
-      .prepare("SELECT id, content FROM ai_chat_messages WHERE session_id = ? ORDER BY created_at ASC")
-      .all("sess-rt") as Array<{ id: string; content: string }>;
+    const raw = db as unknown as {
+      all(query: ReturnType<typeof sql>): Promise<Array<{ id: string; content: string }>>;
+    };
+    const rows = await raw.all(sql`SELECT id, content FROM ai_chat_messages WHERE session_id = 'sess-rt' ORDER BY created_at ASC`);
 
     expect(rows).toHaveLength(2);
     // The route's decodeMessageContent restores the envelope to text + attachment.

@@ -100,13 +100,13 @@ export function scopeHasPermission(scope: TokenScope, permission: Permission): b
  * Check if a user has a specific permission in a workspace,
  * looking up their role from storage.
  */
-export function userHasPermission(
+export async function userHasPermission(
   storage: WorkspaceStorage,
   workspaceId: string,
   userId: string,
   permission: Permission,
-): boolean {
-  const role = storage.getMemberRole(workspaceId, userId);
+): Promise<boolean> {
+  const role = await storage.getMemberRole(workspaceId, userId);
   if (!role) {
     return false;
   }

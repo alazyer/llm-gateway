@@ -58,13 +58,13 @@ function baseConfig(): AppConfig {
   };
 }
 
-function bootApp() {
+async function bootApp() {
   // Mirror server.ts: DB-sourced config via the fallback builder, so the app's
   // shared config reference reflects DB state and refreshRuntimeModels can
   // mutate it on admin writes.
   openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(getDatabase(), allMigrations);
-  seedFromConfig({
+  await runMigrations(getDatabase(), allMigrations);
+  await seedFromConfig({
     ...baseConfig(),
     models: [
       {
@@ -88,17 +88,17 @@ function bootApp() {
       },
     ],
   });
-  const config = applyDatabaseFallbackConfig(baseConfig(), { missingModels: false, missingModelChains: false }, BASE_ENV);
+  const config = await applyDatabaseFallbackConfig(baseConfig(), { missingModels: false, missingModelChains: false }, BASE_ENV);
   return createApp({ config, fetchFn: vi.fn() as typeof fetch });
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-refresh-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -129,7 +129,7 @@ const ADMIN_HEADERS = { "x-api-key": GATEWAY_AUTH_TOKEN };
 
 describe("Admin write → /v1/models refresh (no restart)", () => {
   it("a newly created model appears in discovery immediately", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       expect(await listDiscoveryIds(app)).toEqual(["glm-5"]);
 
@@ -160,7 +160,7 @@ describe("Admin write → /v1/models refresh (no restart)", () => {
   });
 
   it("an updated model's modalities propagate to discovery", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       await app.inject({
         method: "POST",
@@ -196,7 +196,7 @@ describe("Admin write → /v1/models refresh (no restart)", () => {
   });
 
   it("a deleted model disappears from discovery", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       await app.inject({
         method: "POST",
@@ -224,7 +224,7 @@ describe("Admin write → /v1/models refresh (no restart)", () => {
   });
 
   it("deactivating a model flips its status in discovery", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       await app.inject({
         method: "POST",
@@ -260,8 +260,8 @@ describe("Admin write → /v1/models refresh (no restart)", () => {
 describe("refreshRuntimeModels unit", () => {
   it("rebuilds config.models/modelChains from current DB state", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "unit.db") });
-    runMigrations(getDatabase(), allMigrations);
-    seedFromConfig({
+    await runMigrations(getDatabase(), allMigrations);
+    await seedFromConfig({
       ...baseConfig(),
       models: [
         {
@@ -308,7 +308,7 @@ describe("refreshRuntimeModels unit", () => {
     const { refreshRuntimeModels } = await import("../src/runtime-config.js");
     const config = baseConfig();
     config.models = [];
-    refreshRuntimeModels(config, BASE_ENV);
+    await refreshRuntimeModels(config, BASE_ENV);
 
     expect(config.models.map((m) => m.name).sort()).toEqual(["glm-5", "gpt-5"]);
     expect(config.models.find((m) => m.name === "gpt-5")!.inputModalities).toEqual(["text", "image"]);
@@ -317,16 +317,16 @@ describe("refreshRuntimeModels unit", () => {
 });
 
 describe("refreshGatewaySettings unit", () => {
-  beforeEach(() => {
-    closeDatabase();
+  beforeEach(async () => {
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-refresh-settings-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     resetCircuitBreakers();
   });
 
-  it("re-reads reloadable gateway fields from the DB singleton and mutates config in-place", () => {
+  it("re-reads reloadable gateway fields from the DB singleton and mutates config in-place", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "unit.db") });
-    runMigrations(getDatabase(), allMigrations);
-    seedFromConfig({
+    await runMigrations(getDatabase(), allMigrations);
+    await seedFromConfig({
       ...baseConfig(),
       models: [
         {
@@ -351,7 +351,7 @@ describe("refreshGatewaySettings unit", () => {
       ],
     });
 
-    const config = applyDatabaseFallbackConfig(
+    const config = await applyDatabaseFallbackConfig(
       baseConfig(),
       { missingModels: false, missingModelChains: false },
       BASE_ENV,
@@ -364,7 +364,7 @@ describe("refreshGatewaySettings unit", () => {
     expect(config.healthProbeEnabled).toBe(false);
 
     // Mutate the DB singleton and re-read it.
-    updateGatewayConfig({
+    await updateGatewayConfig({
       request_timeout_ms: 60000,
       max_retries: 4,
       circuit_breaker_failure_threshold: 3,
@@ -374,7 +374,7 @@ describe("refreshGatewaySettings unit", () => {
       default_model: "glm-5",
     });
 
-    refreshGatewaySettings(config, BASE_ENV);
+    await refreshGatewaySettings(config, BASE_ENV);
 
     expect(config.requestTimeoutMs).toBe(60000);
     expect(config.maxRetries).toBe(4);
@@ -386,37 +386,37 @@ describe("refreshGatewaySettings unit", () => {
 
     // A null default_model column leaves the existing defaultModel unchanged
     // (the "only override if non-null" stance).
-    updateGatewayConfig({ default_model: null });
-    refreshGatewaySettings(config, BASE_ENV);
+    await updateGatewayConfig({ default_model: null });
+    await refreshGatewaySettings(config, BASE_ENV);
     expect(config.defaultModel).toBe("glm-5");
   });
 
-  it("is a no-op when no gateway_config singleton row exists", () => {
+  it("is a no-op when no gateway_config singleton row exists", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "empty.db") });
-    runMigrations(getDatabase(), allMigrations);
+    await runMigrations(getDatabase(), allMigrations);
     // Note: no seedFromConfig, so no singleton row is ensured yet.
 
     const config = baseConfig();
     // Should not throw and should leave the reloadable fields untouched.
-    expect(() => refreshGatewaySettings(config, BASE_ENV)).not.toThrow();
+    await expect(refreshGatewaySettings(config, BASE_ENV)).resolves.not.toThrow();
     expect(config.requestTimeoutMs).toBe(30000);
     expect(config.maxRetries).toBe(0);
   });
 });
 
 describe("circuit-breaker threshold reload: new entries only", () => {
-  beforeEach(() => {
-    closeDatabase();
+  beforeEach(async () => {
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-cb-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     resetCircuitBreakers();
   });
 
-  it("a new breaker uses the refreshed threshold; an existing breaker keeps its old settings", () => {
+  it("a new breaker uses the refreshed threshold; an existing breaker keeps its old settings", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "cb.db") });
-    runMigrations(getDatabase(), allMigrations);
-    seedFromConfig({ ...baseConfig(), models: [] });
+    await runMigrations(getDatabase(), allMigrations);
+    await seedFromConfig({ ...baseConfig(), models: [] });
 
-    const config = applyDatabaseFallbackConfig(
+    const config = await applyDatabaseFallbackConfig(
       baseConfig(),
       { missingModels: false, missingModelChains: false },
       BASE_ENV,
@@ -437,8 +437,8 @@ describe("circuit-breaker threshold reload: new entries only", () => {
     expect(oldBreaker.state).toBe("closed");
 
     // Lower the threshold via the DB and refresh the live config.
-    updateGatewayConfig({ circuit_breaker_failure_threshold: 3 });
-    refreshGatewaySettings(config, BASE_ENV);
+    await updateGatewayConfig({ circuit_breaker_failure_threshold: 3 });
+    await refreshGatewaySettings(config, BASE_ENV);
     expect(config.circuitBreakerFailureThreshold).toBe(3);
 
     // A NEW model identity is seeded with the refreshed (lowered) threshold.
@@ -465,13 +465,13 @@ describe("circuit-breaker threshold reload: new entries only", () => {
 });
 
 describe("Admin PATCH /admin/database → runtime config refresh", () => {
-  beforeEach(() => {
-    closeDatabase();
+  beforeEach(async () => {
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-patch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   });
 
   it("GET /admin/database returns restart_required as an empty array (stable shape)", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const res = await app.inject({
         method: "GET",
@@ -486,7 +486,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("a reloadable-only write returns restart_required: [] and emits no restart-required log.warn", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       const res = await patchDatabase(app, { request_timeout_ms: 60000, max_retries: 4 });
@@ -500,7 +500,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("changing rate_limit_rpm emits a log.warn and includes it in restart_required", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       // The DB-sourced default rate_limit_rpm is 60; raise it to 120.
@@ -517,7 +517,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("changing max_body_size_kb and cors_origin each emit a warn and appear in restart_required", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       const res = await patchDatabase(app, {
@@ -537,7 +537,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("a no-op write to a restart-required field does not appear in restart_required and emits no warn", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       // Read the live value, then write it back unchanged (a no-op): the field
@@ -559,7 +559,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("changing a circuit-breaker threshold emits a log.info (new-entries-only) and NOT a restart_required entry", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       const infoSpy = vi.spyOn(app.log, "info").mockImplementation(() => undefined);
@@ -579,7 +579,7 @@ describe("Admin PATCH /admin/database → runtime config refresh", () => {
   });
 
   it("a mixed reloadable + restart-required write reports only the restart-required subset", async () => {
-    const app = bootApp();
+    const app = await bootApp();
     try {
       const warnSpy = vi.spyOn(app.log, "warn").mockImplementation(() => undefined);
       const res = await patchDatabase(app, {

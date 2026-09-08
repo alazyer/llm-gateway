@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -55,16 +56,16 @@ function baseConfig(rateLimitMapMaxEntries = 3): AppConfig {
   };
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   resetCircuitBreakers();
   tempDir = join(tmpdir(), `llm-gateway-ai-chat-rl-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -153,9 +154,10 @@ describe("Web AI Chat rate limiter (shared createIpRateLimiter)", () => {
       expect(body.error.requestId).toMatch(/^req_/);
 
       // The rate_limited audit event is recorded with the legacy outcome.
-      const row = getDatabase().prepare(
-        `SELECT outcome, error_class FROM ai_chat_audit_events WHERE request_id = ?`,
-      ).get(body.error.requestId) as { outcome: string; error_class: string } | undefined;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ outcome: string; error_class: string } | undefined>;
+      };
+      const row = await raw.get(sql`SELECT outcome, error_class FROM ai_chat_audit_events WHERE request_id = ${body.error.requestId}`);
       expect(row?.outcome).toBe("rate_limited");
       expect(row?.error_class).toBe("RATE_LIMITED");
     } finally {

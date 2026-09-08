@@ -12,8 +12,8 @@ import { DbWorkspaceStorage } from "../src/workspace/storage.js";
 let tempDir = "";
 let dbPath = "";
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(
     tmpdir(),
     `llm-gateway-ws-persistence-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -21,31 +21,31 @@ beforeEach(() => {
   dbPath = join(tempDir, "test.db");
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
 /** Open the DB at the shared path and run migrations. */
-function openAndMigrate(): void {
+async function openAndMigrate(): Promise<void> {
   const db = openDatabase({ GATEWAY_DB_PATH: dbPath });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 }
 
 describe("DbWorkspaceStorage — restart persistence", () => {
-  it("workspace, tokens, and usage survive a restart", () => {
+  it("workspace, tokens, and usage survive a restart", async () => {
     // Instance A: create workspace + token + usage.
-    openAndMigrate();
+    await openAndMigrate();
     const storageA = new DbWorkspaceStorage();
-    const ws = storageA.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-    const { token, record } = storageA.createToken({
+    const ws = await storageA.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+    const { token, record } = await storageA.createToken({
       workspaceId: ws.id,
       name: "live-token",
       scopes: ["read", "write"],
     });
-    storageA.recordUsage({
+    await storageA.recordUsage({
       workspaceId: ws.id,
       model: "glm-5.1",
       route: "/v1/responses",
@@ -54,7 +54,7 @@ describe("DbWorkspaceStorage — restart persistence", () => {
       totalTokens: 150,
       estimatedCostUsd: 0.001,
     });
-    storageA.recordUsage({
+    await storageA.recordUsage({
       workspaceId: ws.id,
       model: "glm-5.1",
       route: "/v1/chat/completions",
@@ -65,26 +65,26 @@ describe("DbWorkspaceStorage — restart persistence", () => {
     });
 
     // Restart: close the singleton, reopen at the SAME path, build instance B.
-    closeDatabase();
-    openAndMigrate();
+    await closeDatabase();
+    await openAndMigrate();
     const storageB = new DbWorkspaceStorage();
 
     // Workspace survives.
-    const found = storageB.getWorkspace(ws.id);
+    const found = await storageB.getWorkspace(ws.id);
     expect(found).toBeDefined();
     expect(found?.name).toBe("ws1");
     expect(found?.ownerId).toBe("u1");
 
     // Live token survives and still validates.
-    const tokens = storageB.listTokens(ws.id);
+    const tokens = await storageB.listTokens(ws.id);
     expect(tokens).toHaveLength(1);
     expect(tokens[0]!.id).toBe(record.id);
-    const validated = storageB.validateToken(token);
+    const validated = await storageB.validateToken(token);
     expect(validated).toBeDefined();
     expect(validated?.id).toBe(record.id);
 
     // Usage totals survive the restart.
-    const summary = storageB.getUsageSummary(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
+    const summary = await storageB.getUsageSummary(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
     expect(summary.totalRequests).toBe(2);
     expect(summary.totalPromptTokens).toBe(300);
     expect(summary.totalCompletionTokens).toBe(150);
@@ -92,25 +92,25 @@ describe("DbWorkspaceStorage — restart persistence", () => {
     expect(summary.estimatedCostUsd).toBeCloseTo(0.003, 6);
   });
 
-  it("a revoked token stays revoked after restart (durable revocation)", () => {
+  it("a revoked token stays revoked after restart (durable revocation)", async () => {
     // Instance A: create + revoke.
-    openAndMigrate();
+    await openAndMigrate();
     const storageA = new DbWorkspaceStorage();
-    const ws = storageA.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-    const { token, record } = storageA.createToken({
+    const ws = await storageA.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+    const { token, record } = await storageA.createToken({
       workspaceId: ws.id,
       name: "doomed",
       scopes: ["read"],
     });
-    expect(storageA.revokeToken(ws.id, record.id)).toBe(true);
+    expect(await storageA.revokeToken(ws.id, record.id)).toBe(true);
 
     // Restart.
-    closeDatabase();
-    openAndMigrate();
+    await closeDatabase();
+    await openAndMigrate();
     const storageB = new DbWorkspaceStorage();
 
     // Token is gone — validation fails and listing excludes it.
-    expect(storageB.validateToken(token)).toBeUndefined();
-    expect(storageB.listTokens(ws.id)).toHaveLength(0);
+    expect(await storageB.validateToken(token)).toBeUndefined();
+    expect(await storageB.listTokens(ws.id)).toHaveLength(0);
   });
 });

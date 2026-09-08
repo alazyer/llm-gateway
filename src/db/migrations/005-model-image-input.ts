@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -14,9 +14,11 @@ import type { Migration } from "./index.js";
 export const migration005ModelImageInput: Migration = {
   version: 5,
   name: "model_image_input",
-  up(db: DatabaseSync): void {
-    db.exec(
-      "ALTER TABLE models ADD COLUMN supports_image_input INTEGER NOT NULL DEFAULT 0",
-    );
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
+      ALTER TABLE models ADD COLUMN supports_image_input INTEGER NOT NULL DEFAULT 0
+    `);
   },
 };

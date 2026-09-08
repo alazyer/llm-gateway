@@ -1,8 +1,5 @@
 import type { Migration } from "./index.js";
 
-import type { MigrationAsync } from "./index.js";
-import { migration013PostgresBaseline } from "./013-postgres-baseline.js";
-
 import { migration001Initial } from "./001-initial.js";
 import { migration002AiChat } from "./002-ai-chat.js";
 import { migration003AiChatAuditEvents } from "./003-ai-chat-audit-events.js";
@@ -15,10 +12,15 @@ import { migration009ModelUpstreamSurface } from "./009-model-upstream-surface.j
 import { migration010GatewayConfigFeatureFlags } from "./010-gateway-config-feature-flags.js";
 import { migration011GatewayConfigResilience } from "./011-gateway-config-resilience.js";
 import { migration012WorkspacePersistence } from "./012-workspace-persistence.js";
+import { migration013PostgresBaseline } from "./013-postgres-baseline.js";
 
 /**
  * Ordered list of all known migrations.
- * Add new migrations here as they are created.
+ *
+ * All migrations are async (`Migration`) over a Drizzle connection; the runner
+ * applies only those with `version > currentVersion`. Migration 013 is the
+ * PostgreSQL baseline (a no-op on SQLite). Add new migrations here as they are
+ * created.
  */
 export const allMigrations: Migration[] = [
   migration001Initial,
@@ -33,24 +35,5 @@ export const allMigrations: Migration[] = [
   migration010GatewayConfigFeatureFlags,
   migration011GatewayConfigResilience,
   migration012WorkspacePersistence,
-];
-
-// ---------------------------------------------------------------------------
-// Async (multi-dialect) migration registry — additive, not yet wired into boot
-// ---------------------------------------------------------------------------
-//
-// Phase 2 introduces the async Drizzle runner as standalone code. Migrations
-// 001–012 remain synchronous (`Migration`) until Phase 8 converts them. The
-// only async migration today is the PostgreSQL baseline (013), which brings a
-// fresh Postgres database to schema parity. Phase 8 collapses this registry
-// into `allMigrations` once 001–012 are converted.
-
-/**
- * Ordered list of async migrations. Currently only the Postgres baseline; the
- * historical 001–012 join this list in Phase 8 when they are converted to
- * `MigrationAsync`.
- */
-export const allAsyncMigrations: MigrationAsync[] = [
   migration013PostgresBaseline,
 ];
-

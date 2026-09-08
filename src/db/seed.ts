@@ -17,7 +17,7 @@ import type {
 } from "./types.js";
 import type { ChainModelEntry } from "../contracts.js";
 
-import { getDatabase } from "./index.js";
+import { runInTransaction } from "./transactions.js";
 import {
   insertModel,
   insertChain,
@@ -70,12 +70,10 @@ function serialiseModelFilter(filter: CopilotImportModelFilter): string {
  * The whole operation runs inside a single transaction. On failure the
  * transaction is rolled back and the error propagates.
  */
-export function seedFromConfig(config: AppConfig): void {
-  const db = getDatabase();
+export async function seedFromConfig(config: AppConfig): Promise<void> {
   const now = nowSeconds();
 
-  db.exec("BEGIN TRANSACTION");
-  try {
+  await runInTransaction(async () => {
     // --- Models ---
     for (const model of config.models) {
       const row: ModelRow = {
@@ -102,7 +100,7 @@ export function seedFromConfig(config: AppConfig): void {
         upstream_surface: model.upstreamSurface,
         updated_at: now,
       };
-      insertModel(row);
+      await insertModel(row);
     }
 
     // --- Chains + chain_models ---
@@ -129,7 +127,7 @@ export function seedFromConfig(config: AppConfig): void {
           }),
         );
 
-        insertChain(chainRow, chainModelRows);
+        await insertChain(chainRow, chainModelRows);
       }
     }
 
@@ -159,13 +157,8 @@ export function seedFromConfig(config: AppConfig): void {
       rate_limit_map_max_entries: config.rateLimitMapMaxEntries,
       health_probe_quorum: config.healthProbeQuorum,
     };
-    insertGatewayConfig(gatewayConfigRow);
+    await insertGatewayConfig(gatewayConfigRow);
+  });
 
-    db.exec("COMMIT");
-    console.info("[seed] Database seeded from gateway.config.yaml");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Seeding failed: ${message}`);
-  }
+  console.info("[seed] Database seeded from gateway.config.yaml");
 }

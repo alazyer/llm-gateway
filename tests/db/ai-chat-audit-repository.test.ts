@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { sql } from "drizzle-orm";
 
 import { closeDatabase, getDatabase, openDatabase } from "../../src/db/index.js";
 import { runMigrations } from "../../src/db/migrations/index.js";
@@ -40,33 +41,39 @@ function makeRow(overrides: Partial<AiChatAuditEventRow> & { id: string }): AiCh
   };
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-audit-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
 /** Read a row back by id via raw SQL (no repository retrieval function exists). */
-function selectRow(id: string): Record<string, unknown> | undefined {
-  return getDatabase().prepare("SELECT * FROM ai_chat_audit_events WHERE id = ?").get(id) as
+async function selectRow(id: string): Promise<Record<string, unknown> | undefined> {
+  const db = getDatabase();
+  const raw = db as unknown as {
+    all(q: ReturnType<typeof sql>): Promise<any[]>;
+    get(q: ReturnType<typeof sql>): Promise<any>;
+    run(q: ReturnType<typeof sql>): Promise<unknown>;
+  };
+  return raw.get(sql`SELECT * FROM ai_chat_audit_events WHERE id = ${id}`) as
     | Record<string, unknown>
     | undefined;
 }
 
 describe("insertAiChatAuditEvent", () => {
-  it("inserts a complete row and reads it back with equal columns", () => {
+  it("inserts a complete row and reads it back with equal columns", async () => {
     const row = makeRow({ id: "evt-1", error_class: "UpstreamTimeout", prompt_redacted: 1, response_redacted: 1 });
-    insertAiChatAuditEvent(row);
+    await insertAiChatAuditEvent(row);
 
-    const stored = selectRow("evt-1");
+    const stored = await selectRow("evt-1");
     expect(stored).toBeDefined();
     expect(stored?.id).toBe("evt-1");
     expect(stored?.actor).toBe("user-1");
@@ -81,47 +88,51 @@ describe("insertAiChatAuditEvent", () => {
     expect(stored?.response_redacted).toBe(1);
   });
 
-  it("stores NULL for error_class and 0 for redaction flags without coercion", () => {
+  it("stores NULL for error_class and 0 for redaction flags without coercion", async () => {
     const row = makeRow({
       id: "evt-2",
       error_class: null,
       prompt_redacted: 0,
       response_redacted: 0,
     });
-    insertAiChatAuditEvent(row);
+    await insertAiChatAuditEvent(row);
 
-    const stored = selectRow("evt-2");
+    const stored = await selectRow("evt-2");
     expect(stored?.error_class).toBeNull();
     expect(stored?.prompt_redacted).toBe(0);
     expect(stored?.response_redacted).toBe(0);
   });
 
-  it("retrieves two rows for the same session in descending timestamp order and by id", () => {
+  it("retrieves two rows for the same session in descending timestamp order and by id", async () => {
     const early = makeRow({ id: "early", session_id: "sess-shared", timestamp: 1_000 });
     const late = makeRow({ id: "late", session_id: "sess-shared", timestamp: 2_000 });
-    insertAiChatAuditEvent(early);
-    insertAiChatAuditEvent(late);
+    await insertAiChatAuditEvent(early);
+    await insertAiChatAuditEvent(late);
 
-    const ordered = getDatabase()
-      .prepare("SELECT id, timestamp FROM ai_chat_audit_events WHERE session_id = ? ORDER BY timestamp DESC")
-      .all("sess-shared") as Array<{ id: string; timestamp: number }>;
+    const db = getDatabase();
+    const raw = db as unknown as {
+      all(q: ReturnType<typeof sql>): Promise<any[]>;
+      get(q: ReturnType<typeof sql>): Promise<any>;
+      run(q: ReturnType<typeof sql>): Promise<unknown>;
+    };
+    const ordered = await raw.all(sql`SELECT id, timestamp FROM ai_chat_audit_events WHERE session_id = ${"sess-shared"} ORDER BY timestamp DESC`) as Array<{ id: string; timestamp: number }>;
 
     expect(ordered.map((r) => r.id)).toEqual(["late", "early"]);
     expect(ordered[0]!.timestamp).toBe(2_000);
     expect(ordered[1]!.timestamp).toBe(1_000);
 
     // Both independently retrievable by id.
-    expect(selectRow("early")?.id).toBe("early");
-    expect(selectRow("late")?.id).toBe("late");
+    expect((await selectRow("early"))?.id).toBe("early");
+    expect((await selectRow("late"))?.id).toBe("late");
   });
 
-  it("throws when the audit table is absent (no silent drop)", () => {
+  it("throws when the audit table is absent (no silent drop)", async () => {
     // Fresh temp DB with no migrations applied — the table does not exist.
-    closeDatabase();
+    await closeDatabase();
     const noMigrationDir = join(tmpdir(), `llm-gateway-audit-nomig-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     tempDir = noMigrationDir;
     openDatabase({ GATEWAY_DB_PATH: join(noMigrationDir, "nomig.db") });
 
-    expect(() => insertAiChatAuditEvent(makeRow({ id: "evt-no-table" }))).toThrow();
+    await expect(insertAiChatAuditEvent(makeRow({ id: "evt-no-table" }))).rejects.toThrow();
   });
 });

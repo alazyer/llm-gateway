@@ -15,6 +15,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -31,17 +32,28 @@ const GATEWAY_AUTH_TOKEN = "test-modality-token";
 
 let tempDir = "";
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-modality-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+/** Structural view of the raw-SQL methods on the Drizzle connection, for tests. */
+interface RawSqlDb {
+  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
+  get(query: ReturnType<typeof sql>): Promise<unknown>;
+  run(query: ReturnType<typeof sql>): Promise<unknown>;
+}
+
+function raw(): RawSqlDb {
+  return getDatabase() as unknown as RawSqlDb;
+}
 
 function makeModel(overrides: Partial<GatewayModelConfig> & { name: string }): GatewayModelConfig {
   return {
@@ -194,57 +206,58 @@ describe("Model modalities — chain intersection", () => {
 // ---------------------------------------------------------------------------
 
 describe("Migration 006 — backfill from supports_image_input", () => {
-  it("migrates an image-flagged row to input_modalities='text,image'", () => {
+  it("migrates an image-flagged row to input_modalities='text,image'", async () => {
     // Build a database at migration 005 (pre-modalities) so we can plant a
     // legacy `supports_image_input=1` row, then apply migration 006 and assert
     // the backfill.
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "backfill.db") });
     const upTo005 = allMigrations.filter((m) => m.version <= 5);
-    runMigrations(db, upTo005);
+    await runMigrations(db, upTo005);
 
-    db.prepare(
-      `INSERT INTO models (
+    const raw = getDatabase() as unknown as RawSqlDb;
+    await raw.run(sql`
+      INSERT INTO models (
          name, upstream_model, base_url, api_key_env, owned_by, created,
          supports_tools, supports_streaming, supports_image_input,
          unknown_field_mode, unknown_field_window_requests,
          source, source_prefix, connection_id,
          status, status_reason, status_changed_at, capabilities_json, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      "legacy-vision", "legacy-vision", "https://provider.example/v1", "API_KEY", "zhipu", 1_718_000_000,
-      1, 1, 1,
-      "warn", 100,
-      "static", null, null,
-      "active", "legacy", 1_718_000_000, null, 1_718_000_000,
-    );
-    db.prepare(
-      `INSERT INTO models (
+       ) VALUES (
+         ${"legacy-vision"}, ${"legacy-vision"}, ${"https://provider.example/v1"}, ${"API_KEY"}, ${"zhipu"}, ${1_718_000_000},
+         ${1}, ${1}, ${1},
+         ${"warn"}, ${100},
+         ${"static"}, ${null}, ${null},
+         ${"active"}, ${"legacy"}, ${1_718_000_000}, ${null}, ${1_718_000_000}
+       )
+    `);
+    await raw.run(sql`
+      INSERT INTO models (
          name, upstream_model, base_url, api_key_env, owned_by, created,
          supports_tools, supports_streaming, supports_image_input,
          unknown_field_mode, unknown_field_window_requests,
          source, source_prefix, connection_id,
          status, status_reason, status_changed_at, capabilities_json, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      "legacy-text", "legacy-text", "https://provider.example/v1", "API_KEY", "zhipu", 1_718_000_000,
-      1, 1, 0,
-      "warn", 100,
-      "static", null, null,
-      "active", "legacy", 1_718_000_000, null, 1_718_000_000,
-    );
+       ) VALUES (
+         ${"legacy-text"}, ${"legacy-text"}, ${"https://provider.example/v1"}, ${"API_KEY"}, ${"zhipu"}, ${1_718_000_000},
+         ${1}, ${1}, ${0},
+         ${"warn"}, ${100},
+         ${"static"}, ${null}, ${null},
+         ${"active"}, ${"legacy"}, ${1_718_000_000}, ${null}, ${1_718_000_000}
+       )
+    `);
 
     // Apply migration 006.
-    runMigrations(db, allMigrations.filter((m) => m.version === 6));
+    await runMigrations(db, allMigrations.filter((m) => m.version === 6));
 
-    const vision = db.prepare("SELECT input_modalities, output_modalities FROM models WHERE name = 'legacy-vision'").get() as ModelRow;
-    const text = db.prepare("SELECT input_modalities, output_modalities FROM models WHERE name = 'legacy-text'").get() as ModelRow;
+    const vision = await raw.get(sql`SELECT input_modalities, output_modalities FROM models WHERE name = ${"legacy-vision"}`) as ModelRow;
+    const text = await raw.get(sql`SELECT input_modalities, output_modalities FROM models WHERE name = ${"legacy-text"}`) as ModelRow;
 
     expect(vision.input_modalities).toBe("text,image");
     expect(vision.output_modalities).toBe("text");
     expect(text.input_modalities).toBe("text");
     expect(text.output_modalities).toBe("text");
 
-    closeDatabase();
+    await closeDatabase();
   });
 });
 
@@ -253,13 +266,13 @@ describe("Migration 006 — backfill from supports_image_input", () => {
 // ---------------------------------------------------------------------------
 
 describe("Model modalities — admin CRUD round-trip", () => {
-  function boot() {
+  async function boot(): Promise<void> {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "crud.db") });
-    runMigrations(getDatabase(), allMigrations);
+    await runMigrations(getDatabase(), allMigrations);
   }
 
   it("persists modalities on create and returns them on read", async () => {
-    boot();
+    await boot();
     const app = createApp({
       config: makeConfig([makeModel({ name: "anchor" })]),
       fetchFn: vi.fn() as typeof fetch,
@@ -295,7 +308,7 @@ describe("Model modalities — admin CRUD round-trip", () => {
   });
 
   it("drops unknown tokens and guarantees text on create", async () => {
-    boot();
+    await boot();
     const app = createApp({
       config: makeConfig([makeModel({ name: "anchor" })]),
       fetchFn: vi.fn() as typeof fetch,
@@ -324,7 +337,7 @@ describe("Model modalities — admin CRUD round-trip", () => {
   });
 
   it("updates modalities via PUT", async () => {
-    boot();
+    await boot();
     const app = createApp({
       config: makeConfig([makeModel({ name: "anchor" })]),
       fetchFn: vi.fn() as typeof fetch,
@@ -353,7 +366,7 @@ describe("Model modalities — admin CRUD round-trip", () => {
       expect(updated.json().model.input_modalities).toEqual(["text", "image"]);
 
       // Repository reflects the stored TEXT form.
-      const row = getModelByName("evolving")!;
+      const row = (await getModelByName("evolving"))!;
       expect(row.input_modalities).toBe("text,image");
     } finally {
       await app.close();
@@ -366,30 +379,30 @@ describe("Model modalities — admin CRUD round-trip", () => {
 // ---------------------------------------------------------------------------
 
 describe("Model modalities — repository storage", () => {
-  it("seeds modalities as comma-joined TEXT", () => {
+  it("seeds modalities as comma-joined TEXT", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "repo.db") });
-    runMigrations(getDatabase(), allMigrations);
+    await runMigrations(getDatabase(), allMigrations);
 
     const config = makeConfig([
       makeModel({ name: "vision", inputModalities: ["text", "image"], outputModalities: ["text"] }),
     ]);
-    seedFromConfig(config);
+    await seedFromConfig(config);
 
-    const row = getModelByName("vision")!;
+    const row = (await getModelByName("vision"))!;
     expect(row.input_modalities).toBe("text,image");
     expect(row.output_modalities).toBe("text");
-    expect(getAllModels()).toHaveLength(1);
+    expect(await getAllModels()).toHaveLength(1);
   });
 
-  it("updateModel persists modalities through allowedKeys", () => {
+  it("updateModel persists modalities through allowedKeys", async () => {
     openDatabase({ GATEWAY_DB_PATH: join(tempDir, "repo-update.db") });
-    runMigrations(getDatabase(), allMigrations);
+    await runMigrations(getDatabase(), allMigrations);
 
     const config = makeConfig([makeModel({ name: "m" })]);
-    seedFromConfig(config);
+    await seedFromConfig(config);
 
-    updateModel("m", { input_modalities: "text,image,audio", output_modalities: "text,image" });
-    const row = getModelByName("m")!;
+    await updateModel("m", { input_modalities: "text,image,audio", output_modalities: "text,image" });
+    const row = (await getModelByName("m"))!;
     expect(row.input_modalities).toBe("text,image,audio");
     expect(row.output_modalities).toBe("text,image");
   });

@@ -5,9 +5,10 @@
 
 import { randomUUID, createHash, randomFillSync } from "node:crypto";
 import { Buffer } from "node:buffer";
+import { sql } from "drizzle-orm";
 
-import { getDatabase } from "../db/index.js";
-import { runInTransaction } from "../db/ai-chat-repository.js";
+import { getDatabase } from "../db/client.js";
+import { runInTransaction } from "../db/transactions.js";
 
 import type {
   Workspace,
@@ -24,36 +25,48 @@ import type {
 
 // ── Storage Interface ──────────────────────────────────────────────
 
+/**
+ * Structural view of the raw-SQL methods needed by `DbWorkspaceStorage`. The
+ * `DrizzleDb` union exposes dialect-specific method types that TypeScript
+ * cannot reconcile on a union; this structural cast lets us call through it.
+ * See `src/db/migrations/index.ts` for the full rationale.
+ */
+interface RawSqlDb {
+  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
+  get(query: ReturnType<typeof sql>): Promise<unknown>;
+  run(query: ReturnType<typeof sql>): Promise<unknown>;
+}
+
 export interface WorkspaceStorage {
   // Workspace CRUD
-  createWorkspace(input: CreateWorkspaceInput): Workspace;
-  getWorkspace(id: string): Workspace | undefined;
-  listWorkspaces(options?: ListWorkspacesOptions): Workspace[];
-  updateWorkspace(id: string, input: UpdateWorkspaceInput): Workspace | undefined;
-  deleteWorkspace(id: string): boolean;
+  createWorkspace(input: CreateWorkspaceInput): Promise<Workspace>;
+  getWorkspace(id: string): Promise<Workspace | undefined>;
+  listWorkspaces(options?: ListWorkspacesOptions): Promise<Workspace[]>;
+  updateWorkspace(id: string, input: UpdateWorkspaceInput): Promise<Workspace | undefined>;
+  deleteWorkspace(id: string): Promise<boolean>;
 
   // Model configuration
-  getModelConfig(workspaceId: string): WorkspaceModelConfig | undefined;
-  setModelConfig(workspaceId: string, config: WorkspaceModelConfig): WorkspaceModelConfig;
+  getModelConfig(workspaceId: string): Promise<WorkspaceModelConfig | undefined>;
+  setModelConfig(workspaceId: string, config: WorkspaceModelConfig): Promise<WorkspaceModelConfig>;
 
   // Auth tokens
-  createToken(input: CreateTokenInput): { token: string; record: WorkspaceToken };
-  listTokens(workspaceId: string): WorkspaceToken[];
-  validateToken(token: string): WorkspaceToken | undefined;
-  revokeToken(workspaceId: string, tokenId: string): boolean;
+  createToken(input: CreateTokenInput): Promise<{ token: string; record: WorkspaceToken }>;
+  listTokens(workspaceId: string): Promise<WorkspaceToken[]>;
+  validateToken(token: string): Promise<WorkspaceToken | undefined>;
+  revokeToken(workspaceId: string, tokenId: string): Promise<boolean>;
 
   // RBAC
-  addMember(input: AddMemberInput): WorkspaceMember;
-  listMembers(workspaceId: string): WorkspaceMember[];
-  updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): WorkspaceMember | undefined;
-  removeMember(workspaceId: string, userId: string): boolean;
-  getMemberRole(workspaceId: string, userId: string): WorkspaceRole | undefined;
+  addMember(input: AddMemberInput): Promise<WorkspaceMember>;
+  listMembers(workspaceId: string): Promise<WorkspaceMember[]>;
+  updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<WorkspaceMember | undefined>;
+  removeMember(workspaceId: string, userId: string): Promise<boolean>;
+  getMemberRole(workspaceId: string, userId: string): Promise<WorkspaceRole | undefined>;
 
   // Usage
-  recordUsage(record: Omit<UsageRecord, "timestamp">): void;
-  getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): UsageSummary;
-  getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): UsageByModel[];
-  getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): DailyUsage[];
+  recordUsage(record: Omit<UsageRecord, "timestamp">): Promise<void>;
+  getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageSummary>;
+  getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageByModel[]>;
+  getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): Promise<DailyUsage[]>;
 }
 
 // ── Input Types ────────────────────────────────────────────────────
@@ -161,7 +174,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
 
   // ── Workspace CRUD ─────────────────────────────────────────────
 
-  public createWorkspace(input: CreateWorkspaceInput): Workspace {
+  public async createWorkspace(input: CreateWorkspaceInput): Promise<Workspace> {
     const id = randomUUID();
     const now = isoNow();
     const workspace: Workspace = {
@@ -178,7 +191,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     this.workspaces.set(id, workspace);
 
     // Owner is automatically a member with owner role
-    this.addMember({ workspaceId: id, userId: input.ownerId, role: "owner" });
+    await this.addMember({ workspaceId: id, userId: input.ownerId, role: "owner" });
 
     // Default model config: all models allowed, no aliases
     this.modelConfigs.set(id, { allowedModels: [], aliases: {} });
@@ -186,11 +199,11 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return workspace;
   }
 
-  public getWorkspace(id: string): Workspace | undefined {
+  public async getWorkspace(id: string): Promise<Workspace | undefined> {
     return this.workspaces.get(id);
   }
 
-  public listWorkspaces(options?: ListWorkspacesOptions): Workspace[] {
+  public async listWorkspaces(options?: ListWorkspacesOptions): Promise<Workspace[]> {
     let results = [...this.workspaces.values()];
 
     if (options?.status) {
@@ -205,7 +218,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return results.slice(offset, offset + limit);
   }
 
-  public updateWorkspace(id: string, input: UpdateWorkspaceInput): Workspace | undefined {
+  public async updateWorkspace(id: string, input: UpdateWorkspaceInput): Promise<Workspace | undefined> {
     const existing = this.workspaces.get(id);
     if (!existing) {
       return undefined;
@@ -224,7 +237,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return updated;
   }
 
-  public deleteWorkspace(id: string): boolean {
+  public async deleteWorkspace(id: string): Promise<boolean> {
     const existing = this.workspaces.get(id);
     if (!existing) {
       return false;
@@ -242,18 +255,18 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
 
   // ── Model Configuration ────────────────────────────────────────
 
-  public getModelConfig(workspaceId: string): WorkspaceModelConfig | undefined {
+  public async getModelConfig(workspaceId: string): Promise<WorkspaceModelConfig | undefined> {
     return this.modelConfigs.get(workspaceId);
   }
 
-  public setModelConfig(workspaceId: string, config: WorkspaceModelConfig): WorkspaceModelConfig {
+  public async setModelConfig(workspaceId: string, config: WorkspaceModelConfig): Promise<WorkspaceModelConfig> {
     this.modelConfigs.set(workspaceId, config);
     return config;
   }
 
   // ── Auth Tokens ────────────────────────────────────────────────
 
-  public createToken(input: CreateTokenInput): { token: string; record: WorkspaceToken } {
+  public async createToken(input: CreateTokenInput): Promise<{ token: string; record: WorkspaceToken }> {
     const tokenValue = createTokenValue();
     const id = randomUUID();
     const now = isoNow();
@@ -274,7 +287,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return { token: tokenValue, record };
   }
 
-  public listTokens(workspaceId: string): WorkspaceToken[] {
+  public async listTokens(workspaceId: string): Promise<WorkspaceToken[]> {
     const result: WorkspaceToken[] = [];
     for (const record of this.tokenById.values()) {
       if (record.workspaceId === workspaceId) {
@@ -284,7 +297,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  public validateToken(token: string): WorkspaceToken | undefined {
+  public async validateToken(token: string): Promise<WorkspaceToken | undefined> {
     const hash = hashToken(token);
     const record = this.tokens.get(hash);
     if (!record) {
@@ -312,7 +325,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return updated;
   }
 
-  public revokeToken(workspaceId: string, tokenId: string): boolean {
+  public async revokeToken(workspaceId: string, tokenId: string): Promise<boolean> {
     const record = this.tokenById.get(tokenId);
     if (!record || record.workspaceId !== workspaceId) {
       return false;
@@ -329,7 +342,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return `${workspaceId}:${userId}`;
   }
 
-  public addMember(input: AddMemberInput): WorkspaceMember {
+  public async addMember(input: AddMemberInput): Promise<WorkspaceMember> {
     const key = this.memberKey(input.workspaceId, input.userId);
     const member: WorkspaceMember = {
       workspaceId: input.workspaceId,
@@ -342,7 +355,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return member;
   }
 
-  public listMembers(workspaceId: string): WorkspaceMember[] {
+  public async listMembers(workspaceId: string): Promise<WorkspaceMember[]> {
     const result: WorkspaceMember[] = [];
     for (const member of this.members.values()) {
       if (member.workspaceId === workspaceId) {
@@ -352,7 +365,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return result;
   }
 
-  public updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): WorkspaceMember | undefined {
+  public async updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<WorkspaceMember | undefined> {
     const key = this.memberKey(workspaceId, userId);
     const existing = this.members.get(key);
     if (!existing) {
@@ -364,22 +377,22 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return updated;
   }
 
-  public removeMember(workspaceId: string, userId: string): boolean {
+  public async removeMember(workspaceId: string, userId: string): Promise<boolean> {
     const key = this.memberKey(workspaceId, userId);
     return this.members.delete(key);
   }
 
-  public getMemberRole(workspaceId: string, userId: string): WorkspaceRole | undefined {
+  public async getMemberRole(workspaceId: string, userId: string): Promise<WorkspaceRole | undefined> {
     return this.members.get(this.memberKey(workspaceId, userId))?.role;
   }
 
   // ── Usage Tracking ─────────────────────────────────────────────
 
-  public recordUsage(record: Omit<UsageRecord, "timestamp">): void {
+  public async recordUsage(record: Omit<UsageRecord, "timestamp">): Promise<void> {
     this.usageRecords.push({ ...record, timestamp: isoNow() });
   }
 
-  public getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): UsageSummary {
+  public async getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageSummary> {
     const records = this.filterRecords(workspaceId, periodStart, periodEnd);
     return {
       workspaceId,
@@ -393,7 +406,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     };
   }
 
-  public getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): UsageByModel[] {
+  public async getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageByModel[]> {
     const records = this.filterRecords(workspaceId, periodStart, periodEnd);
     const byModel = new Map<string, UsageByModel>();
 
@@ -417,7 +430,7 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return [...byModel.values()].sort((a, b) => b.requests - a.requests);
   }
 
-  public getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): DailyUsage[] {
+  public async getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): Promise<DailyUsage[]> {
     const records = this.filterRecords(workspaceId, periodStart, periodEnd);
     const byDay = new Map<string, DailyUsage>();
 
@@ -455,20 +468,26 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
 // ── DB-backed Implementation ───────────────────────────────────────
 
 /**
- * SQLite-backed `WorkspaceStorage`. Persists workspaces, model configs,
- * tokens (as SHA-256 hashes only), members, and usage records so that all
- * workspace state survives gateway restarts and token revocation is durable.
+ * SQLite/PostgreSQL-backed `WorkspaceStorage` (via Drizzle). Persists
+ * workspaces, model configs, tokens (as SHA-256 hashes only), members, and
+ * usage records so that all workspace state survives gateway restarts and
+ * token revocation is durable.
  *
- * The implementation is synchronous to match `node:sqlite`'s `DatabaseSync`
- * and the `WorkspaceStorage` interface. All queries use bound parameters — no
- * string interpolation of values into SQL. Multi-step mutations
- * (`createWorkspace`) wrap their inserts in `runInTransaction` so a partial
- * failure rolls back. `InMemoryWorkspaceStorage` is retained as the default
- * backend; this class is selected only when
- * `config.workspace.storageBackend === "db"`.
+ * The implementation is async to match the Drizzle data-access layer and the
+ * `WorkspaceStorage` interface (PostgreSQL is natively async). All queries use
+ * Drizzle's `sql` tagged template — values are bound parameters, never string-
+ * interpolated. Multi-step mutations (`createWorkspace`) wrap their inserts in
+ * `runInTransaction` so a partial failure rolls back.
+ * `InMemoryWorkspaceStorage` is retained as the default backend; this class is
+ * selected only when `config.workspace.storageBackend === "db"`.
  */
 export class DbWorkspaceStorage implements WorkspaceStorage {
   // ── Row mappers (JSON columns are parsed back to their entity shapes) ──
+
+  /** Parse a JSON column that Drizzle may already have deserialized. */
+  private parseJson<T>(value: unknown): T {
+    return (typeof value === "string" ? JSON.parse(value) : value) as T;
+  }
 
   private mapWorkspace(row: WorkspaceRow): Workspace {
     return {
@@ -477,7 +496,7 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       displayName: row.display_name,
       ownerId: row.owner_id,
       status: row.status as Workspace["status"],
-      tags: JSON.parse(row.tags) as Record<string, string>,
+      tags: this.parseJson<Record<string, string>>(row.tags),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -489,7 +508,7 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       workspaceId: row.workspace_id,
       tokenHash: row.token_hash,
       name: row.name,
-      scopes: JSON.parse(row.scopes) as TokenScope[],
+      scopes: this.parseJson<TokenScope[]>(row.scopes),
       expiresAt: row.expires_at,
       createdAt: row.created_at,
       lastUsedAt: row.last_used_at,
@@ -507,14 +526,19 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
 
   private mapModelConfig(row: WorkspaceModelConfigRow): WorkspaceModelConfig {
     return {
-      allowedModels: JSON.parse(row.allowed_models) as string[],
-      aliases: JSON.parse(row.aliases) as Record<string, string>,
+      allowedModels: this.parseJson<string[]>(row.allowed_models),
+      aliases: this.parseJson<Record<string, string>>(row.aliases),
     };
+  }
+
+  /** Structural raw-SQL view of the shared Drizzle connection. */
+  private raw() {
+    return getDatabase() as unknown as RawSqlDb;
   }
 
   // ── Workspace CRUD ─────────────────────────────────────────────
 
-  public createWorkspace(input: CreateWorkspaceInput): Workspace {
+  public async createWorkspace(input: CreateWorkspaceInput): Promise<Workspace> {
     const id = randomUUID();
     const now = isoNow();
     const workspace: Workspace = {
@@ -530,63 +554,65 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
 
     // Atomic: workspace row + owner member (role "owner") + default model config.
     // If any of the three inserts fails, none persist.
-    runInTransaction((db) => {
-      db.prepare(
-        `INSERT INTO workspaces (id, name, display_name, owner_id, status, tags, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        workspace.id,
-        workspace.name,
-        workspace.displayName,
-        workspace.ownerId,
-        workspace.status,
-        JSON.stringify(workspace.tags),
-        workspace.createdAt,
-        workspace.updatedAt,
-      );
+    await runInTransaction(async () => {
+      const raw = this.raw();
+      await raw.run(sql`
+        INSERT INTO workspaces (id, name, display_name, owner_id, status, tags, created_at, updated_at)
+        VALUES (${workspace.id}, ${workspace.name}, ${workspace.displayName}, ${workspace.ownerId}, ${workspace.status}, ${JSON.stringify(workspace.tags)}, ${workspace.createdAt}, ${workspace.updatedAt})
+      `);
 
-      db.prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, role, added_at)
-         VALUES (?, ?, ?, ?)`,
-      ).run(workspace.id, workspace.ownerId, "owner", now);
+      await raw.run(sql`
+        INSERT INTO workspace_members (workspace_id, user_id, role, added_at)
+        VALUES (${workspace.id}, ${workspace.ownerId}, ${"owner"}, ${now})
+      `);
 
-      db.prepare(
-        `INSERT INTO workspace_model_configs (workspace_id, allowed_models, aliases)
-         VALUES (?, ?, ?)`,
-      ).run(workspace.id, JSON.stringify([]), JSON.stringify({}));
+      await raw.run(sql`
+        INSERT INTO workspace_model_configs (workspace_id, allowed_models, aliases)
+        VALUES (${workspace.id}, ${JSON.stringify([])}, ${JSON.stringify({})})
+      `);
     });
 
     return workspace;
   }
 
-  public getWorkspace(id: string): Workspace | undefined {
-    const db = getDatabase();
-    const row = db.prepare("SELECT * FROM workspaces WHERE id = ?").get(id) as
+  public async getWorkspace(id: string): Promise<Workspace | undefined> {
+    const raw = this.raw();
+    const row = await raw.get(sql`SELECT * FROM workspaces WHERE id = ${id}`) as
       | WorkspaceRow
       | undefined;
     return row ? this.mapWorkspace(row) : undefined;
   }
 
-  public listWorkspaces(options?: ListWorkspacesOptions): Workspace[] {
-    const db = getDatabase();
+  public async listWorkspaces(options?: ListWorkspacesOptions): Promise<Workspace[]> {
+    const raw = this.raw();
     const offset = options?.offset ?? 0;
-    // No limit means "all matching" — use -1 as an unbounded LIMIT in SQLite.
-    const limit = options?.limit ?? -1;
 
-    const sql = options?.status
-      ? "SELECT * FROM workspaces WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
-      : "SELECT * FROM workspaces ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    // Build LIMIT/OFFSET portably. SQLite requires LIMIT before OFFSET and
+    // rejects a bare OFFSET; PostgreSQL rejects negative LIMIT. The safe
+    // combination across both dialects: emit LIMIT only when set, emit OFFSET
+    // only when > 0, and when an offset is requested without an explicit limit
+    // use `LIMIT NULL` (accepted by both as "no limit").
+    let paging: ReturnType<typeof sql>;
+    if (options?.limit !== undefined && offset > 0) {
+      paging = sql`LIMIT ${options.limit} OFFSET ${offset}`;
+    } else if (options?.limit !== undefined) {
+      paging = sql`LIMIT ${options.limit}`;
+    } else if (offset > 0) {
+      paging = sql`LIMIT NULL OFFSET ${offset}`;
+    } else {
+      paging = sql``;
+    }
 
     const rows = (options?.status
-      ? db.prepare(sql).all(options.status, limit, offset)
-      : db.prepare(sql).all(limit, offset)) as unknown as WorkspaceRow[];
+      ? await raw.all(sql`SELECT * FROM workspaces WHERE status = ${options.status} ORDER BY created_at DESC ${paging}`)
+      : await raw.all(sql`SELECT * FROM workspaces ORDER BY created_at DESC ${paging}`)) as unknown as WorkspaceRow[];
 
     return rows.map((r) => this.mapWorkspace(r));
   }
 
-  public updateWorkspace(id: string, input: UpdateWorkspaceInput): Workspace | undefined {
-    const db = getDatabase();
-    const existing = db.prepare("SELECT * FROM workspaces WHERE id = ?").get(id) as
+  public async updateWorkspace(id: string, input: UpdateWorkspaceInput): Promise<Workspace | undefined> {
+    const raw = this.raw();
+    const existing = await raw.get(sql`SELECT * FROM workspaces WHERE id = ${id}`) as
       | WorkspaceRow
       | undefined;
     if (!existing) {
@@ -602,62 +628,52 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       updatedAt: isoNow(),
     };
 
-    db.prepare(
-      `UPDATE workspaces
-       SET name = ?, display_name = ?, status = ?, tags = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      next.name,
-      next.displayName,
-      next.status,
-      JSON.stringify(next.tags),
-      next.updatedAt,
-      id,
-    );
+    await raw.run(sql`
+      UPDATE workspaces
+      SET name = ${next.name}, display_name = ${next.displayName}, status = ${next.status}, tags = ${JSON.stringify(next.tags)}, updated_at = ${next.updatedAt}
+      WHERE id = ${id}
+    `);
 
     return next;
   }
 
-  public deleteWorkspace(id: string): boolean {
-    const db = getDatabase();
+  public async deleteWorkspace(id: string): Promise<boolean> {
+    const raw = this.raw();
     const now = isoNow();
-    const result = db
-      .prepare("UPDATE workspaces SET status = ?, updated_at = ? WHERE id = ?")
-      .run("deleted", now, id);
-    return Number(result.changes) > 0;
+    const deleted = await raw.all(sql`
+      UPDATE workspaces SET status = ${"deleted"}, updated_at = ${now} WHERE id = ${id} RETURNING id
+    `);
+    return deleted.length > 0;
   }
 
   // ── Model Configuration ────────────────────────────────────────
 
-  public getModelConfig(workspaceId: string): WorkspaceModelConfig | undefined {
-    const db = getDatabase();
-    const row = db
-      .prepare("SELECT * FROM workspace_model_configs WHERE workspace_id = ?")
-      .get(workspaceId) as WorkspaceModelConfigRow | undefined;
+  public async getModelConfig(workspaceId: string): Promise<WorkspaceModelConfig | undefined> {
+    const raw = this.raw();
+    const row = await raw.get(
+      sql`SELECT * FROM workspace_model_configs WHERE workspace_id = ${workspaceId}`,
+    ) as WorkspaceModelConfigRow | undefined;
     return row ? this.mapModelConfig(row) : undefined;
   }
 
-  public setModelConfig(workspaceId: string, config: WorkspaceModelConfig): WorkspaceModelConfig {
-    const db = getDatabase();
-    // Upsert: 1:1 row per workspace.
-    db.prepare(
-      `INSERT INTO workspace_model_configs (workspace_id, allowed_models, aliases)
-       VALUES (?, ?, ?)
-       ON CONFLICT(workspace_id) DO UPDATE SET
-         allowed_models = excluded.allowed_models,
-         aliases = excluded.aliases`,
-    ).run(
-      workspaceId,
-      JSON.stringify(config.allowedModels),
-      JSON.stringify(config.aliases),
-    );
+  public async setModelConfig(workspaceId: string, config: WorkspaceModelConfig): Promise<WorkspaceModelConfig> {
+    const raw = this.raw();
+    // Upsert: 1:1 row per workspace. `ON CONFLICT ... DO UPDATE` with
+    // `excluded` is portable across SQLite and PostgreSQL.
+    await raw.run(sql`
+      INSERT INTO workspace_model_configs (workspace_id, allowed_models, aliases)
+      VALUES (${workspaceId}, ${JSON.stringify(config.allowedModels)}, ${JSON.stringify(config.aliases)})
+      ON CONFLICT(workspace_id) DO UPDATE SET
+        allowed_models = excluded.allowed_models,
+        aliases = excluded.aliases
+    `);
     return config;
   }
 
   // ── Auth Tokens ────────────────────────────────────────────────
 
-  public createToken(input: CreateTokenInput): { token: string; record: WorkspaceToken } {
-    const db = getDatabase();
+  public async createToken(input: CreateTokenInput): Promise<{ token: string; record: WorkspaceToken }> {
+    const raw = this.raw();
     const tokenValue = createTokenValue();
     const id = randomUUID();
     const now = isoNow();
@@ -673,77 +689,66 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     };
 
     // Single-row insert; the raw token is never stored — only its hash.
-    db.prepare(
-      `INSERT INTO workspace_tokens
-         (id, workspace_id, token_hash, name, scopes, expires_at, created_at, last_used_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      record.id,
-      record.workspaceId,
-      record.tokenHash,
-      record.name,
-      JSON.stringify(record.scopes),
-      record.expiresAt,
-      record.createdAt,
-      record.lastUsedAt,
-    );
+    await raw.run(sql`
+      INSERT INTO workspace_tokens
+        (id, workspace_id, token_hash, name, scopes, expires_at, created_at, last_used_at)
+      VALUES (${record.id}, ${record.workspaceId}, ${record.tokenHash}, ${record.name}, ${JSON.stringify(record.scopes)}, ${record.expiresAt}, ${record.createdAt}, ${record.lastUsedAt})
+    `);
 
     return { token: tokenValue, record };
   }
 
-  public listTokens(workspaceId: string): WorkspaceToken[] {
-    const db = getDatabase();
-    const rows = db
-      .prepare(
-        "SELECT * FROM workspace_tokens WHERE workspace_id = ? ORDER BY created_at DESC",
-      )
-      .all(workspaceId) as unknown as WorkspaceTokenRow[];
+  public async listTokens(workspaceId: string): Promise<WorkspaceToken[]> {
+    const raw = this.raw();
+    const rows = await raw.all(
+      sql`SELECT * FROM workspace_tokens WHERE workspace_id = ${workspaceId} ORDER BY created_at DESC`,
+    ) as unknown as WorkspaceTokenRow[];
     return rows.map((r) => this.mapToken(r));
   }
 
-  public validateToken(token: string): WorkspaceToken | undefined {
-    const db = getDatabase();
+  public async validateToken(token: string): Promise<WorkspaceToken | undefined> {
+    const raw = this.raw();
     const hash = hashToken(token);
-    const row = db
-      .prepare("SELECT * FROM workspace_tokens WHERE token_hash = ?")
-      .get(hash) as WorkspaceTokenRow | undefined;
+    const row = await raw.get(
+      sql`SELECT * FROM workspace_tokens WHERE token_hash = ${hash}`,
+    ) as WorkspaceTokenRow | undefined;
     if (!row) {
       return undefined;
     }
 
     // Check expiration — delete the expired row (byte-identical to in-memory).
     if (row.expires_at && new Date(row.expires_at) < new Date()) {
-      db.prepare("DELETE FROM workspace_tokens WHERE id = ?").run(row.id);
+      await raw.run(sql`DELETE FROM workspace_tokens WHERE id = ${row.id}`);
       return undefined;
     }
 
     // Check workspace is active.
-    const workspace = db
-      .prepare("SELECT status FROM workspaces WHERE id = ?")
-      .get(row.workspace_id) as { status: string } | undefined;
+    const workspace = await raw.get(
+      sql`SELECT status FROM workspaces WHERE id = ${row.workspace_id}`,
+    ) as { status: string } | undefined;
     if (!workspace || workspace.status !== "active") {
       return undefined;
     }
 
     // Update lastUsedAt and return the refreshed record.
     const now = isoNow();
-    db.prepare("UPDATE workspace_tokens SET last_used_at = ? WHERE id = ?").run(now, row.id);
+    await raw.run(sql`UPDATE workspace_tokens SET last_used_at = ${now} WHERE id = ${row.id}`);
     return this.mapToken({ ...row, last_used_at: now });
   }
 
-  public revokeToken(workspaceId: string, tokenId: string): boolean {
-    const db = getDatabase();
+  public async revokeToken(workspaceId: string, tokenId: string): Promise<boolean> {
+    const raw = this.raw();
     // Delete only if the row belongs to the given workspace.
-    const result = db
-      .prepare("DELETE FROM workspace_tokens WHERE id = ? AND workspace_id = ?")
-      .run(tokenId, workspaceId);
-    return Number(result.changes) > 0;
+    const deleted = await raw.all(sql`
+      DELETE FROM workspace_tokens WHERE id = ${tokenId} AND workspace_id = ${workspaceId} RETURNING id
+    `);
+    return deleted.length > 0;
   }
 
   // ── RBAC ───────────────────────────────────────────────────────
 
-  public addMember(input: AddMemberInput): WorkspaceMember {
-    const db = getDatabase();
+  public async addMember(input: AddMemberInput): Promise<WorkspaceMember> {
+    const raw = this.raw();
     const member: WorkspaceMember = {
       workspaceId: input.workspaceId,
       userId: input.userId,
@@ -752,96 +757,76 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     };
 
     // ON CONFLICT DO UPDATE mirrors the in-memory Map.set overwrite semantics.
-    db.prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, role, added_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(workspace_id, user_id) DO UPDATE SET
-         role = excluded.role,
-         added_at = excluded.added_at`,
-    ).run(member.workspaceId, member.userId, member.role, member.addedAt);
+    await raw.run(sql`
+      INSERT INTO workspace_members (workspace_id, user_id, role, added_at)
+      VALUES (${member.workspaceId}, ${member.userId}, ${member.role}, ${member.addedAt})
+      ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+        role = excluded.role,
+        added_at = excluded.added_at
+    `);
 
     return member;
   }
 
-  public listMembers(workspaceId: string): WorkspaceMember[] {
-    const db = getDatabase();
-    const rows = db
-      .prepare("SELECT * FROM workspace_members WHERE workspace_id = ?")
-      .all(workspaceId) as unknown as WorkspaceMemberRow[];
+  public async listMembers(workspaceId: string): Promise<WorkspaceMember[]> {
+    const raw = this.raw();
+    const rows = await raw.all(
+      sql`SELECT * FROM workspace_members WHERE workspace_id = ${workspaceId}`,
+    ) as unknown as WorkspaceMemberRow[];
     return rows.map((r) => this.mapMember(r));
   }
 
-  public updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): WorkspaceMember | undefined {
-    const db = getDatabase();
-    const result = db
-      .prepare(
-        "UPDATE workspace_members SET role = ? WHERE workspace_id = ? AND user_id = ?",
-      )
-      .run(role, workspaceId, userId);
-    if (Number(result.changes) === 0) {
+  public async updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<WorkspaceMember | undefined> {
+    const raw = this.raw();
+    const updated = await raw.all(sql`
+      UPDATE workspace_members SET role = ${role} WHERE workspace_id = ${workspaceId} AND user_id = ${userId} RETURNING *
+    `) as unknown as WorkspaceMemberRow[];
+    if (updated.length === 0) {
       return undefined;
     }
-    // Re-read to preserve addedAt.
-    const row = db
-      .prepare(
-        "SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-      )
-      .get(workspaceId, userId) as WorkspaceMemberRow | undefined;
-    return row ? this.mapMember(row) : undefined;
+    // Re-read via RETURNING preserves addedAt.
+    return this.mapMember(updated[0]!);
   }
 
-  public removeMember(workspaceId: string, userId: string): boolean {
-    const db = getDatabase();
-    const result = db
-      .prepare("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
-      .run(workspaceId, userId);
-    return Number(result.changes) > 0;
+  public async removeMember(workspaceId: string, userId: string): Promise<boolean> {
+    const raw = this.raw();
+    const deleted = await raw.all(sql`
+      DELETE FROM workspace_members WHERE workspace_id = ${workspaceId} AND user_id = ${userId} RETURNING workspace_id
+    `);
+    return deleted.length > 0;
   }
 
-  public getMemberRole(workspaceId: string, userId: string): WorkspaceRole | undefined {
-    const db = getDatabase();
-    const row = db
-      .prepare(
-        "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-      )
-      .get(workspaceId, userId) as { role: string } | undefined;
+  public async getMemberRole(workspaceId: string, userId: string): Promise<WorkspaceRole | undefined> {
+    const raw = this.raw();
+    const row = await raw.get(
+      sql`SELECT role FROM workspace_members WHERE workspace_id = ${workspaceId} AND user_id = ${userId}`,
+    ) as { role: string } | undefined;
     return row ? (row.role as WorkspaceRole) : undefined;
   }
 
   // ── Usage Tracking ─────────────────────────────────────────────
 
-  public recordUsage(record: Omit<UsageRecord, "timestamp">): void {
-    const db = getDatabase();
-    db.prepare(
-      `INSERT INTO workspace_usage_records
-         (workspace_id, model, route, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, timestamp)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      record.workspaceId,
-      record.model,
-      record.route,
-      record.promptTokens,
-      record.completionTokens,
-      record.totalTokens,
-      record.estimatedCostUsd,
-      isoNow(),
-    );
+  public async recordUsage(record: Omit<UsageRecord, "timestamp">): Promise<void> {
+    const raw = this.raw();
+    await raw.run(sql`
+      INSERT INTO workspace_usage_records
+        (workspace_id, model, route, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, timestamp)
+      VALUES (${record.workspaceId}, ${record.model}, ${record.route}, ${record.promptTokens}, ${record.completionTokens}, ${record.totalTokens}, ${record.estimatedCostUsd}, ${isoNow()})
+    `);
   }
 
-  public getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): UsageSummary {
-    const db = getDatabase();
-    const row = db
-      .prepare(
-        `SELECT
-           COUNT(*)                              AS total_requests,
-           COALESCE(SUM(prompt_tokens), 0)       AS total_prompt_tokens,
-           COALESCE(SUM(completion_tokens), 0)  AS total_completion_tokens,
-           COALESCE(SUM(total_tokens), 0)       AS total_tokens,
-           COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
-         FROM workspace_usage_records
-         WHERE workspace_id = ? AND timestamp >= ? AND timestamp <= ?`,
-      )
-      .get(workspaceId, periodStart, periodEnd) as {
+  public async getUsageSummary(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageSummary> {
+    const raw = this.raw();
+    const row = await raw.get(sql`
+      SELECT
+        COUNT(*)                              AS total_requests,
+        COALESCE(SUM(prompt_tokens), 0)       AS total_prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0)  AS total_completion_tokens,
+        COALESCE(SUM(total_tokens), 0)       AS total_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+      FROM workspace_usage_records
+      WHERE workspace_id = ${workspaceId} AND timestamp >= ${periodStart} AND timestamp <= ${periodEnd}
+    `) as {
       total_requests: number;
       total_prompt_tokens: number;
       total_completion_tokens: number;
@@ -861,23 +846,21 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     };
   }
 
-  public getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): UsageByModel[] {
-    const db = getDatabase();
-    const rows = db
-      .prepare(
-        `SELECT
-           model,
-           COUNT(*)                              AS requests,
-           COALESCE(SUM(prompt_tokens), 0)       AS prompt_tokens,
-           COALESCE(SUM(completion_tokens), 0)  AS completion_tokens,
-           COALESCE(SUM(total_tokens), 0)       AS total_tokens,
-           COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
-         FROM workspace_usage_records
-         WHERE workspace_id = ? AND timestamp >= ? AND timestamp <= ?
-         GROUP BY model
-         ORDER BY requests DESC`,
-      )
-      .all(workspaceId, periodStart, periodEnd) as Array<{
+  public async getUsageByModel(workspaceId: string, periodStart: string, periodEnd: string): Promise<UsageByModel[]> {
+    const raw = this.raw();
+    const rows = await raw.all(sql`
+      SELECT
+        model,
+        COUNT(*)                              AS requests,
+        COALESCE(SUM(prompt_tokens), 0)       AS prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0)  AS completion_tokens,
+        COALESCE(SUM(total_tokens), 0)       AS total_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+      FROM workspace_usage_records
+      WHERE workspace_id = ${workspaceId} AND timestamp >= ${periodStart} AND timestamp <= ${periodEnd}
+      GROUP BY model
+      ORDER BY requests DESC
+    `) as Array<{
       model: string;
       requests: number;
       prompt_tokens: number;
@@ -896,23 +879,21 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     }));
   }
 
-  public getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): DailyUsage[] {
-    const db = getDatabase();
-    const rows = db
-      .prepare(
-        `SELECT
-           substr(timestamp, 1, 10)             AS date,
-           COUNT(*)                              AS requests,
-           COALESCE(SUM(prompt_tokens), 0)       AS prompt_tokens,
-           COALESCE(SUM(completion_tokens), 0)  AS completion_tokens,
-           COALESCE(SUM(total_tokens), 0)       AS total_tokens,
-           COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
-         FROM workspace_usage_records
-         WHERE workspace_id = ? AND timestamp >= ? AND timestamp <= ?
-         GROUP BY date
-         ORDER BY date ASC`,
-      )
-      .all(workspaceId, periodStart, periodEnd) as Array<{
+  public async getDailyUsage(workspaceId: string, periodStart: string, periodEnd: string): Promise<DailyUsage[]> {
+    const raw = this.raw();
+    const rows = await raw.all(sql`
+      SELECT
+        substr(timestamp, 1, 10)             AS date,
+        COUNT(*)                              AS requests,
+        COALESCE(SUM(prompt_tokens), 0)       AS prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0)  AS completion_tokens,
+        COALESCE(SUM(total_tokens), 0)       AS total_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd
+      FROM workspace_usage_records
+      WHERE workspace_id = ${workspaceId} AND timestamp >= ${periodStart} AND timestamp <= ${periodEnd}
+      GROUP BY date
+      ORDER BY date ASC
+    `) as Array<{
       date: string;
       requests: number;
       prompt_tokens: number;

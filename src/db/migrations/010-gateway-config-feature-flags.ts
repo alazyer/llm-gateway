@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -27,18 +27,20 @@ import type { Migration } from "./index.js";
 export const migration010GatewayConfigFeatureFlags: Migration = {
   version: 10,
   name: "gateway_config_feature_flags",
-  up(db: DatabaseSync): void {
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN workspace_enabled INTEGER NOT NULL DEFAULT 0",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN rate_limit_rpm INTEGER NOT NULL DEFAULT 0",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN copilot_import_enabled INTEGER NOT NULL DEFAULT 0",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN copilot_import_model_filter TEXT NOT NULL DEFAULT '{}'",
-    );
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN workspace_enabled INTEGER NOT NULL DEFAULT 0
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN rate_limit_rpm INTEGER NOT NULL DEFAULT 0
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN copilot_import_enabled INTEGER NOT NULL DEFAULT 0
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN copilot_import_model_filter TEXT NOT NULL DEFAULT '{}'
+    `);
   },
 };

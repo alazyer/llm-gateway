@@ -95,19 +95,19 @@ export function registerWorkspaceAuth(
 
     // If the token is a workspace token, validate it against workspace storage
     if (isWorkspaceToken(providedToken)) {
-      const tokenRecord = options.storage.validateToken(providedToken);
+      const tokenRecord = await options.storage.validateToken(providedToken);
       if (!tokenRecord) {
         return sendAuthError(reply, request);
       }
 
       // Inject workspace context from the token
-      const workspace = options.storage.getWorkspace(tokenRecord.workspaceId);
+      const workspace = await options.storage.getWorkspace(tokenRecord.workspaceId);
       if (!workspace || workspace.status !== "active") {
         return sendAuthError(reply, request);
       }
 
       request.workspace = workspace;
-      request.workspaceModelConfig = options.storage.getModelConfig(tokenRecord.workspaceId) ?? undefined;
+      request.workspaceModelConfig = (await options.storage.getModelConfig(tokenRecord.workspaceId)) ?? undefined;
 
       // Store token record for scope checks
       (request as unknown as { workspaceToken: WorkspaceToken }).workspaceToken = tokenRecord;

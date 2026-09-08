@@ -51,14 +51,14 @@ describe("findMatchingPrefix", () => {
 });
 
 describe("CopilotProxyConnectionRegistry with custom allowedPrefixes", () => {
-  it("accepts models matching any allowed prefix", () => {
+  it("accepts models matching any allowed prefix", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-", "alazyer-"] });
     const sent: unknown[] = [];
 
     registry.addConnection("a", (message) => sent.push(message));
-    registry.replaceRegistration("a", [copilotModel]);
+    await registry.replaceRegistration("a", [copilotModel]);
     registry.addConnection("b", (message) => sent.push(message));
-    registry.replaceRegistration("b", [alazyerModel]);
+    await registry.replaceRegistration("b", [alazyerModel]);
 
     const models = registry.listModels();
     expect(models).toHaveLength(2);
@@ -66,7 +66,7 @@ describe("CopilotProxyConnectionRegistry with custom allowedPrefixes", () => {
     expect(models[1]?.id).toBe("copilot-gpt-4o");
   });
 
-  it("rejects models with disallowed prefix", () => {
+  it("rejects models with disallowed prefix", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-"] });
 
     registry.addConnection("a");
@@ -84,12 +84,12 @@ describe("CopilotProxyConnectionRegistry with custom allowedPrefixes", () => {
       },
     };
 
-    expect(() => registry.replaceRegistration("a", [disallowedModel])).toThrow(
+    await expect(registry.replaceRegistration("a", [disallowedModel])).rejects.toThrow(
       /does not match any allowed prefix/,
     );
   });
 
-  it("rejects models whose source does not match the prefix", () => {
+  it("rejects models whose source does not match the prefix", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-"] });
     registry.addConnection("a");
 
@@ -106,15 +106,15 @@ describe("CopilotProxyConnectionRegistry with custom allowedPrefixes", () => {
       },
     };
 
-    expect(() => registry.replaceRegistration("a", [wrongSourceModel])).toThrow(
+    await expect(registry.replaceRegistration("a", [wrongSourceModel])).rejects.toThrow(
       /must use source/,
     );
   });
 
-  it("defaults to copilot- allowed prefix", () => {
+  it("defaults to copilot- allowed prefix", async () => {
     const registry = new CopilotProxyConnectionRegistry();
     registry.addConnection("a");
-    registry.replaceRegistration("a", [copilotModel]);
+    await registry.replaceRegistration("a", [copilotModel]);
 
     const models = registry.listModels();
     expect(models).toHaveLength(1);
@@ -132,14 +132,14 @@ describe("CopilotProxyConnectionRegistry getChannelsInfo", () => {
     ]);
   });
 
-  it("returns channel info with connections and models", () => {
+  it("returns channel info with connections and models", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-", "alazyer-"] });
     const sent: unknown[] = [];
 
     registry.addConnection("a", (message) => sent.push(message));
-    registry.replaceRegistration("a", [copilotModel]);
+    await registry.replaceRegistration("a", [copilotModel]);
     registry.addConnection("b", (message) => sent.push(message));
-    registry.replaceRegistration("b", [alazyerModel]);
+    await registry.replaceRegistration("b", [alazyerModel]);
 
     const channels = registry.getChannelsInfo();
     expect(channels).toEqual([
@@ -148,14 +148,14 @@ describe("CopilotProxyConnectionRegistry getChannelsInfo", () => {
     ]);
   });
 
-  it("counts connections per prefix but not duplicates from same connection", () => {
+  it("counts connections per prefix but not duplicates from same connection", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-"] });
     const sent: unknown[] = [];
 
     registry.addConnection("a", (message) => sent.push(message));
-    registry.replaceRegistration("a", [copilotModel]);
+    await registry.replaceRegistration("a", [copilotModel]);
     registry.addConnection("b", (message) => sent.push(message));
-    registry.replaceRegistration("b", [copilotModel]);
+    await registry.replaceRegistration("b", [copilotModel]);
 
     const channels = registry.getChannelsInfo();
     expect(channels).toEqual([
@@ -163,14 +163,14 @@ describe("CopilotProxyConnectionRegistry getChannelsInfo", () => {
     ]);
   });
 
-  it("excludes unhealthy connections", () => {
+  it("excludes unhealthy connections", async () => {
     const registry = new CopilotProxyConnectionRegistry({ allowedPrefixes: ["copilot-"] });
     const sent: unknown[] = [];
 
     registry.addConnection("a", (message) => sent.push(message));
-    registry.replaceRegistration("a", [copilotModel]);
+    await registry.replaceRegistration("a", [copilotModel]);
     registry.addConnection("b", (message) => sent.push(message));
-    registry.replaceRegistration("b", [copilotModel]);
+    await registry.replaceRegistration("b", [copilotModel]);
     registry.markUnhealthy("b");
 
     const channels = registry.getChannelsInfo();

@@ -144,23 +144,23 @@ outputModalities: ["text"],
 }
 
 /** Seed the temp database with sample data. */
-function seedTestData(): void {
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
-  insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance", source: "copilot-proxy" }));
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+async function seedTestData(): Promise<void> {
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
+  await insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance", source: "copilot-proxy" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-crud-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  seedTestData();
+  await runMigrations(db, allMigrations);
+  await seedTestData();
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -196,7 +196,7 @@ describe("POST /admin/models", () => {
       expect(body.model.api_key_env).toBe("NEW_MODEL_KEY");
 
       // Verify in database
-      const dbModel = getModelByName("new-model");
+      const dbModel = await getModelByName("new-model");
       expect(dbModel).toBeDefined();
       expect(dbModel!.upstream_model).toBe("new-model-v1");
     } finally {
@@ -222,7 +222,7 @@ describe("POST /admin/models", () => {
       });
       expect(created.statusCode).toBe(201);
       expect(created.json().model.max_input_tokens).toBe(200_000);
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(200_000);
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBe(200_000);
 
       // Update to a different window.
       const updated = await app.inject({
@@ -233,7 +233,7 @@ describe("POST /admin/models", () => {
       });
       expect(updated.statusCode).toBe(200);
       expect(updated.json().model.max_input_tokens).toBe(64_000);
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(64_000);
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBe(64_000);
 
       // Clear it back to unknown (null).
       const cleared = await app.inject({
@@ -244,7 +244,7 @@ describe("POST /admin/models", () => {
       });
       expect(cleared.statusCode).toBe(200);
       expect(cleared.json().model.max_input_tokens).toBeNull();
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBeNull();
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBeNull();
     } finally {
       await app.close();
     }
@@ -335,7 +335,7 @@ describe("PUT /admin/models/:name", () => {
       expect(body.model.owned_by).toBe("updated-org");
 
       // Verify in database
-      const dbModel = getModelByName("glm-5");
+      const dbModel = await getModelByName("glm-5");
       expect(dbModel!.upstream_model).toBe("glm-5-v2");
     } finally {
       await app.close();
@@ -344,7 +344,7 @@ describe("PUT /admin/models/:name", () => {
 
   it("triggers chain recalculation when status changes", async () => {
     // Set up a chain that references deepseek-v4
-    insertChain(
+    await insertChain(
       makeChain({ name: "test-chain", status: "active" }),
       [makeChainModel({ chain_name: "test-chain", position: 0, model_name: "deepseek-v4" })],
     );
@@ -362,7 +362,7 @@ describe("PUT /admin/models/:name", () => {
       expect(response.json().model.status).toBe("inactive");
 
       // Chain should now be inactive (all models inactive or none active)
-      const chain = getChainByName("test-chain");
+      const chain = await getChainByName("test-chain");
       expect(chain!.status).toBe("inactive");
     } finally {
       await app.close();
@@ -393,7 +393,7 @@ describe("PUT /admin/models/:name", () => {
 describe("DELETE /admin/models/:name", () => {
   it("deletes a model and returns affected chains", async () => {
     // Create a chain that references deepseek-v4
-    insertChain(
+    await insertChain(
       makeChain({ name: "chain-with-deepseek", status: "active" }),
       [makeChainModel({ chain_name: "chain-with-deepseek", position: 0, model_name: "deepseek-v4" })],
     );
@@ -412,11 +412,11 @@ describe("DELETE /admin/models/:name", () => {
       expect(body.affected_chains).toContain("chain-with-deepseek");
 
       // Verify model is gone
-      const dbModel = getModelByName("deepseek-v4");
+      const dbModel = await getModelByName("deepseek-v4");
       expect(dbModel).toBeNull();
 
       // Chain should have been recalculated (now has no active models)
-      const chain = getChainByName("chain-with-deepseek");
+      const chain = await getChainByName("chain-with-deepseek");
       expect(chain!.status).toBe("inactive");
     } finally {
       await app.close();
@@ -578,7 +578,7 @@ describe("POST /admin/chains", () => {
       expect(body.chain.models[1].timeout_ms).toBe(10000);
 
       // Verify in database
-      const dbChain = getChainByName("my-chain");
+      const dbChain = await getChainByName("my-chain");
       expect(dbChain).toBeDefined();
     } finally {
       await app.close();
@@ -643,7 +643,7 @@ describe("POST /admin/chains", () => {
   });
 
   it("returns 409 when chain already exists", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "existing-chain" }),
       [makeChainModel({ chain_name: "existing-chain", position: 0, model_name: "glm-5" })],
     );
@@ -697,7 +697,7 @@ describe("POST /admin/chains", () => {
 
 describe("PUT /admin/chains/:name", () => {
   it("updates chain-level fields", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "update-me", timeout_ms: 30000 }),
       [makeChainModel({ chain_name: "update-me", position: 0, model_name: "glm-5" })],
     );
@@ -719,7 +719,7 @@ describe("PUT /admin/chains/:name", () => {
   });
 
   it("replaces model membership", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "swap-models" }),
       [makeChainModel({ chain_name: "swap-models", position: 0, model_name: "glm-5" })],
     );
@@ -765,7 +765,7 @@ describe("PUT /admin/chains/:name", () => {
   });
 
   it("returns 400 when referencing non-existent model in update", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "bad-update" }),
       [makeChainModel({ chain_name: "bad-update", position: 0, model_name: "glm-5" })],
     );
@@ -794,7 +794,7 @@ describe("PUT /admin/chains/:name", () => {
 
 describe("DELETE /admin/chains/:name", () => {
   it("deletes a chain", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "delete-me" }),
       [makeChainModel({ chain_name: "delete-me", position: 0, model_name: "glm-5" })],
     );
@@ -811,7 +811,7 @@ describe("DELETE /admin/chains/:name", () => {
       expect(response.json().message).toContain("deleted successfully");
 
       // Verify chain is gone
-      const dbChain = getChainByName("delete-me");
+      const dbChain = await getChainByName("delete-me");
       expect(dbChain).toBeNull();
     } finally {
       await app.close();
@@ -840,11 +840,11 @@ describe("DELETE /admin/chains/:name", () => {
 
 describe("GET /admin/chains — query filters", () => {
   it("filters by status", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "active-chain", status: "active" }),
       [makeChainModel({ chain_name: "active-chain", position: 0, model_name: "glm-5" })],
     );
-    insertChain(
+    await insertChain(
       makeChain({ name: "inactive-chain", status: "inactive" }),
       [makeChainModel({ chain_name: "inactive-chain", position: 0, model_name: "offline-model" })],
     );
@@ -867,11 +867,11 @@ describe("GET /admin/chains — query filters", () => {
   });
 
   it("filters by source (matches chains containing a model with that source)", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "copilot-chain" }),
       [makeChainModel({ chain_name: "copilot-chain", position: 0, model_name: "offline-model" })],
     );
-    insertChain(
+    await insertChain(
       makeChain({ name: "static-chain" }),
       [makeChainModel({ chain_name: "static-chain", position: 0, model_name: "glm-5" })],
     );
@@ -894,7 +894,7 @@ describe("GET /admin/chains — query filters", () => {
   });
 
   it("returns all chains when no filters provided", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "a-chain" }),
       [makeChainModel({ chain_name: "a-chain", position: 0, model_name: "glm-5" })],
     );
@@ -1039,10 +1039,10 @@ describe("PATCH /admin/database", () => {
   });
 
   it("returns 503 when gateway config is missing", async () => {
-    closeDatabase();
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-crud-noconfig-${Date.now()}`);
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
     // No gateway config inserted
 
     const app = createApp({ config: baseConfig() });

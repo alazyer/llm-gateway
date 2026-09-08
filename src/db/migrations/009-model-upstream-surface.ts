@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -22,9 +22,11 @@ import type { Migration } from "./index.js";
 export const migration009ModelUpstreamSurface: Migration = {
   version: 9,
   name: "model_upstream_surface",
-  up(db: DatabaseSync): void {
-    db.exec(
-      "ALTER TABLE models ADD COLUMN upstream_surface TEXT NOT NULL DEFAULT 'chat-completions'",
-    );
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
+      ALTER TABLE models ADD COLUMN upstream_surface TEXT NOT NULL DEFAULT 'chat-completions'
+    `);
   },
 };

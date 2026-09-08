@@ -43,8 +43,8 @@ describe("Workspace Storage", () => {
   });
 
   describe("Workspace CRUD", () => {
-    it("creates a workspace", () => {
-      const ws = storage.createWorkspace({
+    it("creates a workspace", async () => {
+      const ws = await storage.createWorkspace({
         name: "test-workspace",
         displayName: "Test Workspace",
         ownerId: "user-1",
@@ -57,35 +57,35 @@ describe("Workspace Storage", () => {
       expect(ws.status).toBe("active");
     });
 
-    it("lists workspaces", () => {
-      storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.createWorkspace({ name: "ws2", displayName: "WS2", ownerId: "u2" });
+    it("lists workspaces", async () => {
+      await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.createWorkspace({ name: "ws2", displayName: "WS2", ownerId: "u2" });
 
-      const list = storage.listWorkspaces();
+      const list = await storage.listWorkspaces();
       expect(list).toHaveLength(2);
     });
 
-    it("updates a workspace", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const updated = storage.updateWorkspace(ws.id, { displayName: "Updated" });
+    it("updates a workspace", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const updated = await storage.updateWorkspace(ws.id, { displayName: "Updated" });
 
       expect(updated?.displayName).toBe("Updated");
     });
 
-    it("soft deletes a workspace", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const deleted = storage.deleteWorkspace(ws.id);
+    it("soft deletes a workspace", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const deleted = await storage.deleteWorkspace(ws.id);
 
       expect(deleted).toBe(true);
-      const found = storage.getWorkspace(ws.id);
+      const found = await storage.getWorkspace(ws.id);
       expect(found?.status).toBe("deleted");
     });
   });
 
   describe("Model Configuration", () => {
-    it("sets and gets model config", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const config = storage.setModelConfig(ws.id, {
+    it("sets and gets model config", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const config = await storage.setModelConfig(ws.id, {
         allowedModels: ["glm-5.1"],
         aliases: { "my-model": "glm-5.1" },
       });
@@ -93,15 +93,15 @@ describe("Workspace Storage", () => {
       expect(config.allowedModels).toEqual(["glm-5.1"]);
       expect(config.aliases["my-model"]).toBe("glm-5.1");
 
-      const retrieved = storage.getModelConfig(ws.id);
+      const retrieved = await storage.getModelConfig(ws.id);
       expect(retrieved?.allowedModels).toEqual(["glm-5.1"]);
     });
   });
 
   describe("Auth Tokens", () => {
-    it("creates and validates a token", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const { token, record } = storage.createToken({
+    it("creates and validates a token", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const { token, record } = await storage.createToken({
         workspaceId: ws.id,
         name: "test-token",
         scopes: ["read", "write"],
@@ -111,80 +111,80 @@ describe("Workspace Storage", () => {
       expect(record.name).toBe("test-token");
       expect(record.scopes).toEqual(["read", "write"]);
 
-      const validated = storage.validateToken(token);
+      const validated = await storage.validateToken(token);
       expect(validated).toBeDefined();
       expect(validated?.id).toBe(record.id);
     });
 
-    it("rejects invalid token", () => {
-      const validated = storage.validateToken("wks_invalid");
+    it("rejects invalid token", async () => {
+      const validated = await storage.validateToken("wks_invalid");
       expect(validated).toBeUndefined();
     });
 
-    it("revokes a token", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const { token, record } = storage.createToken({
+    it("revokes a token", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const { token, record } = await storage.createToken({
         workspaceId: ws.id,
         name: "test-token",
         scopes: ["read"],
       });
 
-      const revoked = storage.revokeToken(ws.id, record.id);
+      const revoked = await storage.revokeToken(ws.id, record.id);
       expect(revoked).toBe(true);
 
-      const validated = storage.validateToken(token);
+      const validated = await storage.validateToken(token);
       expect(validated).toBeUndefined();
     });
 
-    it("lists tokens", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.createToken({ workspaceId: ws.id, name: "t1", scopes: ["read"] });
-      storage.createToken({ workspaceId: ws.id, name: "t2", scopes: ["write"] });
+    it("lists tokens", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.createToken({ workspaceId: ws.id, name: "t1", scopes: ["read"] });
+      await storage.createToken({ workspaceId: ws.id, name: "t2", scopes: ["write"] });
 
-      const tokens = storage.listTokens(ws.id);
+      const tokens = await storage.listTokens(ws.id);
       expect(tokens).toHaveLength(2);
     });
   });
 
   describe("RBAC", () => {
-    it("adds and lists members", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
+    it("adds and lists members", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
 
-      const members = storage.listMembers(ws.id);
+      const members = await storage.listMembers(ws.id);
       expect(members).toHaveLength(2); // owner + added member
     });
 
-    it("updates member role", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
+    it("updates member role", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
 
-      const updated = storage.updateMemberRole(ws.id, "u2", "admin");
+      const updated = await storage.updateMemberRole(ws.id, "u2", "admin");
       expect(updated?.role).toBe("admin");
     });
 
-    it("removes a member", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
+    it("removes a member", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.addMember({ workspaceId: ws.id, userId: "u2", role: "member" });
 
-      const removed = storage.removeMember(ws.id, "u2");
+      const removed = await storage.removeMember(ws.id, "u2");
       expect(removed).toBe(true);
 
-      const members = storage.listMembers(ws.id);
+      const members = await storage.listMembers(ws.id);
       expect(members).toHaveLength(1);
     });
 
-    it("gets member role", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      const role = storage.getMemberRole(ws.id, "u1");
+    it("gets member role", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      const role = await storage.getMemberRole(ws.id, "u1");
       expect(role).toBe("owner");
     });
   });
 
   describe("Usage Tracking", () => {
-    it("records and summarizes usage", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.recordUsage({
+    it("records and summarizes usage", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.recordUsage({
         workspaceId: ws.id,
         model: "glm-5.1",
         route: "/v1/responses",
@@ -194,15 +194,15 @@ describe("Workspace Storage", () => {
         estimatedCostUsd: 0.001,
       });
 
-      const summary = storage.getUsageSummary(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
+      const summary = await storage.getUsageSummary(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
       expect(summary.totalRequests).toBe(1);
       expect(summary.totalPromptTokens).toBe(100);
       expect(summary.totalCompletionTokens).toBe(50);
     });
 
-    it("groups usage by model", () => {
-      const ws = storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-      storage.recordUsage({
+    it("groups usage by model", async () => {
+      const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+      await storage.recordUsage({
         workspaceId: ws.id,
         model: "glm-5.1",
         route: "/v1/responses",
@@ -211,7 +211,7 @@ describe("Workspace Storage", () => {
         totalTokens: 150,
         estimatedCostUsd: 0.001,
       });
-      storage.recordUsage({
+      await storage.recordUsage({
         workspaceId: ws.id,
         model: "claude-sonnet-4-5",
         route: "/v1/responses",
@@ -221,7 +221,7 @@ describe("Workspace Storage", () => {
         estimatedCostUsd: 0.002,
       });
 
-      const byModel = storage.getUsageByModel(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
+      const byModel = await storage.getUsageByModel(ws.id, "2000-01-01T00:00:00Z", "2099-12-31T23:59:59Z");
       expect(byModel).toHaveLength(2);
     });
   });

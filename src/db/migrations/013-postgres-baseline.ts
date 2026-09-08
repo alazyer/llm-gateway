@@ -20,9 +20,9 @@
 import { sql } from "drizzle-orm";
 
 import { getDialect } from "../dialect.js";
-import type { MigrationAsync } from "./index.js";
+import type { Migration } from "./index.js";
 
-export const migration013PostgresBaseline: MigrationAsync = {
+export const migration013PostgresBaseline: Migration = {
   version: 13,
   name: "postgres_baseline",
   async up(db) {

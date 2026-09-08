@@ -7,9 +7,9 @@ import { applyDatabaseFallbackConfig } from "./runtime-config.js";
 import { initRepositoryLogger } from "./db/repository.js";
 
 const db = openDatabase();
-runMigrations(db, allMigrations);
+await runMigrations(db, allMigrations);
 const { config: loadedConfig, sourcePresence } = loadConfigForRuntime();
-const config = applyDatabaseFallbackConfig(loadedConfig, sourcePresence, process.env);
+const config = await applyDatabaseFallbackConfig(loadedConfig, sourcePresence, process.env);
 const app = createApp({ config });
 // D1: route DB status-transition logs through the Fastify logger so the
 // gateway's redaction policy applies. Wired after createApp returns app.log
@@ -20,8 +20,8 @@ const shutdownSignals = ["SIGINT", "SIGTERM"] as const;
 
 for (const signal of shutdownSignals) {
   process.once(signal, () => {
-    void app.close().finally(() => {
-      closeDatabase();
+    void app.close().finally(async () => {
+      await closeDatabase();
       process.exit(0);
     });
   });
@@ -35,6 +35,6 @@ try {
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`Failed to start server: ${message}`);
-  closeDatabase();
+  await closeDatabase();
   process.exit(1);
 }

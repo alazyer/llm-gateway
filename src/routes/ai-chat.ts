@@ -22,6 +22,7 @@ import {
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
 } from "./model-resolution.js";
 import { sendRouteError } from "./error-senders.js";
+import { runInTransaction } from "../db/transactions.js";
 
 import {
   archiveAiChatSession,
@@ -33,7 +34,6 @@ import {
   listAiChatMessagesBySession,
   listAiChatSessionsByUser,
   renameAiChatSession,
-  runInTransaction,
   touchAiChatSession,
   updateAiChatSessionModel,
   type AiChatMessageCursor,
@@ -755,8 +755,8 @@ function sseEvent(event: string, data: Record<string, unknown>): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function ensureOwnedSession(sessionId: string, userId: string): void {
-  const session = getAiChatSessionById(sessionId);
+async function ensureOwnedSession(sessionId: string, userId: string): Promise<void> {
+  const session = await getAiChatSessionById(sessionId);
   if (!session) {
     throw new AiChatRouteError(404, "VALIDATION_ERROR", `Session \`${sessionId}\` not found.`);
   }
@@ -783,9 +783,9 @@ function toSseErrorPayload(error: AiChatRouteError, requestId: string): Record<s
   };
 }
 
-function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): void {
+async function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): Promise<void> {
   const timestamp = nowMillis();
-  insertAiChatAuditEvent({
+  await insertAiChatAuditEvent({
     id: randomUUID(),
     actor: audit.actor,
     action: audit.action,
@@ -883,7 +883,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const userId = extractUserId(request);
     if (!userId) {
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "send",
         requestId,
@@ -898,7 +898,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const bodyResult = sendMessageBodySchema.safeParse(request.body);
     if (!bodyResult.success) {
       const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -912,7 +912,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
 
     const { limited, retryAfterSeconds } = rateLimiter.check(userId, nowMillis());
     if (limited) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -943,10 +943,10 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const parsed = bodyResult.data;
     const sessionId = parsed.sessionId ?? randomUUID();
     const timestamp = nowMillis();
-    const existingSession = getAiChatSessionById(sessionId);
+    const existingSession = await getAiChatSessionById(sessionId);
     if (existingSession && existingSession.user_id !== userId) {
       const error = new AiChatRouteError(403, "FORBIDDEN", localizedMessage("FORBIDDEN"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -963,7 +963,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       routedModel = resolveModel(options.config, existingSession?.model ?? null, parsed.model);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "send",
           requestId,
@@ -989,7 +989,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         "VALIDATION_ERROR",
         `Model \`${routedModel.stampedModel}\` does not support image input.`,
       );
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -1002,7 +1002,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     if (!existingSession) {
-      insertAiChatSession({
+      await insertAiChatSession({
         id: sessionId,
         user_id: userId,
         created_at: timestamp,
@@ -1013,14 +1013,14 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         archived_at: null,
       });
     } else {
-      touchAiChatSession(sessionId, timestamp);
+      await touchAiChatSession(sessionId, timestamp);
       if (existingSession.model !== routedModel.stampedModel) {
-        updateAiChatSessionModel(sessionId, routedModel.stampedModel);
+        await updateAiChatSessionModel(sessionId, routedModel.stampedModel);
       }
     }
 
     const userMessageId = randomUUID();
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: userMessageId,
       session_id: sessionId,
       user_id: userId,
@@ -1057,7 +1057,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
-          writeAuditEvent(request, {
+          await writeAuditEvent(request, {
             actor: userId,
             action: "send",
             requestId,
@@ -1084,7 +1084,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
             errorClass: upstream.errorClass ?? upstreamError.errorClass,
           },
         );
-        insertAiChatMessage({
+        await insertAiChatMessage({
           id: randomUUID(),
           session_id: sessionId,
           user_id: userId,
@@ -1099,7 +1099,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           client_message_id: null,
           created_at: nowMillis(),
         });
-        touchAiChatSession(sessionId, nowMillis());
+        await touchAiChatSession(sessionId, nowMillis());
         request.log.warn(
           {
             event: "ai_chat_fail",
@@ -1113,7 +1113,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           },
           "Web AI Chat non-stream request failed.",
         );
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "send",
           requestId,
@@ -1141,7 +1141,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
       const assistantMessageId = randomUUID();
 
-      insertAiChatMessage({
+      await insertAiChatMessage({
         id: assistantMessageId,
         session_id: sessionId,
         user_id: userId,
@@ -1156,7 +1156,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         client_message_id: null,
         created_at: nowMillis(),
       });
-      touchAiChatSession(sessionId, nowMillis());
+      await touchAiChatSession(sessionId, nowMillis());
 
       request.log.info(
         {
@@ -1170,7 +1170,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         },
         "Web AI Chat non-stream request completed.",
       );
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId: assistantRequestId,
@@ -1258,7 +1258,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     if (streamResult.error) {
-      insertAiChatMessage({
+      await insertAiChatMessage({
         id: assistantMessageId,
         session_id: sessionId,
         user_id: userId,
@@ -1273,7 +1273,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         client_message_id: null,
         created_at: nowMillis(),
       });
-      touchAiChatSession(sessionId, nowMillis());
+      await touchAiChatSession(sessionId, nowMillis());
 
       request.log.warn(
         {
@@ -1288,7 +1288,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         },
         "Web AI Chat stream request failed.",
       );
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId: terminalRequestId,
@@ -1324,7 +1324,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return reply.send(Readable.from(frames));
     }
 
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: assistantMessageId,
       session_id: sessionId,
       user_id: userId,
@@ -1339,7 +1339,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       client_message_id: null,
       created_at: nowMillis(),
     });
-    touchAiChatSession(sessionId, nowMillis());
+    await touchAiChatSession(sessionId, nowMillis());
 
     request.log.info(
       {
@@ -1354,7 +1354,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       },
       "Web AI Chat stream request completed.",
     );
-    writeAuditEvent(request, {
+    await writeAuditEvent(request, {
       actor: userId,
       action: "send",
       requestId: terminalRequestId,
@@ -1421,7 +1421,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       queryResult.data.archived === "true" ? "archived"
         : queryResult.data.archived === "all" ? "all"
           : "active";
-    const rows = listAiChatSessionsByUser(userId, limit + 1, cursor, archiveScope);
+    const rows = await listAiChatSessionsByUser(userId, limit + 1, cursor, archiveScope);
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore
@@ -1461,7 +1461,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           ? body.archived ? "archive" : "unarchive"
           : "rename";
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: intendedAction,
         requestId,
@@ -1492,7 +1492,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
 
     if (!bodyResult.success) {
       const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: intendedAction,
         requestId,
@@ -1505,10 +1505,10 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     try {
-      ensureOwnedSession(sessionId, userId);
+      await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: intendedAction,
           requestId,
@@ -1533,12 +1533,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     // so the session reorders to the top exactly once.
     const applyBoth = titleValue !== undefined && archiveAction !== null;
     try {
-      const mutate = () => {
+      const mutate = async () => {
         if (titleValue !== undefined) {
-          renameAiChatSession(sessionId, titleValue, updatedAt);
+          await renameAiChatSession(sessionId, titleValue, updatedAt);
         }
         if (archiveAction !== null) {
-          archiveAiChatSession(
+          await archiveAiChatSession(
             sessionId,
             archiveAction === "archive" ? 1 : 0,
             archiveAction === "archive" ? updatedAt : null,
@@ -1547,17 +1547,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         }
       };
       if (applyBoth) {
-        runInTransaction(() => {
-          mutate();
+        await runInTransaction(async () => {
+          await mutate();
         });
       } else {
-        mutate();
+        await mutate();
       }
     } catch (error) {
       const wrapped = error instanceof AiChatRouteError
         ? error
         : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to update session.", { errorClass: "UPDATE_FAILED" });
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: archiveAction ?? "rename",
         requestId,
@@ -1572,7 +1572,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     // Record an audit event per applied mutation. Archive+rename in one
     // request records both an `archive`/`unarchive` and a `rename` event.
     if (archiveAction !== null) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: archiveAction,
         requestId,
@@ -1583,7 +1583,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       });
     }
     if (titleValue !== undefined) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "rename",
         requestId,
@@ -1595,7 +1595,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     // Re-read the session once to report the authoritative post-mutation state.
-    const updated = getAiChatSessionById(sessionId);
+    const updated = await getAiChatSessionById(sessionId);
     return reply.code(200).send({
       sessionId,
       title: updated?.title ?? null,
@@ -1613,7 +1613,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       // Unauthenticated: record a denied audit event with an anonymous actor,
       // mirroring the send route's 401 convention, then reject. No state changes.
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "delete",
         requestId,
@@ -1631,10 +1631,10 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
     const sessionId = params.sessionId;
     try {
-      ensureOwnedSession(sessionId, userId);
+      await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "delete",
           requestId,
@@ -1648,8 +1648,8 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       throw error;
     }
 
-    deleteAiChatSession(sessionId);
-    writeAuditEvent(request, {
+    await deleteAiChatSession(sessionId);
+    await writeAuditEvent(request, {
       actor: userId,
       action: "delete",
       requestId,
@@ -1672,7 +1672,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       // Unauthenticated: record a denied audit event with an anonymous actor,
       // mirroring the send route's 401 convention, then reject. No state changes.
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "clear",
         requestId,
@@ -1690,10 +1690,10 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
     const sessionId = params.sessionId;
     try {
-      ensureOwnedSession(sessionId, userId);
+      await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "clear",
           requestId,
@@ -1712,15 +1712,15 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       // Remove all messages and touch `updated_at` atomically so the cleared
       // session reorders to the top of the recency-ordered list. The session
       // shell (id, title, model, user_id, created_at) is preserved.
-      runInTransaction(() => {
-        clearAiChatMessages(sessionId);
-        touchAiChatSession(sessionId, updatedAt);
+      await runInTransaction(async () => {
+        await clearAiChatMessages(sessionId);
+        await touchAiChatSession(sessionId, updatedAt);
       });
     } catch (error) {
       const wrapped = error instanceof AiChatRouteError
         ? error
         : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to clear session messages.", { errorClass: "CLEAR_FAILED" });
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "clear",
         requestId,
@@ -1732,7 +1732,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, wrapped, request.log, "ai-chat", requestId);
     }
 
-    writeAuditEvent(request, {
+    await writeAuditEvent(request, {
       actor: userId,
       action: "clear",
       requestId,
@@ -1760,7 +1760,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     try {
-      ensureOwnedSession(params.sessionId, userId);
+      await ensureOwnedSession(params.sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         return sendRouteError(reply, error, request.log, "ai-chat", requestId);
@@ -1783,7 +1783,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       }
       throw error;
     }
-    const rows = listAiChatMessagesBySession(params.sessionId, userId, limit + 1, cursor);
+    const rows = await listAiChatMessagesBySession(params.sessionId, userId, limit + 1, cursor);
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore

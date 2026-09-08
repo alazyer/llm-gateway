@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -16,11 +16,13 @@ import type { Migration } from "./index.js";
 export const migration007AiChatSessionLifecycle: Migration = {
   version: 7,
   name: "ai_chat_session_lifecycle",
-  up(db: DatabaseSync): void {
-    db.exec(`
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0
     `);
-    db.exec(`
+    await raw.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN archived_at INTEGER
     `);
   },

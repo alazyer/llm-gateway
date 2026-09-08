@@ -47,7 +47,7 @@ export function registerWorkspaceContext(
     }
 
     const trimmed = workspaceId.trim();
-    const workspace = options.storage.getWorkspace(trimmed);
+    const workspace = await options.storage.getWorkspace(trimmed);
     if (!workspace) {
       return reply.code(404).send({
         error: {
@@ -67,7 +67,7 @@ export function registerWorkspaceContext(
     }
 
     request.workspace = workspace;
-    request.workspaceModelConfig = options.storage.getModelConfig(trimmed) ?? undefined;
+    request.workspaceModelConfig = (await options.storage.getModelConfig(trimmed)) ?? undefined;
 
     // Augment log context with workspace_id
     request.log = request.log.child({ workspace_id: workspace.id });

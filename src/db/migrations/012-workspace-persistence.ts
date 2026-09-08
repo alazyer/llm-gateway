@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -26,8 +26,10 @@ import type { Migration } from "./index.js";
 export const migration012WorkspacePersistence: Migration = {
   version: 12,
   name: "workspace_persistence",
-  up(db: DatabaseSync): void {
-    db.exec(`
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS workspaces (
         id           TEXT PRIMARY KEY,
         name         TEXT NOT NULL,
@@ -37,19 +39,19 @@ export const migration012WorkspacePersistence: Migration = {
         tags         TEXT NOT NULL,
         created_at   TEXT NOT NULL,
         updated_at   TEXT NOT NULL
-      );
+      )
     `);
 
-    db.exec(`
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_model_configs (
         workspace_id  TEXT PRIMARY KEY,
         allowed_models TEXT NOT NULL,
         aliases        TEXT NOT NULL,
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
-      );
+      )
     `);
 
-    db.exec(`
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_tokens (
         id            TEXT PRIMARY KEY,
         workspace_id  TEXT NOT NULL,
@@ -60,10 +62,10 @@ export const migration012WorkspacePersistence: Migration = {
         created_at    TEXT NOT NULL,
         last_used_at  TEXT,
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
-      );
+      )
     `);
 
-    db.exec(`
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_members (
         workspace_id TEXT NOT NULL,
         user_id      TEXT NOT NULL,
@@ -71,10 +73,10 @@ export const migration012WorkspacePersistence: Migration = {
         added_at     TEXT NOT NULL,
         PRIMARY KEY (workspace_id, user_id),
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
-      );
+      )
     `);
 
-    db.exec(`
+    await raw.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_usage_records (
         id                  INTEGER PRIMARY KEY AUTOINCREMENT,
         workspace_id        TEXT NOT NULL,
@@ -86,28 +88,28 @@ export const migration012WorkspacePersistence: Migration = {
         estimated_cost_usd  REAL NOT NULL,
         timestamp           TEXT NOT NULL,
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
-      );
+      )
     `);
 
     // Indexes backing the hot read paths.
     // Token validation looks up by SHA-256 hash — unique index enforces that
     // no two tokens share a hash and backs the O(log n) lookup.
-    db.exec(`
+    await raw.run(sql`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_tokens_token_hash
-      ON workspace_tokens(token_hash);
+      ON workspace_tokens(token_hash)
     `);
 
     // Explicit index on the composite member key (the PRIMARY KEY already backs
     // these lookups, but the spec asks for an explicit index).
-    db.exec(`
+    await raw.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_members_ws_user
-      ON workspace_members(workspace_id, user_id);
+      ON workspace_members(workspace_id, user_id)
     `);
 
     // Usage aggregations filter by workspace_id over a timestamp range.
-    db.exec(`
+    await raw.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_usage_records_ws_ts
-      ON workspace_usage_records(workspace_id, timestamp);
+      ON workspace_usage_records(workspace_id, timestamp)
     `);
   },
 };

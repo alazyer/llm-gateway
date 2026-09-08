@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -26,18 +26,20 @@ import type { Migration } from "./index.js";
 export const migration011GatewayConfigResilience: Migration = {
   version: 11,
   name: "gateway_config_resilience",
-  up(db: DatabaseSync): void {
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN circuit_breaker_failure_threshold INTEGER NOT NULL DEFAULT 5",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN circuit_breaker_cooldown_ms INTEGER NOT NULL DEFAULT 30000",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN rate_limit_map_max_entries INTEGER NOT NULL DEFAULT 10000",
-    );
-    db.exec(
-      "ALTER TABLE gateway_config ADD COLUMN health_probe_quorum TEXT NOT NULL DEFAULT 'all'",
-    );
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN circuit_breaker_failure_threshold INTEGER NOT NULL DEFAULT 5
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN circuit_breaker_cooldown_ms INTEGER NOT NULL DEFAULT 30000
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN rate_limit_map_max_entries INTEGER NOT NULL DEFAULT 10000
+    `);
+    await raw.run(sql`
+      ALTER TABLE gateway_config ADD COLUMN health_probe_quorum TEXT NOT NULL DEFAULT 'all'
+    `);
   },
 };

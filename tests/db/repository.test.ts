@@ -116,15 +116,15 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
   };
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-repo-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -136,16 +136,16 @@ afterEach(() => {
 
 describe("Model CRUD operations", () => {
   describe("getAllModels", () => {
-    it("returns an empty array when no models exist", () => {
-      const models = getAllModels();
+    it("returns an empty array when no models exist", async () => {
+      const models = await getAllModels();
       expect(models).toEqual([]);
     });
 
-    it("returns all inserted models ordered by name", () => {
-      insertModel(makeModel({ name: "beta" }));
-      insertModel(makeModel({ name: "alpha" }));
+    it("returns all inserted models ordered by name", async () => {
+      await insertModel(makeModel({ name: "beta" }));
+      await insertModel(makeModel({ name: "alpha" }));
 
-      const models = getAllModels();
+      const models = await getAllModels();
       expect(models).toHaveLength(2);
       expect(models[0]!.name).toBe("alpha");
       expect(models[1]!.name).toBe("beta");
@@ -153,13 +153,13 @@ describe("Model CRUD operations", () => {
   });
 
   describe("getModelByName", () => {
-    it("returns null when the model does not exist", () => {
-      expect(getModelByName("nonexistent")).toBeNull();
+    it("returns null when the model does not exist", async () => {
+      expect(await getModelByName("nonexistent")).toBeNull();
     });
 
-    it("returns the matching model row", () => {
-      insertModel(makeModel({ name: "glm-5", upstream_model: "glm-5.1" }));
-      const model = getModelByName("glm-5")!;
+    it("returns the matching model row", async () => {
+      await insertModel(makeModel({ name: "glm-5", upstream_model: "glm-5.1" }));
+      const model = (await getModelByName("glm-5"))!;
       expect(model).not.toBeNull();
       expect(model.name).toBe("glm-5");
       expect(model.upstream_model).toBe("glm-5.1");
@@ -167,18 +167,18 @@ describe("Model CRUD operations", () => {
   });
 
   describe("getActiveModels", () => {
-    it("returns only active models", () => {
-      insertModel(makeModel({ name: "active-model", status: "active" }));
-      insertModel(makeModel({ name: "inactive-model", status: "inactive", status_reason: "Testing" }));
+    it("returns only active models", async () => {
+      await insertModel(makeModel({ name: "active-model", status: "active" }));
+      await insertModel(makeModel({ name: "inactive-model", status: "inactive", status_reason: "Testing" }));
 
-      const models = getActiveModels();
+      const models = await getActiveModels();
       expect(models).toHaveLength(1);
       expect(models[0]!.name).toBe("active-model");
     });
   });
 
   describe("insertModel", () => {
-    it("persists all fields correctly", () => {
+    it("persists all fields correctly", async () => {
       const now = Math.floor(Date.now() / 1000);
       const model = makeModel({
         name: "copilot-gpt-4",
@@ -200,18 +200,18 @@ describe("Model CRUD operations", () => {
         updated_at: now,
       });
 
-      insertModel(model);
+      await insertModel(model);
 
-      const fetched = getModelByName("copilot-gpt-4")!;
+      const fetched = (await getModelByName("copilot-gpt-4"))!;
       expect(fetched.name).toBe("copilot-gpt-4");
       expect(fetched.upstream_model).toBe("gpt-4");
       expect(fetched.source).toBe("copilot-proxy");
       expect(fetched.connection_id).toBe("conn-123");
     });
 
-    it("throws on duplicate model name", () => {
-      insertModel(makeModel({ name: "dup" }));
-      expect(() => insertModel(makeModel({ name: "dup" }))).toThrow();
+    it("throws on duplicate model name", async () => {
+      await insertModel(makeModel({ name: "dup" }));
+      await expect(insertModel(makeModel({ name: "dup" }))).rejects.toThrow();
     });
   });
 });
@@ -222,51 +222,51 @@ describe("Model CRUD operations", () => {
 
 describe("Status transitions", () => {
   describe("updateModelStatus", () => {
-    it("updates status, reason, and timestamps", () => {
-      insertModel(makeModel({ name: "glm-5", status: "active" }));
+    it("updates status, reason, and timestamps", async () => {
+      await insertModel(makeModel({ name: "glm-5", status: "active" }));
 
-      updateModelStatus("glm-5", "inactive", "Upstream maintenance");
+      await updateModelStatus("glm-5", "inactive", "Upstream maintenance");
 
-      const model = getModelByName("glm-5")!;
+      const model = (await getModelByName("glm-5"))!;
       expect(model.status).toBe("inactive");
       expect(model.status_reason).toBe("Upstream maintenance");
       expect(model.status_changed_at).not.toBeNull();
       expect(model.updated_at).not.toBeNull();
     });
 
-    it("throws when the model does not exist", () => {
-      expect(() => updateModelStatus("ghost", "inactive", "No model")).toThrow("model 'ghost' not found");
+    it("throws when the model does not exist", async () => {
+      await expect(updateModelStatus("ghost", "inactive", "No model")).rejects.toThrow("model 'ghost' not found");
     });
 
-    it("can reactivate an inactive model", () => {
-      insertModel(makeModel({ name: "glm-5", status: "active" }));
-      updateModelStatus("glm-5", "inactive", "Down");
-      updateModelStatus("glm-5", "active", "Back up");
+    it("can reactivate an inactive model", async () => {
+      await insertModel(makeModel({ name: "glm-5", status: "active" }));
+      await updateModelStatus("glm-5", "inactive", "Down");
+      await updateModelStatus("glm-5", "active", "Back up");
 
-      const model = getModelByName("glm-5")!;
+      const model = (await getModelByName("glm-5"))!;
       expect(model.status).toBe("active");
       expect(model.status_reason).toBe("Back up");
     });
   });
 
   describe("reactivateOrInsertModel", () => {
-    it("inserts a new model when no matching row exists", () => {
+    it("inserts a new model when no matching row exists", async () => {
       const model = makeModel({
         name: "copilot-new",
         source: "copilot-proxy",
         connection_id: "conn-1",
       });
 
-      reactivateOrInsertModel(model);
+      await reactivateOrInsertModel(model);
 
-      const fetched = getModelByName("copilot-new")!;
+      const fetched = (await getModelByName("copilot-new"))!;
       expect(fetched).not.toBeNull();
       expect(fetched.status).toBe("active");
       expect(fetched.source).toBe("copilot-proxy");
     });
 
-    it("reactivates an existing inactive copilot-proxy model", () => {
-      insertModel(makeModel({
+    it("reactivates an existing inactive copilot-proxy model", async () => {
+      await insertModel(makeModel({
         name: "copilot-gpt-4",
         source: "copilot-proxy",
         status: "inactive",
@@ -274,18 +274,18 @@ describe("Status transitions", () => {
         connection_id: "conn-old",
       }));
 
-      reactivateOrInsertModel(makeModel({
+      await reactivateOrInsertModel(makeModel({
         name: "copilot-gpt-4",
         source: "copilot-proxy",
         connection_id: "conn-new",
         capabilities_json: '{"tools":true}',
       }));
 
-      const fetched = getModelByName("copilot-gpt-4")!;
+      const fetched = (await getModelByName("copilot-gpt-4"))!;
       expect(fetched.status).toBe("active");
       expect(fetched.status_reason).toBe("Copilot proxy reconnected");
       expect(fetched.connection_id).toBe("conn-new");
-      expect(getAllModels()).toHaveLength(1);
+      expect(await getAllModels()).toHaveLength(1);
     });
   });
 });
@@ -296,15 +296,15 @@ describe("Status transitions", () => {
 
 describe("Chain CRUD operations", () => {
   describe("getAllChains", () => {
-    it("returns an empty array when no chains exist", () => {
-      expect(getAllChains()).toEqual([]);
+    it("returns an empty array when no chains exist", async () => {
+      expect(await getAllChains()).toEqual([]);
     });
 
-    it("returns all chains ordered by name", () => {
-      insertChain(makeChain({ name: "fallback" }), []);
-      insertChain(makeChain({ name: "primary" }), []);
+    it("returns all chains ordered by name", async () => {
+      await insertChain(makeChain({ name: "fallback" }), []);
+      await insertChain(makeChain({ name: "primary" }), []);
 
-      const chains = getAllChains();
+      const chains = await getAllChains();
       expect(chains).toHaveLength(2);
       expect(chains[0]!.name).toBe("fallback");
       expect(chains[1]!.name).toBe("primary");
@@ -312,14 +312,14 @@ describe("Chain CRUD operations", () => {
   });
 
   describe("getChainByName", () => {
-    it("returns null when the chain does not exist", () => {
-      expect(getChainByName("nonexistent")).toBeNull();
+    it("returns null when the chain does not exist", async () => {
+      expect(await getChainByName("nonexistent")).toBeNull();
     });
 
-    it("returns the matching chain row", () => {
-      insertChain(makeChain({ name: "primary", timeout_ms: 5000, max_retries: 3 }), []);
+    it("returns the matching chain row", async () => {
+      await insertChain(makeChain({ name: "primary", timeout_ms: 5000, max_retries: 3 }), []);
 
-      const chain = getChainByName("primary")!;
+      const chain = (await getChainByName("primary"))!;
       expect(chain).not.toBeNull();
       expect(chain.name).toBe("primary");
       expect(chain.timeout_ms).toBe(5000);
@@ -327,16 +327,16 @@ describe("Chain CRUD operations", () => {
   });
 
   describe("getChainModels", () => {
-    it("returns chain models ordered by position", () => {
-      insertModel(makeModel({ name: "model-a" }));
-      insertModel(makeModel({ name: "model-b" }));
+    it("returns chain models ordered by position", async () => {
+      await insertModel(makeModel({ name: "model-a" }));
+      await insertModel(makeModel({ name: "model-b" }));
 
-      insertChain(makeChain({ name: "fallback" }), [
+      await insertChain(makeChain({ name: "fallback" }), [
         makeChainModel({ chain_name: "fallback", position: 1, model_name: "model-b" }),
         makeChainModel({ chain_name: "fallback", position: 0, model_name: "model-a" }),
       ]);
 
-      const chainModels = getChainModels("fallback");
+      const chainModels = await getChainModels("fallback");
       expect(chainModels).toHaveLength(2);
       expect(chainModels[0]!.position).toBe(0);
       expect(chainModels[0]!.model_name).toBe("model-a");
@@ -346,18 +346,18 @@ describe("Chain CRUD operations", () => {
   });
 
   describe("getChainsReferencingModel", () => {
-    it("returns chain names that reference the given model", () => {
-      insertModel(makeModel({ name: "shared" }));
-      insertModel(makeModel({ name: "other" }));
-      insertChain(makeChain({ name: "chain-a" }), [
+    it("returns chain names that reference the given model", async () => {
+      await insertModel(makeModel({ name: "shared" }));
+      await insertModel(makeModel({ name: "other" }));
+      await insertChain(makeChain({ name: "chain-a" }), [
         makeChainModel({ chain_name: "chain-a", position: 0, model_name: "shared" }),
       ]);
-      insertChain(makeChain({ name: "chain-b" }), [
+      await insertChain(makeChain({ name: "chain-b" }), [
         makeChainModel({ chain_name: "chain-b", position: 0, model_name: "shared" }),
         makeChainModel({ chain_name: "chain-b", position: 1, model_name: "other" }),
       ]);
 
-      const chains = getChainsReferencingModel("shared");
+      const chains = await getChainsReferencingModel("shared");
       expect(chains).toEqual(["chain-a", "chain-b"]);
     });
   });
@@ -368,59 +368,59 @@ describe("Chain CRUD operations", () => {
 // ---------------------------------------------------------------------------
 
 describe("Chain status recalculation", () => {
-  it("sets status to active when all models are active", () => {
-    insertModel(makeModel({ name: "m1", status: "active" }));
-    insertModel(makeModel({ name: "m2", status: "active" }));
-    insertChain(makeChain({ name: "test-chain", status: "degraded" }), [
+  it("sets status to active when all models are active", async () => {
+    await insertModel(makeModel({ name: "m1", status: "active" }));
+    await insertModel(makeModel({ name: "m2", status: "active" }));
+    await insertChain(makeChain({ name: "test-chain", status: "degraded" }), [
       makeChainModel({ chain_name: "test-chain", position: 0, model_name: "m1" }),
       makeChainModel({ chain_name: "test-chain", position: 1, model_name: "m2" }),
     ]);
 
-    recalculateChainStatus("test-chain");
+    await recalculateChainStatus("test-chain");
 
-    const chain = getChainByName("test-chain")!;
+    const chain = (await getChainByName("test-chain"))!;
     expect(chain.status).toBe("active");
     expect(chain.status_reason).toBe("All models active");
   });
 
-  it("sets status to inactive when all models are inactive", () => {
-    insertModel(makeModel({ name: "m1", status: "inactive", status_reason: "Down" }));
-    insertModel(makeModel({ name: "m2", status: "inactive", status_reason: "Down" }));
-    insertChain(makeChain({ name: "test-chain", status: "active" }), [
+  it("sets status to inactive when all models are inactive", async () => {
+    await insertModel(makeModel({ name: "m1", status: "inactive", status_reason: "Down" }));
+    await insertModel(makeModel({ name: "m2", status: "inactive", status_reason: "Down" }));
+    await insertChain(makeChain({ name: "test-chain", status: "active" }), [
       makeChainModel({ chain_name: "test-chain", position: 0, model_name: "m1" }),
       makeChainModel({ chain_name: "test-chain", position: 1, model_name: "m2" }),
     ]);
 
-    recalculateChainStatus("test-chain");
+    await recalculateChainStatus("test-chain");
 
-    const chain = getChainByName("test-chain")!;
+    const chain = (await getChainByName("test-chain"))!;
     expect(chain.status).toBe("inactive");
     expect(chain.status_reason).toBe("All models inactive");
   });
 
-  it("sets status to degraded when some models are inactive", () => {
-    insertModel(makeModel({ name: "m1", status: "active" }));
-    insertModel(makeModel({ name: "m2", status: "inactive", status_reason: "Maintenance" }));
-    insertModel(makeModel({ name: "m3", status: "active" }));
-    insertChain(makeChain({ name: "test-chain", status: "active" }), [
+  it("sets status to degraded when some models are inactive", async () => {
+    await insertModel(makeModel({ name: "m1", status: "active" }));
+    await insertModel(makeModel({ name: "m2", status: "inactive", status_reason: "Maintenance" }));
+    await insertModel(makeModel({ name: "m3", status: "active" }));
+    await insertChain(makeChain({ name: "test-chain", status: "active" }), [
       makeChainModel({ chain_name: "test-chain", position: 0, model_name: "m1" }),
       makeChainModel({ chain_name: "test-chain", position: 1, model_name: "m2" }),
       makeChainModel({ chain_name: "test-chain", position: 2, model_name: "m3" }),
     ]);
 
-    recalculateChainStatus("test-chain");
+    await recalculateChainStatus("test-chain");
 
-    const chain = getChainByName("test-chain")!;
+    const chain = (await getChainByName("test-chain"))!;
     expect(chain.status).toBe("degraded");
     expect(chain.status_reason).toBe("1 of 3 models inactive: m2");
   });
 
-  it("handles chain with no models as inactive", () => {
-    insertChain(makeChain({ name: "empty-chain" }), []);
+  it("handles chain with no models as inactive", async () => {
+    await insertChain(makeChain({ name: "empty-chain" }), []);
 
-    recalculateChainStatus("empty-chain");
+    await recalculateChainStatus("empty-chain");
 
-    const chain = getChainByName("empty-chain")!;
+    const chain = (await getChainByName("empty-chain"))!;
     expect(chain.status).toBe("inactive");
     expect(chain.status_reason).toBe("No models in chain");
   });

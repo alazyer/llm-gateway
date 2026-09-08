@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -19,7 +19,11 @@ import type { Migration } from "./index.js";
 export const migration008ModelContextWindow: Migration = {
   version: 8,
   name: "model_context_window",
-  up(db: DatabaseSync): void {
-    db.exec("ALTER TABLE models ADD COLUMN max_input_tokens INTEGER");
+  async up(db) {
+    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+
+    await raw.run(sql`
+      ALTER TABLE models ADD COLUMN max_input_tokens INTEGER
+    `);
   },
 };

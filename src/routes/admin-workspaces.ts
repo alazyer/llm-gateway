@@ -60,13 +60,13 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const workspace = storage.createWorkspace(parsed.data);
+    const workspace = await storage.createWorkspace(parsed.data);
     return reply.code(201).send(workspace);
   });
 
   app.get("/admin/workspaces", async (request: FastifyRequest<{ Querystring: { status?: string; limit?: string; offset?: string } }>, reply: FastifyReply) => {
     const { status, limit, offset } = request.query;
-    const workspaces = storage.listWorkspaces({
+    const workspaces = await storage.listWorkspaces({
       status: status as Workspace["status"] | undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
       offset: offset ? parseInt(offset, 10) : undefined,
@@ -75,7 +75,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.get("/admin/workspaces/:id", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -92,7 +92,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const updated = storage.updateWorkspace(request.params.id, parsed.data);
+    const updated = await storage.updateWorkspace(request.params.id, parsed.data);
     if (!updated) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -102,7 +102,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.delete("/admin/workspaces/:id", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const deleted = storage.deleteWorkspace(request.params.id);
+    const deleted = await storage.deleteWorkspace(request.params.id);
     if (!deleted) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -114,18 +114,18 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   // ── Model Configuration ────────────────────────────────────
 
   app.get("/admin/workspaces/:id/models", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
-    const config = storage.getModelConfig(request.params.id);
+    const config = await storage.getModelConfig(request.params.id);
     return reply.send(config ?? { allowedModels: [], aliases: {} });
   });
 
   app.put("/admin/workspaces/:id/models", async (request: FastifyRequest<{ Params: { id: string }; Body: unknown }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -139,23 +139,23 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const config = storage.setModelConfig(request.params.id, parsed.data);
+    const config = await storage.setModelConfig(request.params.id, parsed.data);
     return reply.send(config);
   });
 
   app.get("/admin/workspaces/:id/aliases", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
-    const config = storage.getModelConfig(request.params.id);
+    const config = await storage.getModelConfig(request.params.id);
     return reply.send(config?.aliases ?? {});
   });
 
   app.put("/admin/workspaces/:id/aliases", async (request: FastifyRequest<{ Params: { id: string }; Body: unknown }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -170,8 +170,8 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const existing = storage.getModelConfig(request.params.id) ?? { allowedModels: [], aliases: {} };
-    const config = storage.setModelConfig(request.params.id, {
+    const existing = await storage.getModelConfig(request.params.id) ?? { allowedModels: [], aliases: {} };
+    const config = await storage.setModelConfig(request.params.id, {
       ...existing,
       aliases: parsed.data,
     });
@@ -181,7 +181,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   // ── Auth Management ────────────────────────────────────────
 
   app.post("/admin/workspaces/:id/tokens", async (request: FastifyRequest<{ Params: { id: string }; Body: unknown }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -195,7 +195,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const result = storage.createToken({
+    const result = await storage.createToken({
       workspaceId: request.params.id,
       name: parsed.data.name,
       scopes: parsed.data.scopes,
@@ -213,14 +213,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.get("/admin/workspaces/:id/tokens", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
 
-    const tokens = storage.listTokens(request.params.id);
+    const tokens = await storage.listTokens(request.params.id);
     // Strip hashes from the response
     const safe = tokens.map((t) => ({
       id: t.id,
@@ -234,14 +234,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.delete("/admin/workspaces/:id/tokens/:tokenId", async (request: FastifyRequest<{ Params: { id: string; tokenId: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
 
-    const revoked = storage.revokeToken(request.params.id, request.params.tokenId);
+    const revoked = await storage.revokeToken(request.params.id, request.params.tokenId);
     if (!revoked) {
       return reply.code(404).send({
         error: `Token \`${request.params.tokenId}\` not found in this workspace.`,
@@ -253,19 +253,19 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   // ── RBAC ───────────────────────────────────────────────────
 
   app.get("/admin/workspaces/:id/members", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
 
-    const members = storage.listMembers(request.params.id);
+    const members = await storage.listMembers(request.params.id);
     return reply.send({ data: members });
   });
 
   app.put("/admin/workspaces/:id/members/:userId", async (request: FastifyRequest<{ Params: { id: string; userId: string }; Body: unknown }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -279,7 +279,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const updated = storage.updateMemberRole(request.params.id, request.params.userId, parsed.data.role);
+    const updated = await storage.updateMemberRole(request.params.id, request.params.userId, parsed.data.role);
     if (!updated) {
       return reply.code(404).send({
         error: `Member \`${request.params.userId}\` not found in this workspace.`,
@@ -289,14 +289,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.delete("/admin/workspaces/:id/members/:userId", async (request: FastifyRequest<{ Params: { id: string; userId: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
 
-    const removed = storage.removeMember(request.params.id, request.params.userId);
+    const removed = await storage.removeMember(request.params.id, request.params.userId);
     if (!removed) {
       return reply.code(404).send({
         error: `Member \`${request.params.userId}\` not found in this workspace.`,
@@ -308,7 +308,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   // ── Usage Reporting ────────────────────────────────────────
 
   app.get("/admin/workspaces/:id/usage", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { periodStart?: string; periodEnd?: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -316,12 +316,12 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     }
 
     const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
-    const summary = storage.getUsageSummary(request.params.id, periodStart, periodEnd);
+    const summary = await storage.getUsageSummary(request.params.id, periodStart, periodEnd);
     return reply.send(summary);
   });
 
   app.get("/admin/workspaces/:id/usage/daily", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { periodStart?: string; periodEnd?: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -329,12 +329,12 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     }
 
     const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
-    const daily = storage.getDailyUsage(request.params.id, periodStart, periodEnd);
+    const daily = await storage.getDailyUsage(request.params.id, periodStart, periodEnd);
     return reply.send({ data: daily });
   });
 
   app.get("/admin/workspaces/:id/usage/models", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { periodStart?: string; periodEnd?: string } }>, reply: FastifyReply) => {
-    const workspace = storage.getWorkspace(request.params.id);
+    const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
@@ -342,7 +342,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     }
 
     const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
-    const byModel = storage.getUsageByModel(request.params.id, periodStart, periodEnd);
+    const byModel = await storage.getUsageByModel(request.params.id, periodStart, periodEnd);
     return reply.send({ data: byModel });
   });
 };

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -79,18 +80,18 @@ function createAbortError(message: string): Error {
   return error;
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   // The per-model circuit breaker is a module-level singleton; reset it so a
   // failure-accumulating test does not leak an open breaker into the next test.
   resetCircuitBreakers();
   tempDir = join(tmpdir(), `llm-gateway-ai-chat-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -467,22 +468,23 @@ describe("Web AI Chat routes", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json() as { sessionId: string; requestId: string };
 
-      const row = getDatabase().prepare(
-        `SELECT actor, action, request_id, session_id, outcome, timestamp, retry_count, error_class, prompt_redacted, response_redacted
-         FROM ai_chat_audit_events
-         WHERE request_id = ? AND session_id = ?`,
-      ).get(body.requestId, body.sessionId) as {
-        actor: string;
-        action: string;
-        request_id: string;
-        session_id: string;
-        outcome: string;
-        timestamp: number;
-        retry_count: number;
-        error_class: string | null;
-        prompt_redacted: number;
-        response_redacted: number;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{
+          actor: string;
+          action: string;
+          request_id: string;
+          session_id: string;
+          outcome: string;
+          timestamp: number;
+          retry_count: number;
+          error_class: string | null;
+          prompt_redacted: number;
+          response_redacted: number;
+        }>;
       };
+      const row = await raw.get(sql`SELECT actor, action, request_id, session_id, outcome, timestamp, retry_count, error_class, prompt_redacted, response_redacted
+         FROM ai_chat_audit_events
+         WHERE request_id = ${body.requestId} AND session_id = ${body.sessionId}`);
 
       expect(row.actor).toBe("user-audit");
       expect(row.action).toBe("send");
@@ -521,20 +523,21 @@ describe("Web AI Chat routes", () => {
 
       expect(response.statusCode).toBe(503);
       const body = response.json() as { error: { requestId: string } };
-      const row = getDatabase().prepare(
-        `SELECT actor, action, request_id, outcome, retry_count, error_class, prompt_redacted, response_redacted
-         FROM ai_chat_audit_events
-         WHERE request_id = ?`,
-      ).get(body.error.requestId) as {
-        actor: string;
-        action: string;
-        request_id: string;
-        outcome: string;
-        retry_count: number;
-        error_class: string | null;
-        prompt_redacted: number;
-        response_redacted: number;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{
+          actor: string;
+          action: string;
+          request_id: string;
+          outcome: string;
+          retry_count: number;
+          error_class: string | null;
+          prompt_redacted: number;
+          response_redacted: number;
+        }>;
       };
+      const row = await raw.get(sql`SELECT actor, action, request_id, outcome, retry_count, error_class, prompt_redacted, response_redacted
+         FROM ai_chat_audit_events
+         WHERE request_id = ${body.error.requestId}`);
 
       expect(row.actor).toBe("user-audit-fail");
       expect(row.action).toBe("send");
@@ -729,9 +732,10 @@ describe("Web AI Chat routes", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json() as { sessionId: string; requestId: string };
 
-      const row = getDatabase().prepare(
-        `SELECT * FROM ai_chat_audit_events WHERE request_id = ? AND session_id = ?`,
-      ).get(body.requestId, body.sessionId) as Record<string, unknown>;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<Record<string, unknown>>;
+      };
+      const row = await raw.get(sql`SELECT * FROM ai_chat_audit_events WHERE request_id = ${body.requestId} AND session_id = ${body.sessionId}`);
 
       const serialized = JSON.stringify(row);
       expect(serialized).not.toContain("top-secret-prompt-content");
@@ -774,9 +778,10 @@ describe("Web AI Chat routes", () => {
       });
       expect(response.statusCode).toBe(200);
 
-      const row = getDatabase().prepare(
-        `SELECT prompt_redacted, response_redacted FROM ai_chat_audit_events ORDER BY timestamp DESC LIMIT 1`,
-      ).get() as { prompt_redacted: number; response_redacted: number };
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ prompt_redacted: number; response_redacted: number }>;
+      };
+      const row = await raw.get(sql`SELECT prompt_redacted, response_redacted FROM ai_chat_audit_events ORDER BY timestamp DESC LIMIT 1`);
       expect(row.prompt_redacted).toBe(1);
       expect(row.response_redacted).toBe(1);
     } finally {
@@ -939,9 +944,10 @@ describe("Web AI Chat routes", () => {
         requestId: string;
       };
 
-      const row = getDatabase().prepare(
-        `SELECT outcome, retry_count, error_class FROM ai_chat_audit_events WHERE request_id = ?`,
-      ).get(startedData.requestId) as { outcome: string; retry_count: number; error_class: string };
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ outcome: string; retry_count: number; error_class: string }>;
+      };
+      const row = await raw.get(sql`SELECT outcome, retry_count, error_class FROM ai_chat_audit_events WHERE request_id = ${startedData.requestId}`);
 
       expect(row.outcome).toBe("failed");
       expect(row.error_class).toBe("UPSTREAM_UNAVAILABLE");
@@ -1241,9 +1247,10 @@ describe("Web AI Chat session titles", () => {
       expect(list.data[0]!.title).toBe("My Custom Title");
 
       // A rename audit event was recorded.
-      const row = getDatabase().prepare(
-        `SELECT action, outcome FROM ai_chat_audit_events WHERE session_id = ? AND action = 'rename'`,
-      ).get(sessionId) as { action: string; outcome: string } | undefined;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ action: string; outcome: string } | undefined>;
+      };
+      const row = await raw.get(sql`SELECT action, outcome FROM ai_chat_audit_events WHERE session_id = ${sessionId} AND action = 'rename'`);
       expect(row?.action).toBe("rename");
       expect(row?.outcome).toBe("completed");
     } finally {
