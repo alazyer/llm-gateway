@@ -18,40 +18,40 @@
 - [x] 3.1 Add a NEW async migration runner as standalone additive code (does not touch the existing sync `Migration`/`runMigrations`/`getCurrentVersion`): define `MigrationAsync` with `up: (db: DrizzleDb) => Promise<void>`, async `runMigrationsAsync`, async `getCurrentVersionAsync` (dialect-conditional `sqlite_master` ↔ `information_schema`); verify `pnpm typecheck`
 - [x] 3.2 Create `src/db/migrations/013-postgres-baseline.ts` as a `MigrationAsync` (no-op on SQLite; full-schema `CREATE TABLE IF NOT EXISTS` on Postgres); register in a new `allAsync` registry (the existing sync `allMigrations` is untouched); verify `pnpm typecheck`
 
-## 4. Convert ai-chat-audit repository
+## 4. Foundation: atomic connection + migration swap to Drizzle client
 
-- [ ] 4.1 Rewrite `insertAiChatAuditEvent` in `src/db/ai-chat-audit-repository.ts` as async Drizzle insert; make `writeAuditEvent()` in `src/routes/ai-chat.ts` async and `await` at call sites; verify `pnpm test:unit` and `pnpm typecheck`
+This phase is one atomic swap and is the **foundation** for all repository conversions. Drizzle's SQLite adapter wraps `better-sqlite3`, not `node:sqlite`, so no repository can convert until a Drizzle connection exists and is opened in boot + tests. The sync migration runner has ~21 test callers and a test-constructed `Migration`, so the signature change, body rewrites, and all callers MUST move together to keep the suite green:
 
-## 5. Convert ai-chat repository
+- [ ] 4.1 Convert migrations 001–012 to the `MigrationAsync` type: rewrite each `up(db)` body from `db.exec("...")`/`db.prepare(...).run()` to `db.run(sql\`...\`)` (SQLite) / `db.execute(sql\`...\`)` (Postgres); merge the additive `MigrationAsync`/`runMigrationsAsync`/`getCurrentVersionAsync` from Phase 3 back into the canonical `Migration`/`runMigrations`/`getCurrentVersion` exports (remove the temporary parallel names); merge `allAsyncMigrations` into `allMigrations`; verify `pnpm typecheck`
+- [ ] 4.2 Update every `runMigrations` caller to `await runMigrations(...)`: `src/server.ts` boot, `tests/db/migrations.test.ts` (async `Migration` `up`, replace `db.prepare(...)` direct queries with Drizzle `db.all(sql\`...\`)`), and the ~20 other test `beforeEach` blocks (which now call `await openDatabase(...)` + `await runMigrations(...)`); verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 4.3 Switch `src/db/index.ts` to re-export `openDatabase`/`getDatabase`/`closeDatabase` from `src/db/client.ts` (the Drizzle-backed client becomes the canonical connection); `closeDatabase` is now async; verify `pnpm typecheck`
+- [ ] 4.4 Update `src/server.ts` boot: `await runMigrations(...)`, `await closeDatabase()` in SIGINT/SIGTERM handlers; verify `pnpm test:unit` and `pnpm typecheck`
 
-- [ ] 5.1 Rewrite all functions in `src/db/ai-chat-repository.ts` as async Drizzle; remove the sync `runInTransaction` (moved to `src/db/transactions.ts`); verify `pnpm typecheck`
-- [ ] 5.2 Update `src/routes/ai-chat.ts`: make `ensureOwnedSession()` async, add `await` at ~15 call sites, switch the two `runInTransaction` callers to `await runInTransaction(async () => {...})`; verify `pnpm test:unit` and `pnpm typecheck`
-- [ ] 5.3 Update `src/workspace/storage.ts` `runInTransaction` import source; replace any raw `getDatabase().prepare(...)` in ai-chat tests with Drizzle queries; verify `pnpm test:unit`
+## 5. Convert ai-chat-audit repository
 
-## 6. Convert main repository (the big one)
+- [ ] 5.1 Rewrite `insertAiChatAuditEvent` in `src/db/ai-chat-audit-repository.ts` as async Drizzle insert (against the Drizzle client from Phase 4); make `writeAuditEvent()` in `src/routes/ai-chat.ts` async and `await` at call sites; update `tests/db/ai-chat-audit-repository.test.ts` (await; replace raw `getDatabase().prepare(...)` reads with Drizzle `db.all(sql\`...\`)`); verify `pnpm test:unit` and `pnpm typecheck`
 
-- [ ] 6.1 Rewrite all functions in `src/db/repository.ts` as async Drizzle; verify `pnpm typecheck`
-- [ ] 6.2 Replace hand-written row interfaces in `src/db/types.ts` with Drizzle inferred types (`typeof schema.X.$inferSelect`); verify `pnpm typecheck`
-- [ ] 6.3 Make `runtime-config.ts` functions async; drop `fromSqlBool`; switch to camelCase property access; verify `pnpm typecheck`
-- [ ] 6.4 Update `src/routes/admin.ts`: async `refresh()` closure, `await` at call sites, drop `boolToInt`, camelCase property access; verify `pnpm typecheck`
-- [ ] 6.5 Make `copilot-proxy/registry.ts` persistence methods async; `await` in callers; verify `pnpm typecheck`
-- [ ] 6.6 Make `src/db/seed.ts` async with `db.transaction`; drop `boolToInt`; verify `pnpm typecheck`
-- [ ] 6.7 Update `src/server.ts` to `await runMigrations`; update ai-chat / admin / model-chain / copilot-proxy / robustness test files (await, boolean true/false, camelCase); verify `pnpm test:unit` and `pnpm typecheck`
+## 6. Convert ai-chat repository
 
-## 7. Convert DbWorkspaceStorage and interface
+- [ ] 6.1 Rewrite all functions in `src/db/ai-chat-repository.ts` as async Drizzle; remove the sync `runInTransaction` (moved to `src/db/transactions.ts`); verify `pnpm typecheck`
+- [ ] 6.2 Update `src/routes/ai-chat.ts`: make `ensureOwnedSession()` async, add `await` at ~15 call sites, switch the two `runInTransaction` callers to `await runInTransaction(async () => {...})`; verify `pnpm test:unit` and `pnpm typecheck`
+- [ ] 6.3 Update `src/workspace/storage.ts` `runInTransaction` import source; replace any raw `getDatabase().prepare(...)` in ai-chat tests with Drizzle queries; verify `pnpm test:unit`
 
-- [ ] 7.1 Make the `WorkspaceStorage` interface methods return `Promise`s; make `InMemoryWorkspaceStorage` async; verify `pnpm typecheck`
-- [ ] 7.2 Reimplement `DbWorkspaceStorage` with Drizzle (omit `LIMIT` for unbounded, `substr` via `sql\`...\``, `.onConflictDoUpdate`, `.returning()` for deletes); verify `pnpm typecheck`
-- [ ] 7.3 Add `await` in `src/workspace/auth.ts`, `context.ts`, `rbac.ts`, `usage.ts` and `src/routes/admin-workspaces.ts`; update workspace tests; verify `pnpm test:unit` and `pnpm typecheck`
+## 7. Convert main repository (the big one)
 
-## 8. Atomic migration + boot swap to Drizzle client
+- [ ] 7.1 Rewrite all functions in `src/db/repository.ts` as async Drizzle; verify `pnpm typecheck`
+- [ ] 7.2 Replace hand-written row interfaces in `src/db/types.ts` with Drizzle inferred types (`typeof schema.X.$inferSelect`); verify `pnpm typecheck`
+- [ ] 7.3 Make `runtime-config.ts` functions async; drop `fromSqlBool`; switch to camelCase property access; verify `pnpm typecheck`
+- [ ] 7.4 Update `src/routes/admin.ts`: async `refresh()` closure, `await` at call sites, drop `boolToInt`, camelCase property access; verify `pnpm typecheck`
+- [ ] 7.5 Make `copilot-proxy/registry.ts` persistence methods async; `await` in callers; verify `pnpm typecheck`
+- [ ] 7.6 Make `src/db/seed.ts` async with `db.transaction`; drop `boolToInt`; verify `pnpm typecheck`
+- [ ] 7.7 Update ai-chat / admin / model-chain / copilot-proxy / robustness test files (await, boolean true/false, camelCase); verify `pnpm test:unit` and `pnpm typecheck`
 
-This phase is one atomic swap (the sync migration runner has ~21 test callers and a test-constructed `Migration`, so the signature change, body rewrites, and all callers MUST move together to keep the suite green):
+## 8. Convert DbWorkspaceStorage and interface
 
-- [ ] 8.1 Convert migrations 001–012 to the `MigrationAsync` type: rewrite each `up(db)` body from `db.exec("...")`/`db.prepare(...).run()` to `db.run(sql\`...\`)` (SQLite) / `db.execute(sql\`...\`)` (Postgres); merge the additive `MigrationAsync`/`runMigrationsAsync`/`getCurrentVersionAsync` from Phase 3 back into the canonical `Migration`/`runMigrations`/`getCurrentVersion` exports (remove the temporary parallel names); verify `pnpm typecheck`
-- [ ] 8.2 Update every `runMigrations` caller to `await runMigrations(...)`: `src/server.ts` boot, `tests/db/migrations.test.ts` (async `Migration` `up`, replace `db.prepare(...)` direct queries with Drizzle `db.all(sql\`...\`)`), and the ~20 other test `beforeEach` blocks; verify `pnpm test:unit` and `pnpm typecheck`
-- [ ] 8.3 Switch `src/server.ts` to import `openDatabase`/`closeDatabase`/`runMigrations` from `src/db/client.ts`/`src/db/transactions.ts`/`src/db/migrations/index.ts`; `await closeDatabase()` in SIGINT/SIGTERM handlers; verify `pnpm test:unit` and `pnpm typecheck`
-- [ ] 8.4 Reduce `src/db/index.ts` to a re-export of `src/db/client.ts` (or delete if unused); verify `pnpm typecheck`
+- [ ] 8.1 Make the `WorkspaceStorage` interface methods return `Promise`s; make `InMemoryWorkspaceStorage` async; verify `pnpm typecheck`
+- [ ] 8.2 Reimplement `DbWorkspaceStorage` with Drizzle (omit `LIMIT` for unbounded, `substr` via `sql\`...\``, `.onConflictDoUpdate`, `.returning()` for deletes); verify `pnpm typecheck`
+- [ ] 8.3 Add `await` in `src/workspace/auth.ts`, `context.ts`, `rbac.ts`, `usage.ts` and `src/routes/admin-workspaces.ts`; update workspace tests; verify `pnpm test:unit` and `pnpm typecheck`
 
 ## 9. PostgreSQL config and CI
 
