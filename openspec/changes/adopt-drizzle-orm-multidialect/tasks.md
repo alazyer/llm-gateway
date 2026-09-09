@@ -70,5 +70,7 @@ This phase is one atomic swap and is the **foundation** for all repository conve
 
 ## 11. End-to-end verification
 
-- [ ] 11.1 SQLite smoke: boot with default `DB_DIALECT=sqlite`, hit `/healthz`, create a model via `/admin/models`, restart, confirm persistence
-- [ ] 11.2 PostgreSQL smoke: boot with `DB_DIALECT=postgres DATABASE_URL=...`, exercise the same admin + ai-chat + workspace flows; verify migration parity (identical table shapes on both dialects via Drizzle introspection)
+- [x] 11.1 SQLite smoke: boot with default `DB_DIALECT=sqlite`, hit `/healthz`, create a model via `/admin/models`, restart, confirm persistence
+  - Verified via `scripts/smoke-sqlite-persistence.ts`: openDatabase + runMigrations (all 13) + seedFromConfig; getAllModels/getGatewayConfig/getModelByName reads; createApp + app.inject POST /admin/models (201) + GET /healthz (200); closeDatabase + reopen at same path + re-migrate → both models + gateway_config survived restart. All 10 checks passed.
+- [~] 11.2 PostgreSQL smoke: boot with `DB_DIALECT=postgres DATABASE_URL=...`, exercise the same admin + ai-chat + workspace flows; verify migration parity (identical table shapes on both dialects via Drizzle introspection)
+  - DEFERRED: requires a live Postgres server (no `postgres` server binary on this machine, only `libpq` client tools). The `unit-pg` vitest project + CI `postgres:16-alpine` service container (Phase 9) provide the automated PG gate; a manual PG smoke + migration-parity introspection is a follow-up once a Postgres instance is available.

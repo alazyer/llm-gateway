@@ -22,13 +22,23 @@
 
 ## Configuration
 
-The gateway uses the SQLite database as the runtime source of truth for models, chains, and gateway settings. `GATEWAY_CONFIG_PATH` is accepted for YAML seeding and local tooling, but it is ignored by runtime startup.
+The gateway uses a SQL database as the runtime source of truth for models, chains, and gateway settings. `GATEWAY_CONFIG_PATH` is accepted for YAML seeding and local tooling, but it is ignored by runtime startup.
+
+Two dialects are supported, selected by `DB_DIALECT`:
+
+- **`sqlite`** (default) — file-based, single-process, zero-config. The database file lives at `GATEWAY_DB_PATH` (default `./data/gateway.db`).
+- **`postgres`** — external managed PostgreSQL via a connection pool. Set `DATABASE_URL` to a connection string (required when `DB_DIALECT=postgres`).
+
+Both dialects share one async data-access layer (Drizzle ORM); there is no SQLite-specific runtime code path. Existing SQLite deployments are unaffected by upgrading — the default `DB_DIALECT=sqlite` produces the same on-disk database. A Postgres deployment is opt-in and starts fresh (provision via the admin APIs).
 
 Copy `.env.example` to `.env`, copy `gateway.config.example.yaml` to `gateway.config.yaml`, then set:
 
 - `HOST` - bind host, defaults to `0.0.0.0`
 - `PORT` - bind port, defaults to `3000`
 - `LOG_LEVEL` - Fastify/Pino log level, one of `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`
+- `DB_DIALECT` - persistence dialect, `sqlite` (default) or `postgres`
+- `GATEWAY_DB_PATH` - SQLite database file path (only consulted when `DB_DIALECT=sqlite`); default `./data/gateway.db`
+- `DATABASE_URL` - PostgreSQL connection string (required when `DB_DIALECT=postgres`); ignored otherwise
 - `GATEWAY_CONFIG_PATH` - optional YAML catalog path for seeding/tooling only; runtime startup ignores it
 - provider secret env vars referenced by `api_key_env` in the YAML file
 
