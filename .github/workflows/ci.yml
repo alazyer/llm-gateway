@@ -53,3 +53,63 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+  unit-pg:
+    # Runs the unit suite against a real PostgreSQL instance to prove the
+    # multi-dialect data layer (Drizzle + pg) is dialect-correct, not just
+    # SQLite-correct. Mirrors the primary `ci` job's toolchain. NOT in the
+    # default `pnpm test` gate — opt-in via this dedicated job.
+    name: Unit tests (PostgreSQL)
+    runs-on: ubuntu-latest
+
+    # A Postgres service container backs the `unit-pg` vitest project. The
+    # `pg` health check gates the job until the DB accepts connections.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0 # matches packageManager in package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Reset Postgres schema
+        # The unit tests assume a clean DB (migrations use CREATE TABLE IF NOT
+        # EXISTS, and tests don't all tear down every row). Drop & recreate the
+        # public schema so the run starts from zero.
+        env:
+          PGPASSWORD: gateway
+        run: |
+          psql -h localhost -U gateway -d gateway_test -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests (PostgreSQL)
+        env:
+          TEST_DATABASE_URL: postgres://gateway:gateway@localhost:5432/gateway_test
+        run: pnpm test:unit:pg

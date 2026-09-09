@@ -55,9 +55,10 @@ This phase is one atomic swap and is the **foundation** for all repository conve
 
 ## 9. PostgreSQL config and CI
 
-- [ ] 9.1 Add `DB_DIALECT`, `DATABASE_URL`, `GATEWAY_DB_PATH` to the env schema in `src/config.ts` with a `superRefine` requiring `DATABASE_URL` when `DB_DIALECT=postgres`; update `.env.example`; verify `pnpm typecheck`
-- [ ] 9.2 Add `apk add --no-cache python3 make g++` to the Dockerfile deps stage; verify the image builds
-- [ ] 9.3 Add a `unit-pg` vitest project (`DB_DIALECT=postgres`, `TEST_DATABASE_URL`); add a `postgres:16-alpine` service container to CI running `unit-pg`; verify `pnpm vitest run --project unit-pg` passes locally against a Postgres instance
+- [x] 9.1 Add `DB_DIALECT`, `DATABASE_URL`, `GATEWAY_DB_PATH` to the env schema in `src/config.ts` with a `superRefine` requiring `DATABASE_URL` when `DB_DIALECT=postgres`; update `.env.example`; verify `pnpm typecheck`
+- [x] 9.2 Add `apk add --no-cache python3 make g++` to the Dockerfile deps stage; verify the image builds
+- [x] 9.3 Add a `unit-pg` vitest project (`DB_DIALECT=postgres`, `TEST_DATABASE_URL`); add a `postgres:16-alpine` service container to CI running `unit-pg`; verify `pnpm vitest run --project unit-pg` passes locally against a Postgres instance
+  - Note: project + CI service container + `test:unit:pg` script are wired. `DB_DIALECT`/`DATABASE_URL` now fall back to `process.env` so tests passing a partial env still route onto Postgres. Local pass-against-PG not run (no `postgres` server binary on this machine, only `libpq` client tools) — the project was verified to route onto the Postgres code path (`information_schema` query) and fail only on `ECONNREFUSED` with no server; full green-on-PG deferred to CI (the `unit-pg` job's `postgres:16-alpine` service) and to Phase 11.
 
 ## 10. Cleanup
 

@@ -18,11 +18,18 @@ export type Dialect = "sqlite" | "postgres";
 /**
  * Resolve the persistence dialect from the environment.
  *
- * Reads `DB_DIALECT` (default `"sqlite"`). Throws on any unsupported value so
- * startup fails loudly before a database connection is opened.
+ * Reads `DB_DIALECT` (default `"sqlite"`), falling back to `process.env.DB_DIALECT`
+ * when the passed `env` does not set it. This lets tests pass a partial env
+ * (e.g. `{ GATEWAY_DB_PATH: ... }`) while the deployment-level `DB_DIALECT`
+ * still flows through from the process environment — so a `unit-pg` test project
+ * that sets `DB_DIALECT=postgres` at the process level drives every test onto
+ * PostgreSQL without each test having to repeat the dialect.
+ *
+ * Throws on any unsupported value so startup fails loudly before a database
+ * connection is opened.
  */
 export function getDialect(env: NodeJS.ProcessEnv = process.env): Dialect {
-  const value = env.DB_DIALECT ?? "sqlite";
+  const value = env.DB_DIALECT ?? process.env.DB_DIALECT ?? "sqlite";
   if (value !== "sqlite" && value !== "postgres") {
     throw new Error(
       `Unsupported DB_DIALECT: ${value}. Supported values: "sqlite", "postgres".`,

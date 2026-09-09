@@ -8,6 +8,7 @@
   "scripts": {
     "test": "vitest run --project unit --project e2e",
     "test:unit": "vitest run --project unit",
+    "test:unit:pg": "vitest run --project unit-pg",
     "test:e2e": "vitest run --project e2e",
     "test:e2e:live": "vitest run --project live",
     "test:all": "pnpm test && pnpm -r --if-present test",

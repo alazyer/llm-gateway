@@ -88,7 +88,11 @@ function openSqlite(env: NodeJS.ProcessEnv): DrizzleDb {
 }
 
 function openPostgres(env: NodeJS.ProcessEnv): DrizzleDb {
-  if (!env.DATABASE_URL) {
+  // `DATABASE_URL` is deployment-level; fall back to the process environment so
+  // tests passing a partial env (with only `DB_DIALECT=postgres` at the process
+  // level) still resolve the connection string without repeating it per call.
+  const connectionString = env.DATABASE_URL ?? process.env.DATABASE_URL ?? process.env.TEST_DATABASE_URL;
+  if (!connectionString) {
     throw new Error("DATABASE_URL is required when DB_DIALECT=postgres.");
   }
 
@@ -97,7 +101,7 @@ function openPostgres(env: NodeJS.ProcessEnv): DrizzleDb {
     return dbInstance;
   }
 
-  pgPool = new Pool({ connectionString: env.DATABASE_URL });
+  pgPool = new Pool({ connectionString });
   dbInstance = drizzlePg(pgPool, { schema });
   return dbInstance;
 }

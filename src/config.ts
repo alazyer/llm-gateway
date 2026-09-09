@@ -9,14 +9,38 @@ import type { ChainModelEntry, ModelChainConfig } from "./contracts.js";
 
 loadDotenv();
 
-const envSchema = z.object({
-  HOST: z.string().trim().min(1).default("0.0.0.0"),
-  PORT: z.coerce.number().int().positive().default(3000),
-  LOG_LEVEL: z
-    .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
-    .default("info"),
-  GATEWAY_CONFIG_PATH: z.string().trim().min(1).optional(),
-});
+const envSchema = z
+  .object({
+    HOST: z.string().trim().min(1).default("0.0.0.0"),
+    PORT: z.coerce.number().int().positive().default(3000),
+    LOG_LEVEL: z
+      .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
+      .default("info"),
+    GATEWAY_CONFIG_PATH: z.string().trim().min(1).optional(),
+    /**
+     * Persistence dialect. `sqlite` (default) uses a local file via
+     * `GATEWAY_DB_PATH`; `postgres` connects to an external database via
+     * `DATABASE_URL`. See `src/db/dialect.ts`.
+     */
+    DB_DIALECT: z.enum(["sqlite", "postgres"]).default("sqlite"),
+    /** SQLite database file path. Only consulted when `DB_DIALECT=sqlite`. */
+    GATEWAY_DB_PATH: z.string().trim().min(1).default("./data/gateway.db"),
+    /**
+     * PostgreSQL connection string. Required when `DB_DIALECT=postgres`;
+     * ignored otherwise. Enforced by the `superRefine` below.
+     */
+    DATABASE_URL: z.string().trim().min(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.DB_DIALECT === "postgres" && !value.DATABASE_URL) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "DATABASE_URL is required when DB_DIALECT=postgres. Set it to a PostgreSQL connection string (e.g. postgres://user:pass@host:5432/dbname).",
+        path: ["DATABASE_URL"],
+      });
+    }
+  });
 
 const yamlModelSchema = z
   .object({
