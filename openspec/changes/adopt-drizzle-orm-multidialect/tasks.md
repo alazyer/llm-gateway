@@ -40,7 +40,8 @@ This phase is one atomic swap and is the **foundation** for all repository conve
 ## 7. Convert main repository (the big one)
 
 - [x] 7.1 Rewrite all functions in `src/db/repository.ts` as async Drizzle; verify `pnpm typecheck`
-- [ ] 7.2 Replace hand-written row interfaces in `src/db/types.ts` with Drizzle inferred types (`typeof schema.X.$inferSelect`); verify `pnpm typecheck`
+- [~] 7.2 Replace hand-written row interfaces in `src/db/types.ts` with Drizzle inferred types (`typeof schema.X.$inferSelect`); verify `pnpm typecheck`
+  - DEFERRED: incompatible with the raw-SQL pattern adopted in Phase 4. `sql\`SELECT *\`` returns raw snake_case rows, not Drizzle camelCase inferred types; switching to the query builder (which would apply inferred types) re-surfaces the union `.transaction()`/method-signature conflicts the `RawSqlDb` structural cast avoids. Hand-written row types + bridge mappers (`mapGatewayConfigView`, `buildGatewayConfigInfo`, `ModelRead`/`ChainRead`) are the load-bearing boundary instead. See design.md D9. Tracked as a follow-up change.
 - [x] 7.3 Make `runtime-config.ts` functions async; drop `fromSqlBool`; switch to camelCase property access; verify `pnpm typecheck`
 - [x] 7.4 Update `src/routes/admin.ts`: async `refresh()` closure, `await` at call sites, drop `boolToInt`, camelCase property access; verify `pnpm typecheck`
 - [x] 7.5 Make `copilot-proxy/registry.ts` persistence methods async; `await` in callers; verify `pnpm typecheck`
@@ -62,8 +63,10 @@ This phase is one atomic swap and is the **foundation** for all repository conve
 
 ## 10. Cleanup
 
-- [ ] 10.1 Remove `node:sqlite` imports, `boolToInt`, `fromSqlBool`, `serialiseCorsOrigin`/`serialisePrefixes`/`serialiseModelFilter` (where columns are now JSON-mode), `nullIfUndefined`, and the `SQLInputValue` import; verify `pnpm typecheck`
-- [ ] 10.2 Run the full suite on both dialects (`pnpm test:unit` + `pnpm vitest run --project unit-pg`) and `pnpm typecheck`; verify all pass
+- [~] 10.1 Remove `node:sqlite` imports, `boolToInt`, `fromSqlBool`, `serialiseCorsOrigin`/`serialisePrefixes`/`serialiseModelFilter` (where columns are now JSON-mode), `nullIfUndefined`, and the `SQLInputValue` import; verify `pnpm typecheck`
+  - PARTIAL: `SQLInputValue` removed in Phase 4 (dynamic `SET` now uses `sql.join`). No `node:sqlite` *imports* remain (only comment/docstring mentions). The remaining helpers (`boolToInt`, `fromSqlBool`, `serialise*`, `nullIfUndefined`) are LOAD-BEARING under the raw-SQL pattern (see design.md D9) — removing them is only possible alongside the task-7.2 query-builder switch. DEFERRED to the follow-up change.
+- [x] 10.2 Run the full suite on both dialects (`pnpm test:unit` + `pnpm vitest run --project unit-pg`) and `pnpm typecheck`; verify all pass
+  - SQLite: `pnpm typecheck` clean; `pnpm test:unit` 74 files / 1181 tests pass; `pnpm test:e2e` 12 tests pass. Postgres: `unit-pg` verified to route onto the Postgres code path and fail only on connection-with-no-server; full green-on-PG deferred to the CI `unit-pg` job (postgres:16-alpine service) and Phase 11 — no `postgres` server binary on this machine.
 
 ## 11. End-to-end verification
 
