@@ -40,6 +40,7 @@ import {
 } from "../config.js";
 import { refreshRuntimeModels, refreshGatewaySettings } from "../runtime-config.js";
 import { runInTransaction } from "../db/transactions.js";
+import { formatZodError } from "./zod-error.js";
 
 // ---------------------------------------------------------------------------
 // Read-view row shapes
@@ -250,15 +251,6 @@ const patchGatewayConfigSchema = z.object({
   rate_limit_map_max_entries: z.number().int().positive().optional(),
   health_probe_quorum: z.enum(["all", "majority"]).optional(),
 });
-
-/** Format a Zod error into a single human-readable string (parity with admin-workspaces). */
-function formatZodError(error: z.ZodError): string {
-  const issues = error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "body";
-    return `${path}: ${issue.message}`;
-  });
-  return `Invalid request: ${issues.join("; ")}`;
-}
 
 /** Validate a request body, replying 400 on failure. Returns undefined on failure. */
 function parseBody<T>(

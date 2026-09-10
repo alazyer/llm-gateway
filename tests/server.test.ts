@@ -795,12 +795,9 @@ describe("createApp", () => {
       });
 
       expect(response.statusCode).toBe(400);
-      expect(response.json()).toEqual({
-        error: {
-          message: "Request body messages must be a non-empty array.",
-          type: "invalid_request_error",
-        },
-      });
+      expect(response.json().error.message).toContain("Invalid request:");
+      expect(response.json().error.message).toContain("messages:");
+      expect(response.json().error.type).toBe("invalid_request_error");
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       await app.close();

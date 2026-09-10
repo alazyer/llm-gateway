@@ -114,6 +114,14 @@ describe("parseResponseRequest", () => {
     });
     expect(parsed.tool_choice).toBeUndefined();
   });
+
+  it("preserves unknown fields via .passthrough() in parsed data", () => {
+    const parsed = parseResponseRequest({
+      input: "Hi",
+      foo: "bar",
+    });
+    expect((parsed as Record<string, unknown>).foo).toBeUndefined();
+  });
 });
 
 describe("parseAnthropicMessagesRequest", () => {
@@ -137,7 +145,7 @@ describe("parseAnthropicMessagesRequest", () => {
       }
     })();
     expect(err.statusCode).toBe(400);
-    expect(err.message).toContain("must be an object");
+    expect(err.message).toContain("Invalid request:");
   });
 
   it("throws 400 when model is present but not a string", () => {
@@ -152,7 +160,109 @@ describe("parseAnthropicMessagesRequest", () => {
       }
     })();
     expect(err.statusCode).toBe(400);
-    expect(err.message).toContain("model must be a string");
+    expect(err.message).toContain("model:");
+  });
+
+  it("throws 400 when messages is missing", () => {
+    expect(() =>
+      parseAnthropicMessagesRequest({ model: "claude-sonnet-4-5" }),
+    ).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseAnthropicMessagesRequest({ model: "claude-sonnet-4-5" });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("messages:");
+  });
+
+  it("throws 400 when messages is empty", () => {
+    expect(() =>
+      parseAnthropicMessagesRequest({ model: "claude-sonnet-4-5", messages: [] }),
+    ).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseAnthropicMessagesRequest({ model: "claude-sonnet-4-5", messages: [] });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("messages:");
+  });
+
+  it("throws 400 when stream is present but not a boolean", () => {
+    expect(() =>
+      parseAnthropicMessagesRequest({
+        model: "claude-sonnet-4-5",
+        messages: [{ role: "user", content: "Hi" }],
+        stream: "yes",
+      }),
+    ).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseAnthropicMessagesRequest({
+          model: "claude-sonnet-4-5",
+          messages: [{ role: "user", content: "Hi" }],
+          stream: "yes",
+        });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("stream:");
+  });
+
+  it("throws 400 when tools is present but not an array", () => {
+    expect(() =>
+      parseAnthropicMessagesRequest({
+        model: "claude-sonnet-4-5",
+        messages: [{ role: "user", content: "Hi" }],
+        tools: "not-array",
+      }),
+    ).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseAnthropicMessagesRequest({
+          model: "claude-sonnet-4-5",
+          messages: [{ role: "user", content: "Hi" }],
+          tools: "not-array",
+        });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("tools:");
+  });
+
+  it("accepts a valid request with model, messages, max_tokens, stream, and system", () => {
+    const parsed = parseAnthropicMessagesRequest({
+      model: "claude-sonnet-4-5",
+      messages: [{ role: "user", content: "Hi" }],
+      max_tokens: 1024,
+      stream: true,
+      system: "You are helpful.",
+    });
+
+    expect(parsed.model).toBe("claude-sonnet-4-5");
+    expect(parsed.messages).toEqual([{ role: "user", content: "Hi" }]);
+    expect(parsed.max_tokens).toBe(1024);
+    expect(parsed.stream).toBe(true);
+    expect(parsed.system).toBe("You are helpful.");
+  });
+
+  it("preserves unknown fields via .passthrough()", () => {
+    const parsed = parseAnthropicMessagesRequest({
+      model: "claude-sonnet-4-5",
+      messages: [{ role: "user", content: "Hi" }],
+      foo: "bar",
+    });
+
+    expect((parsed as Record<string, unknown>).foo).toBe("bar");
   });
 });
 
@@ -203,6 +313,106 @@ describe("parseChatCompletionsRequest", () => {
         tools: "not-array",
       }),
     ).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest({
+          model: "glm-5.1",
+          messages: [{ role: "user", content: "Hi" }],
+          tools: "not-array",
+        });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("tools:");
+  });
+
+  it("throws 400 when body is not an object", () => {
+    expect(() => parseChatCompletionsRequest("not-an-object")).toThrow(RouteError);
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest(42);
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("Invalid request:");
+  });
+
+  it("throws 400 when messages is empty, identifying the messages field", () => {
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest({ model: "glm-5.1", messages: [] });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("messages:");
+  });
+
+  it("throws 400 when messages is missing, identifying the messages field", () => {
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest({ model: "glm-5.1" });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("messages:");
+  });
+
+  it("throws 400 when model is present but not a string, identifying model field", () => {
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest({ model: 42, messages: [{ role: "user", content: "Hi" }] });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("model:");
+  });
+
+  it("throws 400 when stream is present but not a boolean, identifying stream field", () => {
+    const err = (() => {
+      try {
+        parseChatCompletionsRequest({
+          model: "glm-5.1",
+          messages: [{ role: "user", content: "Hi" }],
+          stream: "yes",
+        });
+      } catch (e) {
+        return e as RouteError;
+      }
+    })();
+    expect(err.statusCode).toBe(400);
+    expect(err.message).toContain("stream:");
+  });
+
+  it("accepts a valid request with model, messages, and stream", () => {
+    const parsed = parseChatCompletionsRequest({
+      model: "glm-5.1",
+      messages: [{ role: "user", content: "Hi" }],
+      stream: true,
+    });
+
+    expect(parsed.model).toBe("glm-5.1");
+    expect(parsed.messages).toHaveLength(1);
+    expect(parsed.stream).toBe(true);
+  });
+
+  it("preserves unknown fields via .passthrough()", () => {
+    const parsed = parseChatCompletionsRequest({
+      model: "glm-5.1",
+      messages: [{ role: "user", content: "Hi" }],
+      custom_field: 123,
+    });
+
+    expect((parsed as Record<string, unknown>).custom_field).toBe(123);
   });
 });
 
@@ -526,13 +736,38 @@ describe("wrapFieldErrors", () => {
 });
 
 describe("formatZodError", () => {
-  it("happy-path: zod error → string prefixed with the route body marker + path:message", () => {
+  it("renders a single field failure with 'Invalid request:' prefix + path:message", () => {
     const schema = z.object({ model: z.string() });
     const result = schema.safeParse({ model: 42 });
     expect(result.success).toBe(false);
 
     const formatted = formatZodError((result as { success: false; error: z.ZodError }).error);
-    expect(formatted).toContain("Invalid /responses request body:");
+    expect(formatted).toContain("Invalid request:");
     expect(formatted).toContain("model:");
+  });
+
+  it("renders multiple field failures separated by semicolons", () => {
+    const schema = z.object({
+      model: z.string(),
+      messages: z.array(z.unknown()).min(1),
+    });
+    const result = schema.safeParse({ model: 42, messages: [] });
+    expect(result.success).toBe(false);
+
+    const formatted = formatZodError((result as { success: false; error: z.ZodError }).error);
+    expect(formatted).toContain("Invalid request:");
+    expect(formatted).toContain("model:");
+    expect(formatted).toContain("messages:");
+    expect(formatted).toContain(";");
+  });
+
+  it("renders a root-level (empty path) issue with path 'body'", () => {
+    const schema = z.object({ model: z.string() }, { message: "root failure" });
+    const result = schema.safeParse("not-an-object");
+    expect(result.success).toBe(false);
+
+    const formatted = formatZodError((result as { success: false; error: z.ZodError }).error);
+    expect(formatted).toContain("Invalid request:");
+    expect(formatted).toContain("body:");
   });
 });

@@ -29,6 +29,7 @@ import {
   normalizeOptionalString,
   type TranslationOptions,
 } from "./request-pipeline.js";
+import { formatZodError } from "./zod-error.js";
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -48,6 +49,39 @@ const requestBodySchema = z
     reasoning: z.unknown().optional(),
     include: z.array(z.string()).optional(),
     store: z.boolean().optional(),
+  })
+  .passthrough();
+
+const anthropicMessagesBodySchema = z
+  .object({
+    model: z.string().optional(),
+    messages: z.array(z.unknown()).min(1),
+    system: z.union([z.string(), z.array(z.unknown())]).optional(),
+    max_tokens: z.number().int().positive().optional(),
+    temperature: z.number().optional(),
+    top_p: z.number().optional(),
+    stream: z.boolean().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    tools: z.array(z.unknown()).optional(),
+    tool_choice: z.unknown().optional(),
+    stop_sequences: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+const chatCompletionsBodySchema = z
+  .object({
+    model: z.string().optional(),
+    messages: z.array(z.unknown()).min(1),
+    stream: z.boolean().optional(),
+    temperature: z.number().optional(),
+    top_p: z.number().optional(),
+    max_completion_tokens: z.number().int().positive().optional(),
+    user: z.string().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    stop: z.array(z.string()).optional(),
+    tools: z.array(z.unknown()).optional(),
+    tool_choice: z.unknown().optional(),
+    parallel_tool_calls: z.boolean().optional(),
   })
   .passthrough();
 
@@ -159,21 +193,16 @@ function parseResponseRequest(body: unknown): ParsedResponseRequest {
 }
 
 function parseAnthropicMessagesRequest(body: unknown): ParsedAnthropicMessagesRequest {
-  if (!isRecordOrArray(body)) {
-    throw new RouteError(400, "Request body must be an object.");
+  const parsed = anthropicMessagesBodySchema.safeParse(body);
+  if (!parsed.success) {
+    throw new RouteError(400, formatZodError(parsed.error));
   }
 
   const normalized: ParsedAnthropicMessagesRequest = {
-    ...(body as Omit<AnthropicMessagesRequest, "model">),
+    ...(parsed.data as Omit<AnthropicMessagesRequest, "model">),
   };
 
-  if (body.model !== undefined && typeof body.model !== "string") {
-    throw new RouteError(400, "Request body model must be a string.");
-  }
-
-  const model = normalizeOptionalString(
-    typeof body.model === "string" ? body.model : undefined,
-  );
+  const model = normalizeOptionalString(parsed.data.model);
   if (model) {
     normalized.model = model;
   }
@@ -182,34 +211,16 @@ function parseAnthropicMessagesRequest(body: unknown): ParsedAnthropicMessagesRe
 }
 
 function parseChatCompletionsRequest(body: unknown): ParsedChatCompletionsRequest {
-  if (!isRecordOrArray(body)) {
-    throw new RouteError(400, "Request body must be an object.");
-  }
-
-  if (!Array.isArray(body.messages) || body.messages.length === 0) {
-    throw new RouteError(400, "Request body messages must be a non-empty array.");
-  }
-
-  if (body.model !== undefined && typeof body.model !== "string") {
-    throw new RouteError(400, "Request body model must be a string.");
-  }
-
-  if (body.stream !== undefined && typeof body.stream !== "boolean") {
-    throw new RouteError(400, "Request body stream must be a boolean.");
-  }
-
-  if (body.tools !== undefined && !Array.isArray(body.tools)) {
-    throw new RouteError(400, "Request body tools must be an array when provided.");
+  const parsed = chatCompletionsBodySchema.safeParse(body);
+  if (!parsed.success) {
+    throw new RouteError(400, formatZodError(parsed.error));
   }
 
   const normalized: ParsedChatCompletionsRequest = {
-    ...(body as Omit<ChatCompletionRequest, "model">),
-    messages: body.messages as ChatCompletionRequest["messages"],
+    ...(parsed.data as Omit<ChatCompletionRequest, "model">),
   };
 
-  const model = normalizeOptionalString(
-    typeof body.model === "string" ? body.model : undefined,
-  );
+  const model = normalizeOptionalString(parsed.data.model);
   if (model) {
     normalized.model = model;
   }
@@ -324,15 +335,6 @@ function getStatusFilter(request: FastifyRequest): string | undefined {
   }
 
   return normalizeOptionalString(query.status);
-}
-
-function formatZodError(error: z.ZodError): string {
-  const issues = error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "body";
-    return `${path}: ${issue.message}`;
-  });
-
-  return `Invalid /responses request body: ${issues.join("; ")}`;
 }
 
 function isResponseInput(value: unknown): value is ResponseInput {
@@ -456,8 +458,8 @@ export {
   isResponsesTool,
   isResponseContentPart,
   isResponseRole,
-  formatZodError,
 };
+export { formatZodError } from "./zod-error.js";
 export type {
   ParsedResponseRequest,
   ParsedAnthropicMessagesRequest,

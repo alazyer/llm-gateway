@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import type { Workspace } from "../workspace/entity.js";
 import type { WorkspaceStorage } from "../workspace/storage.js";
+import { formatZodError } from "./zod-error.js";
 
 interface AdminWorkspacesRoutesOptions {
   storage: WorkspaceStorage;
@@ -346,14 +347,6 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     return reply.send({ data: byModel });
   });
 };
-
-function formatZodError(error: z.ZodError): string {
-  const issues = error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "body";
-    return `${path}: ${issue.message}`;
-  });
-  return `Invalid request: ${issues.join("; ")}`;
-}
 
 function resolvePeriod(periodStart?: string, periodEnd?: string): { periodStart: string; periodEnd: string } {
   const now = new Date();
