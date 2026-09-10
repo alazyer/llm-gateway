@@ -2,21 +2,21 @@
 
 ### Requirement: The web ai-chat per-user limiter SHALL use the shared bounded-limiter primitive
 
-The web `ai-chat` surface (`src/routes/ai-chat.ts`) SHALL replace its private,
+The web `ai-chat` surface (`src/routes/ai-chat.ts`) replaces its private,
 unbounded `userRateWindows` (`Map<string, number[]>`) limiter with an instance
-of the shared `createIpRateLimiter` primitive (`src/rate-limit.ts`), keyed on
-the extracted `x-user-id` session identity. The ai-chat limiter SHALL apply the
-shared bounded-eviction `maxEntries` guard (threaded from
-`config.rateLimitMapMaxEntries`) so the per-user window Map gains the same
-memory bound the gateway per-token limiter has — the previously-unbounded
-ai-chat Map was the last limiter in the gateway without eviction. The ai-chat
-limiter SHALL remain a **distinct instance** from the gateway per-token
-limiter: the two use different keys (`x-user-id` vs auth-token hash), different
-budgets (the ai-chat 30 RPM / 60s window is preserved), and different auth
-models (per-user session identity vs shared gateway token), so they SHALL NOT
-share a budget or a Map. The 429 response body (including `retryAfterSeconds`
-inside the `error` object) and the rate-limit audit-event outcome SHALL be
-unchanged.
+of the shared `createIpRateLimiter` primitive (`src/rate-limit.ts:56`),
+instantiated at `ai-chat.ts:841`, keyed on the extracted `x-user-id` session
+identity. The ai-chat limiter SHALL apply the shared bounded-eviction
+`maxEntries` guard (threaded from `config.rateLimitMapMaxEntries`) so the
+per-user window Map gains the same memory bound the gateway per-token limiter
+has — the previously-unbounded ai-chat Map was the last limiter in the gateway
+without eviction. The ai-chat limiter SHALL remain a **distinct instance** from
+the gateway per-token limiter: the two use different keys (`x-user-id` vs
+auth-token hash), different budgets (the ai-chat 30 RPM / 60s window is
+preserved), and different auth models (per-user session identity vs shared
+gateway token), so they SHALL NOT share a budget or a Map. The 429 response body
+(including `retryAfterSeconds` inside the `error` object) and the rate-limit
+audit-event outcome SHALL be unchanged.
 
 #### Scenario: ai-chat limiter uses the shared primitive with bounded eviction
 - **WHEN** the number of distinct `x-user-id` identities exceeds `config.rateLimitMapMaxEntries` over time
