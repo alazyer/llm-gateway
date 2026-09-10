@@ -29,11 +29,12 @@
 
 ## 6. Wire `maxInflightPerConnection` through the registry constructor
 
-- [ ] 6.1 In `src/app.ts`, pass `maxInflightPerConnection: copilotProxyConfig.maxInflightPerConnection` to the `CopilotProxyConnectionRegistry` constructor (if not already passed); verify `pnpm typecheck`
-- [ ] 6.2 Audit all `CopilotProxyConnectionRegistry` construction sites (tests, app) to ensure `maxInflightPerConnection` is passed where applicable; verify `pnpm test:unit`
+- [ ] 6.1 In `src/copilot-proxy/registry.ts`, add `maxInflightPerConnection?: number` to the constructor options interface; store as `this.maxInflightPerConnection` with default `4`; verify `pnpm typecheck`
+- [ ] 6.2 In `src/app.ts`, pass `maxInflightPerConnection: copilotProxyConfig.maxInflightPerConnection` to the `CopilotProxyConnectionRegistry` constructor (it is NOT passed today — only `allowedPrefixes` is); verify `pnpm typecheck`
+- [ ] 6.3 Audit all `CopilotProxyConnectionRegistry` construction sites in tests — they do not need to pass `maxInflightPerConnection` (default 4 applies); verify `pnpm test:unit`
 
 ## 7. Verify and clean up
 
-- [ ] 7.1 Run `rg -n 'console\.error' src/copilot-proxy/` and confirm zero matches (the fallback `console.error` is inside an `else`/ternary — it is acceptable but should be clearly marked as fallback); verify `pnpm typecheck`
-- [ ] 7.2 Verify `pnpm test:unit` passes (all copilot-proxy tests, registry tests, server tests)
-- [ ] 7.3 Verify gateway starts on `PORT=3001 pnpm dev` and the three endpoints respond to `Hi` and `List all files in the current directory`
+- [ ] 7.1 Run `rg -n 'console\.error' src/copilot-proxy/` and confirm all remaining matches are inside the fallback branch only (not on the production path); verify `pnpm typecheck`
+- [ ] 7.2 Verify `pnpm test:unit` passes (all copilot-proxy tests,, registry tests, server tests)
+- [ ] 7.3 Verify gateway starts accessible via `PORT=3001 pnpm dev` and the three endpoints respond to `Hi` and `List all files in the current directory`

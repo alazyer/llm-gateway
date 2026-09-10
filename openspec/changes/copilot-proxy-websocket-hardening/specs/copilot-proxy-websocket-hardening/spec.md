@@ -6,7 +6,7 @@ Enforce WebSocket frame size limits, structured error logging in the registry pe
 ## Requirements
 
 ### Requirement: Gateway SHALL enforce a maximum WebSocket payload size
-The gateway SHALL configure a `maxPayload` byte limit on the `@fastify/websocket` plugin's `WebSocket.Server` so that oversized frames are rejected by the `ws` library before the `message` event fires. The limit SHALL be configurable via `copilot_proxy_max_payload_bytes` with a default of 1,048,576 bytes (1 MiB).
+The gateway SHALL configure a `maxPayload` byte limit on the `@fastify/websocket` plugin's `WebSocket.Server` so that oversized frames are rejected by the `ws` library before the `message` event fires. The limit SHALL be configurable via `copilot_proxy_max_payload_bytes` with a default of 1,048,576 bytes (1 MiB). The `maxPayload` is set at the plugin level and applies to all WebSocket routes. Operators adding a second WebSocket route with different size needs MUST revisit the `maxPayload` value.
 
 #### Scenario: Oversized frame rejected by ws library
 - **WHEN** a connected extension sends a WebSocket frame whose declared payload length exceeds `maxPayload`
@@ -40,7 +40,7 @@ The `CopilotProxyConnectionRegistry` SHALL accept an optional `FastifyBaseLogger
 - **THEN** the registry SHALL call `logger.error` with structured fields (connection ID, error message)
 
 ### Requirement: dispatchRequest SHALL enforce maxInflightPerConnection
-The `CopilotProxyConnectionRegistry.dispatchRequest` method SHALL reject dispatch to a connection whose `inFlight` count is at or above `maxInflightPerConnection`. The `selectConnectionForModel` method SHALL exclude connections at their in-flight cap from the candidate list.
+The `CopilotProxyConnectionRegistry` constructor SHALL accept a `maxInflightPerConnection?: number` option (default: 4) and SHALL store it for use in dispatch enforcement. The `dispatchRequest` method SHALL reject dispatch to a connection whose `inFlight` count is at or above `maxInflightPerConnection`. The `selectConnectionForModel` method SHALL exclude connections at their in-flight cap from the candidate list. The caller (`src/routes/copilot-proxy-adapter.ts:dispatchCopilotProxyRequest`) already returns HTTP 503 when `dispatchRequest` returns `undefined` — no caller change is required.
 
 #### Scenario: Dispatch rejected when connection at capacity
 - **WHEN** the only healthy connection capable of serving a model has `inFlight >= maxInflightPerConnection`

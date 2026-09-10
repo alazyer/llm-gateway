@@ -42,7 +42,7 @@ void app.register(websocket, {
 
 **Why not route-level?** The `@fastify/websocket` plugin creates a single `WebSocket.Server` shared across all WebSocket routes. The `RouteShorthandOptions` for WebSocket routes does not include a `maxPayload` field — only `{ websocket: true }`. So `maxPayload` must be set at the plugin level.
 
-**Trade-off:** Since this gateway has only one WebSocket route (`/ws/copilot-proxy`), the plugin-level setting is equivalent to a route-level setting. If a second WebSocket route were added in the future, the same `maxPayload` would apply — which is acceptable (all WebSocket routes should have a sane default).
+**Trade-off:** Since this gateway has only one WebSocket route (`/ws/copilot-proxy`), the plugin-level setting is equivalent to a route-level setting. If a second WebSocket route were added in the future, the same `maxPayload` would apply — which is acceptable (all WebSocket routes should have a sane default). Operators adding a second WS route with different size needs MUST revisit the `maxPayload` value and consider per-route enforcement if the plugin-level default is unsuitable.
 
 **Default value: 1 MiB (1,048,576 bytes).** Protocol frames are small JSON objects: registration messages with model lists, stream deltas with text chunks, status updates. Even a large model registration with 50 models is well under 10 KiB. 1 MiB provides ~100x headroom while being small enough to prevent memory pressure. The default `ws` `maxPayload` is 100 MiB — 100x our proposed default.
 
@@ -104,9 +104,9 @@ public dispatchRequest(
 
 `selectConnectionForModel` SHALL also be updated to filter out connections at their in-flight cap, so load balancing skips saturated connections rather than returning them (only to be rejected by `dispatchRequest`).
 
-**Caller behavior when `dispatchRequest` returns `undefined`:** The calling code in `src/routes/responses.ts` (and equivalent in `chat-completions.ts`, `messages.ts`) already handles `undefined` return as "no connection available" and returns HTTP 503. So the `maxInflightPerConnection` enforcement surfaces as a 503 when all capable extensions are saturated — which is the correct HTTP semantics for a saturated backend.
+**Caller behavior when `dispatchRequest` returns `undefined`:** The calling code in `src/routes/copilot-proxy-adapter.ts` (function `dispatchCopilotProxyRequest`, lines 121-130) already handles `undefined` return by throwing a `RouteError(503, "Copilot models unavailable — VS Code extension not connected.")`. This 503 is the same status the caller already returns today when no connection is found. The `maxInflightPerConnection` enforcement surfaces as the same 503 — no behavior change at the caller. The error message is slightly inaccurate (it says "not connected" when the actual condition is "at capacity"), but improving that message is out of scope for this change.
 
-**The `maxInflightPerConnection` value is already stored on the registry constructor options** — it is passed today but only used to seed the config. The registry constructor SHALL store it as `this.maxInflightPerConnection` and use it in `dispatchRequest` / `selectConnectionForModel`.
+**The `maxInflightPerConnection` is NOT currently in the registry constructor options.** The constructor (`registry.ts:129-134`) accepts only `{ allowedPrefixes?, persistenceEnabled? }` today, and `app.ts:207` constructs the registry with `{ allowedPrefixes }` only. The Coder SHALL add `maxInflightPerConnection?: number` to the constructor options, default it to `4` when undefined, store it as `this.maxInflightPerConnection`, and wire it from `app.ts` via `copilotProxyConfig.maxInflightPerConnection`. This is a new constructor field, not an existing one being repurposed.
 
 ### D4. Backpressure: out of scope
 
@@ -136,6 +136,8 @@ public dispatchRequest(
 - **Test gates:** `pnpm typecheck` and `pnpm test:unit` must pass. New tests for `maxInflightPerConnection` enforcement. Test that oversized WebSocket frames are rejected (integration test if feasible with the test harness, otherwise unit test for the `maxPayload` value being passed to the plugin).
 - **Feature branch:** `feat/copilot-proxy-websocket-hardening`. Single commit with conventional-commit message.
 
+**TOCTOU note (Q5):** The `selectConnectionForModel` → `dispatchRequest` call sequence is synchronous and single-threaded within the Node.js event loop. Between the `selectConnectionForModel` return and the `dispatchRequest` check, no `await` boundary exists, and no other code path can mutate `connection.inFlight` — `incrementInFlight` is called later in `dispatchRequest` itself, not between the two calls. The TOCTOU window is effectively zero in the current single-threaded model. An atomic fetch-and-update pattern is not required. The defensive check in `dispatchRequest` is belt-and-suspenders against future code changes that might introduce an `await` between select and dispatch — it is not closing a real TOCTOU gap today.
+
 ## Open Questions
 
-- Should `selectConnectionForModel` filter out connections at their in-flight cap, or should `dispatchRequest` handle it? **Decision: both** — `selectConnectionForModel` filters (so load balancing works correctly), and `dispatchRequest` has a defensive check (in case of a race between select and dispatch). This is belt-and-suspenders and avoids TOCTOU.
+- Should `selectConnectionForModel` filter out connections at their in-flight cap, or should `dispatchRequest` handle it? **Decision: both** — `selectConnectionForModel` filters (so load balancing works correctly), and `dispatchRequest` has a defensive check (in case of a race between select and dispatch). This is belt-and-suspenders and avoids TOCTOU. (Updated: the TOCTOU window is zero today — see note above. The defensive check is future-proofing, not gap-closing.)
