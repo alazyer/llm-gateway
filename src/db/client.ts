@@ -32,6 +32,11 @@ import { Pool } from "pg";
 
 import * as schema from "./schema/index.js";
 import { getDialect } from "./dialect.js";
+import {
+  type RawSqlClient,
+  createSqliteRawClient,
+  createPgRawClient,
+} from "./raw-client.js";
 
 /** Union Drizzle database type covering both supported dialects. */
 export type DrizzleDb = BetterSQLite3Database<typeof schema> | NodePgDatabase<typeof schema>;
@@ -42,6 +47,7 @@ const DEFAULT_DB_PATH = "./data/gateway.db";
 let dbInstance: DrizzleDb | null = null;
 let dbPath: string | null = null;
 let pgPool: Pool | null = null;
+let rawClientInstance: RawSqlClient | null = null;
 
 /**
  * Open (or return the existing) database connection for the selected dialect.
@@ -83,6 +89,7 @@ function openSqlite(env: NodeJS.ProcessEnv): DrizzleDb {
   sqlite.pragma("foreign_keys = ON");
 
   dbInstance = drizzle(sqlite, { schema });
+  rawClientInstance = createSqliteRawClient(dbInstance);
   dbPath = requestedPath;
   return dbInstance;
 }
@@ -103,6 +110,7 @@ function openPostgres(env: NodeJS.ProcessEnv): DrizzleDb {
 
   pgPool = new Pool({ connectionString });
   dbInstance = drizzlePg(pgPool, { schema });
+  rawClientInstance = createPgRawClient(dbInstance);
   return dbInstance;
 }
 
@@ -120,6 +128,7 @@ export async function closeDatabase(): Promise<void> {
   }
   closeSqlite();
   dbInstance = null;
+  rawClientInstance = null;
   dbPath = null;
 }
 
@@ -147,4 +156,16 @@ export function getDatabase(): DrizzleDb {
     throw new Error("Database has not been opened. Call openDatabase() first.");
   }
   return dbInstance;
+}
+
+/**
+ * Return the current singleton raw-SQL client, or throw if the database has not
+ * been opened yet. Mirrors `getDatabase()` — the client is constructed alongside
+ * the Drizzle connection at the `openDatabase()`` .
+ */
+export function getRawSqlClient(): RawSqlClient {
+  if (!rawClientInstance) {
+    throw new Error("Database has not been opened. Call openDatabase() first.");
+  }
+  return rawClientInstance;
 }

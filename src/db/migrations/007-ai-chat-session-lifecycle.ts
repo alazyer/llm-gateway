@@ -16,13 +16,12 @@ import type { Migration } from "./index.js";
 export const migration007AiChatSessionLifecycle: Migration = {
   version: 7,
   name: "ai_chat_session_lifecycle",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN archived_at INTEGER
     `);
   },

@@ -14,10 +14,9 @@ import type { Migration } from "./index.js";
 export const migration005ModelImageInput: Migration = {
   version: 5,
   name: "model_image_input",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE models ADD COLUMN supports_image_input INTEGER NOT NULL DEFAULT 0
     `);
   },

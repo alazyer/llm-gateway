@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
-import { closeDatabase, getDatabase, openDatabase } from "../src/db/index.js";
+import { closeDatabase, getDatabase, getRawSqlClient, openDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 
@@ -84,18 +84,8 @@ interface AuditRow {
   response_redacted: number;
 }
 
-/**
- * Structural view of the raw-SQL read methods on the Drizzle union. The union
- * exposes dialect-specific members; this cast lets us run raw SELECTs in tests
- * without a dialect branch. See `src/db/migrations/index.ts` for the rationale.
- */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-}
-
-function rawDb(): RawSqlDb {
-  return getDatabase() as unknown as RawSqlDb;
+function rawDb() {
+  return getRawSqlClient();
 }
 
 async function auditEventsFor(sessionId: string, action?: string): Promise<AuditRow[]> {

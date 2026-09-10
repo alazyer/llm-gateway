@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { sql } from "drizzle-orm";
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 
-import { openDatabase, closeDatabase, getDatabase, type DrizzleDb } from "../../src/db/index.js";
+import { openDatabase, closeDatabase, getRawSqlClient } from "../../src/db/index.js";
 import { runMigrations, getCurrentVersion, type Migration } from "../../src/db/migrations/index.js";
 import { allMigrations } from "../../src/db/migrations/all.js";
 import { seedFromConfig } from "../../src/db/seed.js";
@@ -27,20 +27,6 @@ import {
   getChainModels,
   getGatewayConfig,
 } from "../../src/db/repository.js";
-
-/**
- * Structural view of the raw-SQL methods on a `DrizzleDb` (see
- * `src/db/migrations/index.ts` for why the union needs a structural cast).
- */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
-
-function rawSql(db: DrizzleDb): RawSqlDb {
-  return db as unknown as RawSqlDb;
-}
 
 let tempDir: string;
 
@@ -79,13 +65,13 @@ describe("Fresh database creation", () => {
 
   it("enables WAL mode", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "wal.db") });
-    const row = (await rawSql(db).get(sql`PRAGMA journal_mode`)) as { journal_mode: string };
+    const row = (await getRawSqlClient().get(sql`PRAGMA journal_mode`)) as { journal_mode: string };
     expect(row.journal_mode).toBe("wal");
   });
 
   it("enables foreign keys", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fk.db") });
-    const row = (await rawSql(db).get(sql`PRAGMA foreign_keys`)) as { foreign_keys: number };
+    const row = (await getRawSqlClient().get(sql`PRAGMA foreign_keys`)) as { foreign_keys: number };
     expect(row.foreign_keys).toBe(1);
   });
 
@@ -93,7 +79,7 @@ describe("Fresh database creation", () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "tables.db") });
     await runMigrations(db, allMigrations);
 
-    const tables = (await rawSql(db).all(
+    const tables = (await getRawSqlClient().all(
       sql`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`,
     )) as { name: string }[];
     const tableNames = tables.map((t) => t.name);
@@ -358,7 +344,7 @@ describe("Schema upgrade", () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "versions.db") });
     await runMigrations(db, allMigrations);
 
-    const rows = (await rawSql(db).all(
+    const rows = (await getRawSqlClient().all(
       sql`SELECT version FROM schema_migrations ORDER BY version`,
     )) as SchemaMigrationRow[];
     const versions = rows.map((r) => r.version);
@@ -372,7 +358,7 @@ describe("Schema upgrade", () => {
 
     await runMigrations(db, allMigrations);
 
-    const rows = (await rawSql(db).get(
+    const rows = (await getRawSqlClient().get(
       sql`SELECT COUNT(*) AS cnt FROM schema_migrations`,
     )) as unknown as { cnt: number };
     expect(rows.cnt).toBe(allMigrations.length);
@@ -394,7 +380,7 @@ describe("Schema upgrade", () => {
       "Migration 999 (will_fail) failed",
     );
 
-    const exists = await rawSql(db).get(sql`SELECT 1 FROM schema_migrations WHERE version = 999`);
+    const exists = await getRawSqlClient().get(sql`SELECT 1 FROM schema_migrations WHERE version = 999`);
     expect(exists).toBeUndefined();
   });
 });

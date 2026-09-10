@@ -25,28 +25,21 @@ import type { Migration } from "./index.js";
 export const migration013PostgresBaseline: Migration = {
   version: 13,
   name: "postgres_baseline",
-  async up(db) {
+  async up(client) {
     // No-op on SQLite — the schema is already present from migrations 001–012.
     if (getDialect() !== "postgres") {
       return;
     }
 
-    // The runner passes a transaction-scoped Drizzle handle. Reach the raw-SQL
-    // surface the same way the async runner does (the union exposes dialect-
-    // specific methods; cast to a minimal raw-SQL view).
-    const raw = db as unknown as {
-      run(query: ReturnType<typeof sql>): Promise<unknown>;
-    };
-
     // schema_migrations
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY
       )
     `);
 
     // models
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS models (
         name                            TEXT    PRIMARY KEY,
         upstream_model                  TEXT    NOT NULL,
@@ -75,7 +68,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // model_chains
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS model_chains (
         name                TEXT    PRIMARY KEY,
         timeout_ms          INTEGER NOT NULL,
@@ -89,7 +82,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // chain_models
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS chain_models (
         chain_name  TEXT    NOT NULL,
         position    INTEGER NOT NULL,
@@ -103,7 +96,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // gateway_config (singleton)
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS gateway_config (
         id                                            INTEGER PRIMARY KEY DEFAULT 1,
         default_model                                 TEXT,
@@ -133,7 +126,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // ai_chat_sessions
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_sessions (
         id            TEXT    PRIMARY KEY,
         user_id       TEXT    NOT NULL,
@@ -145,13 +138,13 @@ export const migration013PostgresBaseline: Migration = {
         archived_at   INTEGER
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_sessions_user_updated
       ON ai_chat_sessions(user_id, updated_at DESC, id DESC)
     `);
 
     // ai_chat_messages
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_messages (
         id                  TEXT    PRIMARY KEY,
         session_id          TEXT    NOT NULL,
@@ -169,13 +162,13 @@ export const migration013PostgresBaseline: Migration = {
         FOREIGN KEY (session_id) REFERENCES ai_chat_sessions(id) ON DELETE CASCADE
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_session_created
       ON ai_chat_messages(session_id, created_at ASC, id ASC)
     `);
 
     // ai_chat_audit_events
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_audit_events (
         id                  TEXT    PRIMARY KEY,
         actor               TEXT    NOT NULL,
@@ -190,13 +183,13 @@ export const migration013PostgresBaseline: Migration = {
         response_redacted   BOOLEAN NOT NULL
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_audit_events_session_timestamp
       ON ai_chat_audit_events(session_id, timestamp DESC, id DESC)
     `);
 
     // workspaces
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspaces (
         id           TEXT PRIMARY KEY,
         name         TEXT NOT NULL,
@@ -210,7 +203,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // workspace_model_configs
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_model_configs (
         workspace_id   TEXT PRIMARY KEY,
         allowed_models JSONB NOT NULL,
@@ -220,7 +213,7 @@ export const migration013PostgresBaseline: Migration = {
     `);
 
     // workspace_tokens
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_tokens (
         id            TEXT PRIMARY KEY,
         workspace_id  TEXT NOT NULL,
@@ -233,13 +226,13 @@ export const migration013PostgresBaseline: Migration = {
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_tokens_token_hash
       ON workspace_tokens(token_hash)
     `);
 
     // workspace_members
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_members (
         workspace_id TEXT NOT NULL,
         user_id      TEXT NOT NULL,
@@ -249,13 +242,13 @@ export const migration013PostgresBaseline: Migration = {
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_members_ws_user
       ON workspace_members(workspace_id, user_id)
     `);
 
     // workspace_usage_records (SERIAL on Postgres)
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_usage_records (
         id                  SERIAL PRIMARY KEY,
         workspace_id        TEXT NOT NULL,
@@ -269,7 +262,7 @@ export const migration013PostgresBaseline: Migration = {
         FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
       )
     `);
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_usage_records_ws_ts
       ON workspace_usage_records(workspace_id, timestamp)
     `);

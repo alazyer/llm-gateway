@@ -5,21 +5,11 @@ import { tmpdir } from "node:os";
 import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { closeDatabase, openDatabase, getDatabase } from "../src/db/index.js";
+import { closeDatabase, openDatabase, getRawSqlClient } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runInTransaction } from "../src/db/transactions.js";
 import { DbWorkspaceStorage } from "../src/workspace/storage.js";
-
-/**
- * Structural view of the raw-SQL methods on the Drizzle connection, for tests
- * that need to assert directly against rows (mirrors `DbWorkspaceStorage`).
- */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
 
 let tempDir = "";
 
@@ -40,8 +30,8 @@ afterEach(async () => {
   }
 });
 
-function raw(): RawSqlDb {
-  return getDatabase() as unknown as RawSqlDb;
+function raw() {
+  return getRawSqlClient();
 }
 
 describe("DbWorkspaceStorage — Workspace CRUD", () => {
@@ -175,17 +165,16 @@ describe("DbWorkspaceStorage — createWorkspace atomicity", () => {
     // with the seeded row → the whole transaction must roll back.
     await expect(
       runInTransaction(async (tx) => {
-        const txRaw = tx as unknown as RawSqlDb;
-        await txRaw.run(sql`
+        await tx.run(sql`
           INSERT INTO workspaces (id, name, display_name, owner_id, status, tags, created_at, updated_at)
           VALUES (${rollbackId}, ${"rollback"}, ${"RB"}, ${"uX"}, ${"active"}, ${"{}"}, ${"2026-01-01T00:00:00Z"}, ${"2026-01-01T00:00:00Z"})
         `);
-        await txRaw.run(sql`
+        await tx.run(sql`
           INSERT INTO workspace_members (workspace_id, user_id, role, added_at)
           VALUES (${rollbackId}, ${"uX"}, ${"owner"}, ${"2026-01-01T00:00:00Z"})
         `);
         // Conflicts with the seeded model-config row → rolls back everything above.
-        await txRaw.run(sql`
+        await tx.run(sql`
           INSERT INTO workspace_model_configs (workspace_id, allowed_models, aliases)
           VALUES (${seedId}, ${"[]"}, ${"{}"})
         `);

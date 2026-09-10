@@ -26,19 +26,18 @@ import type { Migration } from "./index.js";
 export const migration011GatewayConfigResilience: Migration = {
   version: 11,
   name: "gateway_config_resilience",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE gateway_config ADD COLUMN circuit_breaker_failure_threshold INTEGER NOT NULL DEFAULT 5
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE gateway_config ADD COLUMN circuit_breaker_cooldown_ms INTEGER NOT NULL DEFAULT 30000
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE gateway_config ADD COLUMN rate_limit_map_max_entries INTEGER NOT NULL DEFAULT 10000
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE gateway_config ADD COLUMN health_probe_quorum TEXT NOT NULL DEFAULT 'all'
     `);
   },

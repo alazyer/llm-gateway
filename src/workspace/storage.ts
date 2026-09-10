@@ -7,7 +7,8 @@ import { randomUUID, createHash, randomFillSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { sql } from "drizzle-orm";
 
-import { getDatabase } from "../db/client.js";
+import { getRawSqlClient } from "../db/client.js";
+import type { RawSqlClient } from "../db/raw-client.js";
 import { runInTransaction } from "../db/transactions.js";
 
 import type {
@@ -24,18 +25,6 @@ import type {
 } from "./entity.js";
 
 // ── Storage Interface ──────────────────────────────────────────────
-
-/**
- * Structural view of the raw-SQL methods needed by `DbWorkspaceStorage`. The
- * `DrizzleDb` union exposes dialect-specific method types that TypeScript
- * cannot reconcile on a union; this structural cast lets us call through it.
- * See `src/db/migrations/index.ts` for the full rationale.
- */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
 
 export interface WorkspaceStorage {
   // Workspace CRUD
@@ -532,8 +521,8 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
   }
 
   /** Structural raw-SQL view of the shared Drizzle connection. */
-  private raw() {
-    return getDatabase() as unknown as RawSqlDb;
+  private raw(): RawSqlClient {
+    return getRawSqlClient();
   }
 
   // ── Workspace CRUD ─────────────────────────────────────────────

@@ -23,18 +23,17 @@ import type { Migration } from "./index.js";
 export const migration006ModelModalities: Migration = {
   version: 6,
   name: "model_modalities",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE models ADD COLUMN input_modalities TEXT NOT NULL DEFAULT 'text'
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE models ADD COLUMN output_modalities TEXT NOT NULL DEFAULT 'text'
     `);
     // Backfill from the legacy boolean so already-configured image models keep
     // advertising image input without operator action.
-    await raw.run(sql`
+    await client.run(sql`
       UPDATE models SET input_modalities = 'text,image' WHERE supports_image_input = 1
     `);
   },

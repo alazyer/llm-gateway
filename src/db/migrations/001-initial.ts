@@ -15,21 +15,17 @@ import type { Migration } from "./index.js";
 export const migration001Initial: Migration = {
   version: 1,
   name: "initial_schema",
-  async up(db) {
-    // The runner passes a Drizzle connection; reach the raw-SQL surface via the
-    // same structural cast the async runner uses (the union exposes dialect-
-    // specific methods). DDL is portable across SQLite and PostgreSQL.
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
-
+  async up(client) {
+    
     // Schema migrations tracking table.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY
       )
     `);
 
     // Models table — REQ-PERSIST-006.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS models (
         name                            TEXT    PRIMARY KEY,
         upstream_model                  TEXT    NOT NULL,
@@ -53,7 +49,7 @@ export const migration001Initial: Migration = {
     `);
 
     // Model chains table — REQ-PERSIST-007.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS model_chains (
         name                TEXT    PRIMARY KEY,
         timeout_ms          INTEGER NOT NULL,
@@ -67,7 +63,7 @@ export const migration001Initial: Migration = {
     `);
 
     // Chain models junction table — REQ-PERSIST-008.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS chain_models (
         chain_name  TEXT    NOT NULL,
         position    INTEGER NOT NULL,
@@ -81,7 +77,7 @@ export const migration001Initial: Migration = {
     `);
 
     // Gateway configuration singleton table — REQ-PERSIST-009.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS gateway_config (
         id                                            INTEGER PRIMARY KEY DEFAULT 1,
         default_model                                 TEXT,

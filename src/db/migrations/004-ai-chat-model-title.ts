@@ -13,13 +13,12 @@ import type { Migration } from "./index.js";
 export const migration004AiChatModelTitle: Migration = {
   version: 4,
   name: "ai_chat_session_model_title",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN model TEXT
     `);
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN title TEXT
     `);
   },

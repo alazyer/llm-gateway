@@ -8,10 +8,9 @@ import type { Migration } from "./index.js";
 export const migration003AiChatAuditEvents: Migration = {
   version: 3,
   name: "ai_chat_audit_events",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_audit_events (
         id                  TEXT    PRIMARY KEY,
         actor               TEXT    NOT NULL,
@@ -27,7 +26,7 @@ export const migration003AiChatAuditEvents: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_audit_events_session_timestamp
       ON ai_chat_audit_events(session_id, timestamp DESC, id DESC)
     `);

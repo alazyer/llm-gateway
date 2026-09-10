@@ -17,36 +17,26 @@
 
 import { sql } from "drizzle-orm";
 
-import { getDatabase, type DrizzleDb } from "./client.js";
-
-/**
- * Structural view of the raw `run` method needed to issue transaction-control
- * statements. The `DrizzleDb` union's `.run` overloads conflict (SQLite sync vs
- * Postgres async); this cast lets us call through the union. Both dialects
- * expose `.run` at runtime.
- */
-interface RawSqlDb {
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
+import { getRawSqlClient } from "./client.js";
+import type { RawSqlClient } from "./raw-client.js";
 
 /**
  * Run `work` inside a single database transaction so a failure rolls back all
  * of it. Use this when two or more mutations must be atomic (e.g. archive +
  * rename in one PATCH, or clear-messages + touch-session).
  *
- * @param work An async callback receiving the shared Drizzle connection (the
+ * @param work An async callback receiving the shared `RawSqlClient` (the
  *   transaction is open on the connection for its duration).
  * @returns The value returned by `work`.
  */
 export async function runInTransaction<T>(
-  work: (tx: DrizzleDb) => Promise<T>,
+  work: (tx: RawSqlClient) => Promise<T>,
 ): Promise<T> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
 
   await raw.run(sql`BEGIN`);
   try {
-    const result = await work(db);
+    const result = await work(raw);
     await raw.run(sql`COMMIT`);
     return result;
   } catch (error) {

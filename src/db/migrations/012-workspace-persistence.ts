@@ -26,10 +26,9 @@ import type { Migration } from "./index.js";
 export const migration012WorkspacePersistence: Migration = {
   version: 12,
   name: "workspace_persistence",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspaces (
         id           TEXT PRIMARY KEY,
         name         TEXT NOT NULL,
@@ -42,7 +41,7 @@ export const migration012WorkspacePersistence: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_model_configs (
         workspace_id  TEXT PRIMARY KEY,
         allowed_models TEXT NOT NULL,
@@ -51,7 +50,7 @@ export const migration012WorkspacePersistence: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_tokens (
         id            TEXT PRIMARY KEY,
         workspace_id  TEXT NOT NULL,
@@ -65,7 +64,7 @@ export const migration012WorkspacePersistence: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_members (
         workspace_id TEXT NOT NULL,
         user_id      TEXT NOT NULL,
@@ -76,7 +75,7 @@ export const migration012WorkspacePersistence: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS workspace_usage_records (
         id                  INTEGER PRIMARY KEY AUTOINCREMENT,
         workspace_id        TEXT NOT NULL,
@@ -94,20 +93,20 @@ export const migration012WorkspacePersistence: Migration = {
     // Indexes backing the hot read paths.
     // Token validation looks up by SHA-256 hash — unique index enforces that
     // no two tokens share a hash and backs the O(log n) lookup.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_tokens_token_hash
       ON workspace_tokens(token_hash)
     `);
 
     // Explicit index on the composite member key (the PRIMARY KEY already backs
     // these lookups, but the spec asks for an explicit index).
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_members_ws_user
       ON workspace_members(workspace_id, user_id)
     `);
 
     // Usage aggregations filter by workspace_id over a timestamp range.
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_workspace_usage_records_ws_ts
       ON workspace_usage_records(workspace_id, timestamp)
     `);

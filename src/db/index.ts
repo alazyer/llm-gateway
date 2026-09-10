@@ -11,5 +11,6 @@
  */
 
 export { type DrizzleDb } from "./client.js";
-export { openDatabase, getDatabase, closeDatabase } from "./client.js";
+export { openDatabase, getDatabase, closeDatabase, getRawSqlClient } from "./client.js";
+export { type RawSqlClient } from "./raw-client.js";
 export { type ModelRow, type ModelChainRow, type ChainModelRow, type GatewayConfigRow, type SchemaMigrationRow } from "./types.js";

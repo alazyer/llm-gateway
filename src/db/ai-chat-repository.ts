@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 
-import { getDatabase } from "./client.js";
+import { getRawSqlClient } from "./client.js";
 
 export interface AiChatSessionRow {
   id: string;
@@ -29,20 +29,8 @@ export interface AiChatMessageRow {
   created_at: number;
 }
 
-/**
- * Structural view of the raw-SQL methods this repository needs. The union
- * `DrizzleDb` exposes dialect-specific members; this structural cast lets us
- * call through the union. See `src/db/migrations/index.ts` for the rationale.
- */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-  run(query: ReturnType<typeof sql>): Promise<{ changes?: number }>;
-}
-
 export async function getAiChatSessionById(sessionId: string): Promise<AiChatSessionRow | null> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   const row = (await raw.get(sql`SELECT * FROM ai_chat_sessions WHERE id = ${sessionId}`)) as
     | AiChatSessionRow
     | undefined;
@@ -50,8 +38,7 @@ export async function getAiChatSessionById(sessionId: string): Promise<AiChatSes
 }
 
 export async function insertAiChatSession(session: AiChatSessionRow): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`
     INSERT INTO ai_chat_sessions (id, user_id, created_at, updated_at, model, title, archived, archived_at)
     VALUES (${session.id}, ${session.user_id}, ${session.created_at}, ${session.updated_at}, ${session.model}, ${session.title}, ${session.archived ?? 0}, ${session.archived_at ?? null})
@@ -59,8 +46,7 @@ export async function insertAiChatSession(session: AiChatSessionRow): Promise<vo
 }
 
 export async function touchAiChatSession(sessionId: string, updatedAt: number): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`UPDATE ai_chat_sessions SET updated_at = ${updatedAt} WHERE id = ${sessionId}`);
 }
 
@@ -70,8 +56,7 @@ export async function touchAiChatSession(sessionId: string, updatedAt: number): 
  * the session list.
  */
 export async function updateAiChatSessionModel(sessionId: string, model: string): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`UPDATE ai_chat_sessions SET model = ${model} WHERE id = ${sessionId}`);
 }
 
@@ -84,8 +69,7 @@ export async function renameAiChatSession(
   title: string,
   updatedAt: number,
 ): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`UPDATE ai_chat_sessions SET title = ${title}, updated_at = ${updatedAt} WHERE id = ${sessionId}`);
 }
 
@@ -102,8 +86,7 @@ export async function archiveAiChatSession(
   archivedAt: number | null,
   updatedAt: number,
 ): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`UPDATE ai_chat_sessions SET archived = ${archived}, archived_at = ${archivedAt}, updated_at = ${updatedAt} WHERE id = ${sessionId}`);
 }
 
@@ -115,9 +98,8 @@ export async function archiveAiChatSession(
  * was already gone).
  */
 export async function deleteAiChatSession(sessionId: string): Promise<number> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
-  const result = await raw.run(sql`DELETE FROM ai_chat_sessions WHERE id = ${sessionId}`);
+  const raw = getRawSqlClient();
+  const result = (await raw.run(sql`DELETE FROM ai_chat_sessions WHERE id = ${sessionId}`)) as { changes?: number } | undefined;
   return Number(result?.changes ?? 0);
 }
 
@@ -129,14 +111,12 @@ export async function deleteAiChatSession(sessionId: string): Promise<number> {
  * already-empty session removes zero rows.
  */
 export async function clearAiChatMessages(sessionId: string): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`DELETE FROM ai_chat_messages WHERE session_id = ${sessionId}`);
 }
 
 export async function insertAiChatMessage(message: AiChatMessageRow): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`
     INSERT INTO ai_chat_messages (
       id, session_id, user_id, role, content, model, request_id, status,
@@ -169,8 +149,7 @@ export async function listAiChatSessionsByUser(
   cursor?: AiChatSessionCursor,
   archiveScope: AiChatSessionArchiveScope = "active",
 ): Promise<AiChatSessionRow[]> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
 
   // `archiveClause` is derived from a fixed enum (not user input), so a plain
   // string splice is safe here. Embedded as a static SQL fragment.
@@ -205,8 +184,7 @@ export async function listAiChatMessagesBySession(
   limit: number,
   cursor?: AiChatMessageCursor,
 ): Promise<AiChatMessageRow[]> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
 
   if (cursor) {
     const rows = await raw.all(sql`

@@ -21,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig, GatewayModelConfig } from "../src/config.js";
 import type { ChainModelEntry, ModelChainConfig } from "../src/contracts.js";
-import { closeDatabase, openDatabase, getDatabase } from "../src/db/index.js";
+import { closeDatabase, openDatabase, getDatabase, getRawSqlClient } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { getAllModels, getModelByName, updateModel } from "../src/db/repository.js";
@@ -44,15 +44,8 @@ afterEach(async () => {
   }
 });
 
-/** Structural view of the raw-SQL methods on the Drizzle connection, for tests. */
-interface RawSqlDb {
-  all(query: ReturnType<typeof sql>): Promise<unknown[]>;
-  get(query: ReturnType<typeof sql>): Promise<unknown>;
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
-
-function raw(): RawSqlDb {
-  return getDatabase() as unknown as RawSqlDb;
+function raw() {
+  return getRawSqlClient();
 }
 
 function makeModel(overrides: Partial<GatewayModelConfig> & { name: string }): GatewayModelConfig {
@@ -214,7 +207,7 @@ describe("Migration 006 — backfill from supports_image_input", () => {
     const upTo005 = allMigrations.filter((m) => m.version <= 5);
     await runMigrations(db, upTo005);
 
-    const raw = getDatabase() as unknown as RawSqlDb;
+    const raw = getRawSqlClient();
     await raw.run(sql`
       INSERT INTO models (
          name, upstream_model, base_url, api_key_env, owned_by, created,

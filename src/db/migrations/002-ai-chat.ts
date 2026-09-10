@@ -8,10 +8,9 @@ import type { Migration } from "./index.js";
 export const migration002AiChat: Migration = {
   version: 2,
   name: "ai_chat_schema",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_sessions (
         id            TEXT    PRIMARY KEY,
         user_id       TEXT    NOT NULL,
@@ -20,12 +19,12 @@ export const migration002AiChat: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_sessions_user_updated
       ON ai_chat_sessions(user_id, updated_at DESC, id DESC)
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE TABLE IF NOT EXISTS ai_chat_messages (
         id                  TEXT    PRIMARY KEY,
         session_id          TEXT    NOT NULL,
@@ -44,7 +43,7 @@ export const migration002AiChat: Migration = {
       )
     `);
 
-    await raw.run(sql`
+    await client.run(sql`
       CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_session_created
       ON ai_chat_messages(session_id, created_at ASC, id ASC)
     `);

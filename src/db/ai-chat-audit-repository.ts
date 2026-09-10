@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 
-import { getDatabase, type DrizzleDb } from "./client.js";
+import { getRawSqlClient } from "./client.js";
+import type { RawSqlClient } from "./raw-client.js";
 
 export interface AiChatAuditEventRow {
   id: string;
@@ -16,17 +17,8 @@ export interface AiChatAuditEventRow {
   response_redacted: 0 | 1;
 }
 
-/**
- * Structural view of the raw-SQL insert/run methods needed by this repository.
- * See `src/db/migrations/index.ts` for why the union requires a structural cast.
- */
-interface RawSqlDb {
-  run(query: ReturnType<typeof sql>): Promise<unknown>;
-}
-
 export async function insertAiChatAuditEvent(row: AiChatAuditEventRow): Promise<void> {
-  const db = getDatabase();
-  const raw = db as unknown as RawSqlDb;
+  const raw = getRawSqlClient();
   await raw.run(sql`
     INSERT INTO ai_chat_audit_events (
       id, actor, action, request_id, session_id, outcome, timestamp, retry_count, error_class,
@@ -36,10 +28,7 @@ export async function insertAiChatAuditEvent(row: AiChatAuditEventRow): Promise<
 }
 
 /** Read a single audit-event row by id (raw SQL helper for tests/admin). */
-export async function findAuditEventById(db: DrizzleDb, id: string): Promise<AiChatAuditEventRow | null> {
-  const raw = db as unknown as {
-    all(query: ReturnType<typeof sql>): Promise<AiChatAuditEventRow[]>;
-  };
-  const rows = await raw.all(sql`SELECT * FROM ai_chat_audit_events WHERE id = ${id}`);
+export async function findAuditEventById(client: RawSqlClient, id: string): Promise<AiChatAuditEventRow | null> {
+  const rows = await client.all<AiChatAuditEventRow>(sql`SELECT * FROM ai_chat_audit_events WHERE id = ${id}`);
   return rows[0] ?? null;
 }

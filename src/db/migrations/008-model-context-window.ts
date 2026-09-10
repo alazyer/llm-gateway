@@ -19,10 +19,9 @@ import type { Migration } from "./index.js";
 export const migration008ModelContextWindow: Migration = {
   version: 8,
   name: "model_context_window",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE models ADD COLUMN max_input_tokens INTEGER
     `);
   },

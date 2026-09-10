@@ -22,10 +22,9 @@ import type { Migration } from "./index.js";
 export const migration009ModelUpstreamSurface: Migration = {
   version: 9,
   name: "model_upstream_surface",
-  async up(db) {
-    const raw = db as unknown as { run(query: ReturnType<typeof sql>): Promise<unknown> };
+  async up(client) {
 
-    await raw.run(sql`
+    await client.run(sql`
       ALTER TABLE models ADD COLUMN upstream_surface TEXT NOT NULL DEFAULT 'chat-completions'
     `);
   },
