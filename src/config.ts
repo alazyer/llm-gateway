@@ -115,6 +115,7 @@ const yamlGatewaySchema = z.object({
   copilot_proxy_max_inflight_per_connection: z.coerce.number().int().positive().default(4),
   copilot_proxy_allowed_prefixes: z.array(z.string().trim().min(1)).default(["copilot-"]),
   copilot_proxy_max_tokens: z.coerce.number().int().positive().default(10_000),
+  copilot_proxy_max_payload_bytes: z.coerce.number().int().positive().default(1_048_576),
   rate_limit_rpm: z.coerce.number().int().nonnegative().default(60),
   circuit_breaker_failure_threshold: z.coerce.number().int().positive().default(5),
   circuit_breaker_cooldown_ms: z.coerce.number().int().positive().default(30000),
@@ -358,6 +359,7 @@ export interface CopilotProxyConfig {
   maxInflightPerConnection: number;
   allowedPrefixes: string[];
   maxTokens: number;
+  maxPayloadBytes: number;
 }
 
 export interface CopilotImportModelFilter {
@@ -384,6 +386,7 @@ export const DEFAULT_COPILOT_PROXY_CONFIG: CopilotProxyConfig = {
   maxInflightPerConnection: 4,
   allowedPrefixes: ["copilot-"],
   maxTokens: 10_000,
+  maxPayloadBytes: 1_048_576,
 };
 
 export const DEFAULT_COPILOT_IMPORT_CONFIG: CopilotImportConfig = {
@@ -613,6 +616,7 @@ function loadYamlConfig(
       maxInflightPerConnection: parsed.copilot_proxy_max_inflight_per_connection,
       allowedPrefixes: parsed.copilot_proxy_allowed_prefixes,
       maxTokens: parsed.copilot_proxy_max_tokens,
+      maxPayloadBytes: parsed.copilot_proxy_max_payload_bytes,
     },
     rateLimitRpm: parsed.rate_limit_rpm,
     circuitBreakerFailureThreshold: parsed.circuit_breaker_failure_threshold,

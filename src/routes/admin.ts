@@ -138,6 +138,7 @@ interface GatewayConfigInfo {
   copilot_proxy_heartbeat_timeout_ms: number;
   copilot_proxy_max_inflight_per_connection: number;
   copilot_proxy_allowed_prefixes: string[];
+  copilot_proxy_max_payload_bytes: number;
   workspace_enabled: boolean;
   rate_limit_rpm: number;
   copilot_import_enabled: boolean;
@@ -234,6 +235,7 @@ const patchGatewayConfigSchema = z.object({
   copilot_proxy_heartbeat_timeout_ms: z.number().int().positive().optional(),
   copilot_proxy_max_inflight_per_connection: z.number().int().positive().optional(),
   copilot_proxy_allowed_prefixes: z.array(z.string()).optional(),
+  copilot_proxy_max_payload_bytes: z.number().int().positive().optional(),
   workspace_enabled: z.boolean().optional(),
   rate_limit_rpm: z.number().int().nonnegative().optional(),
   copilot_import_enabled: z.boolean().optional(),
@@ -299,6 +301,7 @@ const RESTART_REQUIRED_FIELDS: ReadonlySet<string> = new Set([
   "copilot_proxy_heartbeat_timeout_ms",
   "copilot_proxy_max_inflight_per_connection",
   "copilot_proxy_allowed_prefixes",
+  "copilot_proxy_max_payload_bytes",
   "workspace_enabled",
   "copilot_import_enabled",
   "copilot_import_model_filter",
@@ -369,6 +372,8 @@ function liveRestartRequiredValue(field: string, config: AppConfig): unknown {
       return config.copilotProxy?.maxInflightPerConnection;
     case "copilot_proxy_allowed_prefixes":
       return serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? []);
+    case "copilot_proxy_max_payload_bytes":
+      return config.copilotProxy?.maxPayloadBytes;
     case "workspace_enabled":
       return boolToInt(config.workspace.enabled);
     case "copilot_import_enabled":
@@ -567,6 +572,7 @@ function buildGatewayConfigInfo(row: GatewayConfigRead): GatewayConfigInfo {
     copilot_proxy_heartbeat_timeout_ms: row.copilot_proxy_heartbeat_timeout_ms,
     copilot_proxy_max_inflight_per_connection: row.copilot_proxy_max_inflight_per_connection,
     copilot_proxy_allowed_prefixes: parseStringArray(row.copilot_proxy_allowed_prefixes),
+    copilot_proxy_max_payload_bytes: row.copilot_proxy_max_payload_bytes,
     workspace_enabled: row.workspace_enabled === 1,
     rate_limit_rpm: row.rate_limit_rpm,
     copilot_import_enabled: row.copilot_import_enabled === 1,
@@ -1181,6 +1187,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
     if (body.copilot_proxy_allowed_prefixes !== undefined) {
       partial.copilot_proxy_allowed_prefixes = serialisePrefixes(body.copilot_proxy_allowed_prefixes);
+    }
+    if (body.copilot_proxy_max_payload_bytes !== undefined) {
+      partial.copilot_proxy_max_payload_bytes = body.copilot_proxy_max_payload_bytes;
     }
     if (body.workspace_enabled !== undefined) {
       partial.workspace_enabled = boolToInt(body.workspace_enabled);

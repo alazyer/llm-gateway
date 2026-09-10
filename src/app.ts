@@ -204,7 +204,6 @@ export function createApp(options: CreateAppOptions) {
     tokenTtlSeconds: copilotProxyConfig.tokenTtlSeconds,
     maxTokens: copilotProxyConfig.maxTokens,
   });
-  const copilotProxyRegistry = new CopilotProxyConnectionRegistry({ allowedPrefixes: copilotProxyConfig.allowedPrefixes });
   // Select the workspace storage backend. DB-backed persistence is opt-in via
   // `WORKSPACE_STORAGE_BACKEND=db`; the default is in-memory (current behavior).
   // The seam is already gated by `config.workspace.enabled` at the registration
@@ -243,6 +242,12 @@ export function createApp(options: CreateAppOptions) {
         "apiKey",
       ],
     },
+  });
+
+  const copilotProxyRegistry = new CopilotProxyConnectionRegistry({
+    allowedPrefixes: copilotProxyConfig.allowedPrefixes,
+    maxInflightPerConnection: copilotProxyConfig.maxInflightPerConnection,
+    logger: app.log,
   });
 
   if (config.corsOrigin) {
@@ -476,7 +481,9 @@ export function createApp(options: CreateAppOptions) {
   });
 
   if (copilotProxyConfig.enabled) {
-    void app.register(websocket);
+    void app.register(websocket, {
+      options: { maxPayload: copilotProxyConfig.maxPayloadBytes },
+    });
     app.after((error) => {
       if (error) {
         throw error;

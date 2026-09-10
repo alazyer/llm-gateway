@@ -13,6 +13,7 @@ import { migration010GatewayConfigFeatureFlags } from "./010-gateway-config-feat
 import { migration011GatewayConfigResilience } from "./011-gateway-config-resilience.js";
 import { migration012WorkspacePersistence } from "./012-workspace-persistence.js";
 import { migration013PostgresBaseline } from "./013-postgres-baseline.js";
+import { migration014CopilotProxyMaxPayload } from "./014-copilot-proxy-max-payload.js";
 
 /**
  * Ordered list of all known migrations.
@@ -36,4 +37,5 @@ export const allMigrations: Migration[] = [
   migration011GatewayConfigResilience,
   migration012WorkspacePersistence,
   migration013PostgresBaseline,
+  migration014CopilotProxyMaxPayload,
 ];

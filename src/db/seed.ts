@@ -148,6 +148,7 @@ export async function seedFromConfig(config: AppConfig): Promise<void> {
       copilot_proxy_heartbeat_timeout_ms: config.copilotProxy?.heartbeatTimeoutMs ?? 10000,
       copilot_proxy_max_inflight_per_connection: config.copilotProxy?.maxInflightPerConnection ?? 4,
       copilot_proxy_allowed_prefixes: serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? ["copilot-"]),
+      copilot_proxy_max_payload_bytes: config.copilotProxy?.maxPayloadBytes ?? 1_048_576,
       workspace_enabled: boolToInt(config.workspace.enabled),
       rate_limit_rpm: config.rateLimitRpm,
       copilot_import_enabled: boolToInt(config.copilotImport?.enabled ?? false),

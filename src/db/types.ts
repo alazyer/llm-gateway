@@ -74,6 +74,7 @@ export interface GatewayConfigRow {
   copilot_proxy_heartbeat_timeout_ms: number;
   copilot_proxy_max_inflight_per_connection: number;
   copilot_proxy_allowed_prefixes: string;
+  copilot_proxy_max_payload_bytes: number;
   workspace_enabled: number;
   rate_limit_rpm: number;
   copilot_import_enabled: number;

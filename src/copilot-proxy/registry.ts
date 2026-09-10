@@ -1,3 +1,4 @@
+import type { FastifyBaseLogger } from "fastify";
 import type {
   CopilotProxyGatewayMessage,
   CopilotProxyModel,
@@ -125,12 +126,21 @@ export class CopilotProxyConnectionRegistry {
   private readonly pendingRequests = new Map<string, PendingCopilotProxyRequest>();
   private readonly allowedPrefixes: readonly string[];
   private readonly persistenceEnabled: boolean;
+  private readonly maxInflightPerConnection: number;
+  private readonly logger: FastifyBaseLogger | undefined;
 
   public constructor(
-    options: { allowedPrefixes?: readonly string[]; persistenceEnabled?: boolean } = {},
+    options: {
+      allowedPrefixes?: readonly string[];
+      persistenceEnabled?: boolean;
+      maxInflightPerConnection?: number;
+      logger?: FastifyBaseLogger;
+    } = {},
   ) {
     this.allowedPrefixes = options.allowedPrefixes ?? ["copilot-"];
     this.persistenceEnabled = options.persistenceEnabled ?? false;
+    this.maxInflightPerConnection = options.maxInflightPerConnection ?? 4;
+    this.logger = options.logger;
   }
 
   public addConnection(
@@ -252,7 +262,10 @@ export class CopilotProxyConnectionRegistry {
 
   public selectConnectionForModel(modelId: string): string | undefined {
     const candidates = [...this.connections.values()].filter(
-      (connection) => connection.status === "healthy" && connection.models.has(modelId),
+      (connection) =>
+        connection.status === "healthy" &&
+        connection.models.has(modelId) &&
+        connection.inFlight < this.maxInflightPerConnection,
     );
 
     candidates.sort((left, right) => left.inFlight - right.inFlight);
@@ -283,6 +296,10 @@ export class CopilotProxyConnectionRegistry {
 
     const connection = this.connections.get(connectionId);
     if (!connection?.sendMessage) {
+      return undefined;
+    }
+
+    if (connection.inFlight >= this.maxInflightPerConnection) {
       return undefined;
     }
 
@@ -421,11 +438,18 @@ export class CopilotProxyConnectionRegistry {
           await recalculateChainStatus(chainName);
         }
       } catch (error) {
-        console.error(
-          `[registry] Failed to persist model registration for ${model.id}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+        if (this.logger) {
+          this.logger.error(
+            { modelId: model.id, error: error instanceof Error ? error.message : String(error) },
+            "Failed to persist model registration",
+          );
+        } else {
+          console.error(
+            `[registry] Failed to persist model registration for ${model.id}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
       }
     }
   }
@@ -460,11 +484,18 @@ export class CopilotProxyConnectionRegistry {
         await recalculateChainStatus(chainName);
       }
     } catch (error) {
-      console.error(
-        `[registry] Failed to persist disconnect for connection ${connectionId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      if (this.logger) {
+        this.logger.error(
+          { connectionId, error: error instanceof Error ? error.message : String(error) },
+          "Failed to persist disconnect",
+        );
+      } else {
+        console.error(
+          `[registry] Failed to persist disconnect for connection ${connectionId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
     }
   }
 }

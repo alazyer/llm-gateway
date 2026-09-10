@@ -85,6 +85,7 @@ function createDefaultGatewayConfigRow(): GatewayConfigRow {
     copilot_proxy_heartbeat_timeout_ms: 10000,
     copilot_proxy_max_inflight_per_connection: 4,
     copilot_proxy_allowed_prefixes: "[\"copilot-\"]",
+    copilot_proxy_max_payload_bytes: 1_048_576,
     workspace_enabled: 0,
     // Reconciled with the gateway-auth-hardening spec (default 60). NOT breaking:
     // the limiter is inert without `gateway_auth_token_env` configured, so an
@@ -408,6 +409,7 @@ export async function applyDatabaseFallbackConfig(
       // The DB gateway_config row does not store a max_tokens column; carry
       // the cap resolved from YAML/env (default 10,000) through the DB fallback.
       maxTokens: baseConfig.copilotProxy?.maxTokens ?? 10_000,
+      maxPayloadBytes: gatewayConfig.copilot_proxy_max_payload_bytes,
     },
     workspace: {
       enabled: gatewayConfig.workspaceEnabled,
