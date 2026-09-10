@@ -1,0 +1,36 @@
+## Why
+
+The gateway exposes three inference surfaces — Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), and Chat Completions (`/v1/chat/completions`) — plus an admin API for model/chain/gateway-config CRUD. Today only the Responses surface parser uses Zod schemas for request-body validation (`src/routes/request-parsers.ts:35–52`). The Anthropic Messages and Chat Completions parsers fall back to manual `typeof` + `isRecordOrArray` checks (`request-parsers.ts:161–218`), and the issue description states the admin API mutation routes have no schema validation at all.
+
+On closer inspection, the admin API routes in `src/routes/admin.ts` **already** use Zod schemas for every mutation endpoint (model create/update, chain create/update, gateway-config patch — `admin.ts:163–252`) via a shared `parseBody` helper (`admin.ts:264–280`). The admin-workspaces routes (`src/routes/admin-workspaces.ts`) **also** already use Zod schemas for workspace create/update, model-config, token creation, and member updates (`admin-workspaces.ts:17–44`). So the admin-side gap is not "no validation" — it is **inconsistency**: three independent `formatZodError` functions exist (one per file), each producing a different error-message prefix and shape. The inference-surface gap is real: the Anthropic Messages and Chat Completions parsers use ad-hoc structural checks instead of Zod schemas, producing generic 400 error messages without field-level detail.
+
+This change closes both gaps:
+
+1. **Inference-surface parity:** replace the manual `typeof` checks in `parseAnthropicMessagesRequest` and `parseChatCompletionsRequest` with Zod schemas, so all three surfaces produce the same structured, field-level validation error format.
+2. **Error-response standardization:** unify the three independent `formatZodError` functions into a single shared utility, so every Zod-validation surface — inference and admin — returns the same error body shape: `{ "error": { "message": "<field>: <detail>; ...", "type": "invalid_request_error" } }`.
+
+## What Changes
+
+- **Anthropic Messages parser → Zod.** `parseAnthropicMessagesRequest` (`request-parsers.ts:161–182`) SHALL be replaced with a Zod schema that validates the Anthropic Messages request body: `model` (string, optional at parse, resolved later), `messages` (non-empty array of `AnthropicMessage`), `system`, `max_tokens`, `temperature`, `top_p`, `stream`, `metadata`, `tools`, `tool_choice`, `stop_sequences` — all typed per `AnthropicMessagesRequest` in `src/contracts.ts`. The schema SHALL use `.passthrough()` to preserve the existing behavior of forwarding unknown fields to the translator (the translation layer, not the parser, owns the unknown-field policy).
+- **Chat Completions parser → Zod.** `parseChatCompletionsRequest` (`request-parsers.ts:184–218`) SHALL be replaced with a Zod schema that validates the Chat Completions request body: `model` (string, optional at parse), `messages` (non-empty array of `ChatMessage`), `stream`, `temperature`, `top_p`, `max_completion_tokens`, `user`, `metadata`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls` — all typed per `ChatCompletionRequest` in `src/contracts.ts`. The schema SHALL use `.passthrough()` for the same reason.
+- **Shared `formatZodError`.** The three independent `formatZodError` functions (`request-parsers.ts:329–336`, `admin.ts:255–261`, `admin-workspaces.ts:350–356`) SHALL be consolidated into a single shared utility. The unified format SHALL be: `"Invalid request: <path>: <message>; <path>: <message>; ..."`. Each surface's error-response builder SHALL render this string into the surface's native error envelope (`{ error: { message, type: "invalid_request_error" } }` for OpenAI/Anthropic surfaces; `{ error: { message, type: "invalid_request_error" } }` for admin surfaces — already the shape used by `admin.ts`'s `parseBody`).
+- **No behavioral change to valid requests.** The Zod schemas for Anthropic Messages and Chat Completions SHALL accept every request body that the current manual checks accept. The `model` field remains optional at parse time and resolved later by `normalizeOptionalString`, matching the existing pattern. The schema `.passthrough()` mode preserves the current behavior of forwarding the full body to the translator.
+
+## Capabilities
+
+### New Capabilities
+- `zod-validation-admin-paths`: defines the requirement that all three inference-surface parsers and all admin API mutation endpoints SHALL use Zod schemas for request-body validation, and that validation errors SHALL be rendered through a single shared `formatZodError` utility producing a consistent error body shape across all surfaces.
+
+### Modified Capabilities
+- `responses-route-split`: the Anthropic Messages and Chat Completions parsers in `src/routes/request-parsers.ts` gain Zod schemas replacing the manual `typeof` checks. The Responses parser's existing Zod schema is unchanged; only its `formatZodError` is replaced by the shared utility.
+- `admin-api`: the `formatZodError` in `src/routes/admin.ts` is replaced by the shared utility. The existing Zod schemas (`createModelSchema`, `updateModelSchema`, `createChainSchema`, `updateChainSchema`, `patchGatewayConfigSchema`) are unchanged — only the error formatter and `parseBody` error shape are standardized.
+- `workspace-rbac`: the `formatZodError` in `src/routes/admin-workspaces.ts` is replaced by the shared utility. The existing Zod schemas (`createWorkspaceSchema`, `updateWorkspaceSchema`, `modelConfigSchema`, `createTokenSchema`, `updateMemberSchema`) are unchanged.
+
+## Impact
+
+- **`src/routes/request-parsers.ts`**: `parseAnthropicMessagesRequest` and `parseChatCompletionsRequest` rewritten to use Zod schemas; local `formatZodError` replaced by the shared utility import.
+- **`src/routes/admin.ts`**: local `formatZodError` replaced by the shared utility import; `parseBody` error shape standardized (the existing shape is already close — only the message-prefix convention changes if different).
+- **`src/routes/admin-workspaces.ts`**: local `formatZodError` replaced by the shared utility import.
+- **New file** (location TBD by Planner): a shared `formatZodError` utility module, imported by the three files above. Candidate: `src/routes/zod-error.ts` or extend `src/routes/shared.ts`.
+- **Backward compatibility**: valid requests are unaffected — the Zod schemas accept everything the manual checks accepted. Invalid requests that previously received a generic `"Request body must be an object."` now receive a field-level `"messages: Required; model: Expected string, received number"` style error. This is an improvement, not a breaking change — the status code (400) is unchanged; only the error body is more informative.
+- **Non-goals**: deep validation of message content (e.g. validating every `AnthropicMessageBlock` variant to the field level) — the schemas validate structural shape (type, array-ness, role enum), not semantic content; the translator and upstream own semantic validation. Changing the admin Zod schemas themselves (field constraints, defaults) — only the error formatter is unified. Adding Zod validation to GET or DELETE endpoints that take no body — those endpoints have no body to validate.
