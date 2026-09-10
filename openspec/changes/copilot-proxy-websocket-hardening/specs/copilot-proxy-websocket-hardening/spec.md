@@ -3,7 +3,7 @@
 ## Purpose
 Enforce WebSocket frame size limits, structured error logging in the registry persistence layer, and `maxInflightPerConnection` enforcement in request dispatch for the Copilot proxy.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Gateway SHALL enforce a maximum WebSocket payload size
 The gateway SHALL configure a `maxPayload` byte limit on the `@fastify/websocket` plugin's `WebSocket.Server` so that oversized frames are rejected by the `ws` library before the `message` event fires. The limit SHALL be configurable via `copilot_proxy_max_payload_bytes` with a default of 1,048,576 bytes (1 MiB). The `maxPayload` is set at the plugin level and applies to all WebSocket routes. Operators adding a second WebSocket route with different size needs MUST revisit the `maxPayload` value.

@@ -41,6 +41,7 @@ interface GatewayConfigView {
   copilotProxyMaxInflightPerConnection: number;
   /** Already-parsed array (Drizzle JSON mode); may be a string for legacy rows. */
   copilotProxyAllowedPrefixes: string[] | string;
+  copilotProxyMaxPayloadBytes: number;
   workspaceEnabled: boolean;
   rateLimitRpm: number;
   copilotImportEnabled: boolean;
@@ -124,6 +125,7 @@ function mapGatewayConfigView(row: GatewayConfigRow): GatewayConfigView {
     copilotProxyHeartbeatTimeoutMs: row.copilot_proxy_heartbeat_timeout_ms,
     copilotProxyMaxInflightPerConnection: row.copilot_proxy_max_inflight_per_connection,
     copilotProxyAllowedPrefixes: row.copilot_proxy_allowed_prefixes,
+    copilotProxyMaxPayloadBytes: row.copilot_proxy_max_payload_bytes,
     workspaceEnabled: fromSqlBool(row.workspace_enabled),
     rateLimitRpm: row.rate_limit_rpm,
     copilotImportEnabled: fromSqlBool(row.copilot_import_enabled),
@@ -409,7 +411,7 @@ export async function applyDatabaseFallbackConfig(
       // The DB gateway_config row does not store a max_tokens column; carry
       // the cap resolved from YAML/env (default 10,000) through the DB fallback.
       maxTokens: baseConfig.copilotProxy?.maxTokens ?? 10_000,
-      maxPayloadBytes: gatewayConfig.copilot_proxy_max_payload_bytes,
+      maxPayloadBytes: gatewayConfig.copilotProxyMaxPayloadBytes,
     },
     workspace: {
       enabled: gatewayConfig.workspaceEnabled,

@@ -68,11 +68,11 @@ function makeMockLogger(): FastifyBaseLogger & { error: ReturnType<typeof vi.fn>
 
 let tempDir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-logging-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
 afterEach(() => {
@@ -83,7 +83,7 @@ afterEach(() => {
 });
 
 describe("CopilotProxyConnectionRegistry structured logging", () => {
-  it("logs persistence errors via Fastify logger (S4)", () => {
+  it("logs persistence errors via Fastify logger (S4)", async () => {
     const logger = makeMockLogger();
     const registry = new CopilotProxyConnectionRegistry({
       persistenceEnabled: true,
@@ -92,7 +92,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
 
     registry.addConnection("conn-1");
 
-    insertModel(
+    await insertModel(
       makeModel({
         name: "copilot-gpt-4o",
         source: "static",
@@ -100,7 +100,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
       }),
     );
 
-    expect(() => registry.replaceRegistration("conn-1", [copilotModel])).not.toThrow();
+    await expect(registry.replaceRegistration("conn-1", [copilotModel])).resolves.not.toThrow();
 
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -111,7 +111,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
     );
   });
 
-  it("logs disconnect persistence errors via Fastify logger (S6)", () => {
+  it("logs disconnect persistence errors via Fastify logger (S6)", async () => {
     const logger = makeMockLogger();
     const registry = new CopilotProxyConnectionRegistry({
       persistenceEnabled: true,
@@ -119,13 +119,13 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
     });
 
     registry.addConnection("conn-1");
-    registry.replaceRegistration("conn-1", [copilotModel]);
+    await registry.replaceRegistration("conn-1", [copilotModel]);
 
-    expect(getModelsByConnection("conn-1").length).toBeGreaterThan(0);
+    expect((await getModelsByConnection("conn-1")).length).toBeGreaterThan(0);
 
     closeDatabase();
 
-    expect(() => registry.removeConnection("conn-1")).not.toThrow();
+    await expect(registry.removeConnection("conn-1")).resolves.not.toThrow();
 
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -136,7 +136,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
     );
   });
 
-  it("falls back to console.error when no logger is provided (S5)", () => {
+  it("falls back to console.error when no logger is provided (S5)", async () => {
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const registry = new CopilotProxyConnectionRegistry({
@@ -145,7 +145,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
 
     registry.addConnection("conn-1");
 
-    insertModel(
+    await insertModel(
       makeModel({
         name: "copilot-gpt-4o",
         source: "static",
@@ -153,7 +153,7 @@ describe("CopilotProxyConnectionRegistry structured logging", () => {
       }),
     );
 
-    expect(() => registry.replaceRegistration("conn-1", [copilotModel])).not.toThrow();
+    await expect(registry.replaceRegistration("conn-1", [copilotModel])).resolves.not.toThrow();
 
     expect(consoleErrorSpy).toHaveBeenCalledWith(
       expect.stringContaining("[registry] Failed to persist model registration for copilot-gpt-4o"),
