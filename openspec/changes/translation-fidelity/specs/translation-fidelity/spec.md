@@ -1,6 +1,8 @@
 ## Purpose
 Define the gateway's translation-fidelity discipline: a request or response field accepted by a surface parser SHALL be mapped through, rejected with HTTP 400, or logged-and-dropped — never silently lost — across the Responses ↔ Chat Completions and Anthropic ↔ Chat Completions translation pivots. Covers the seven silent-data-loss sites identified in the COM-518 audit.
 
+**Implementation status:** all requirements are implemented (commit `916aece`, merged via `f02a45f`). Verified against the codebase on 2026-09-10 — see `proposal.md` § Implementation Status for the per-gap verification table.
+
 ## ADDED Requirements
 
 ### Requirement: Responses request fields with no target-surface equivalent SHALL be rejected or dropped per target surface, not silently lost
