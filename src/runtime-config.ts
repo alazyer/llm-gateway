@@ -54,17 +54,19 @@ interface GatewayConfigView {
 }
 
 /** Coerce a possibly-string legacy JSON column value into an array of strings. */
-function toStringArray(value: string[] | string): string[] {
-  if (Array.isArray(value)) {
+export function toStringArray(value: unknown): string[] {
+  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
     return value;
   }
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
-      return parsed;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+        return parsed;
+      }
+    } catch {
+      // Fall through.
     }
-  } catch {
-    // Fall through.
   }
   return [];
 }
@@ -181,7 +183,7 @@ function parseCorsOrigin(value: string | null): string | string[] | undefined {
  * Accepts either an already-parsed object (Drizzle JSON mode) or a raw JSON
  * string (legacy/default rows).
  */
-function parseModelFilter(value: CopilotImportModelFilter | string): CopilotImportModelFilter {
+export function parseModelFilter(value: unknown): CopilotImportModelFilter {
   const parsed: unknown = typeof value === "string" ? safeJsonParse(value) : value;
   if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
     const obj = parsed as Record<string, unknown>;

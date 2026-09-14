@@ -6,6 +6,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 
 import { constantTimeEquals } from "../auth-compare.js";
+import { extractAuthToken, sendAuthError, isAuthSkippedPath } from "../auth-utils.js";
 import type { WorkspaceToken, TokenScope } from "./entity.js";
 import type { WorkspaceStorage } from "./storage.js";
 
@@ -17,40 +18,6 @@ export interface RegisterWorkspaceAuthOptions {
 }
 
 const WORKSPACE_TOKEN_PREFIX = "wks_";
-
-export function extractWorkspaceToken(request: FastifyRequest): string | undefined {
-  const xApiKey = request.headers["x-api-key"];
-  if (typeof xApiKey === "string" && xApiKey.trim().length > 0) {
-    return xApiKey.trim();
-  }
-
-  if (Array.isArray(xApiKey) && xApiKey.length > 0 && typeof xApiKey[0] === "string") {
-    return xApiKey[0].trim();
-  }
-
-  const authorization = request.headers["authorization"];
-  if (typeof authorization === "string") {
-    const trimmed = authorization.trim();
-    if (trimmed.startsWith("Bearer ")) {
-      const token = trimmed.slice(7).trim();
-      if (token.length > 0) {
-        return token;
-      }
-    }
-  }
-
-  if (Array.isArray(authorization) && authorization.length > 0 && typeof authorization[0] === "string") {
-    const trimmed = authorization[0].trim();
-    if (trimmed.startsWith("Bearer ")) {
-      const token = trimmed.slice(7).trim();
-      if (token.length > 0) {
-        return token;
-      }
-    }
-  }
-
-  return undefined;
-}
 
 function isWorkspaceToken(token: string): boolean {
   return token.startsWith(WORKSPACE_TOKEN_PREFIX);
@@ -79,11 +46,11 @@ export function registerWorkspaceAuth(
     }
 
     // Skip auth for health and OPTIONS
-    if (isAuthSkippedRoute(request.url, request.method)) {
+    if (isAuthSkippedPath(request.url, request.method)) {
       return;
     }
 
-    const providedToken = extractWorkspaceToken(request);
+    const providedToken = extractAuthToken(request);
     if (!providedToken) {
       // If gateway auth is configured and no token provided, reject
       if (options.gatewayAuthToken) {
@@ -127,55 +94,5 @@ export function registerWorkspaceAuth(
         return sendAuthError(reply, request);
       }
     }
-  });
-}
-
-function isAuthSkippedRoute(url: string, method: string): boolean {
-  if (method === "OPTIONS") {
-    return true;
-  }
-
-  const path = url.split("?")[0] ?? "";
-
-  if (path === "/healthz") {
-    return true;
-  }
-
-  // Model listing is public
-  if (path === "/models" || path === "/v1/models") {
-    return true;
-  }
-
-  const segments = path.split("/").filter(Boolean);
-  // /models/:model and /v1/models/:model
-  if (segments.length === 2 && segments[0] === "models") {
-    return true;
-  }
-  if (segments.length === 3 && segments[0] === "v1" && segments[1] === "models") {
-    return true;
-  }
-
-  return false;
-}
-
-function sendAuthError(reply: FastifyReply, request: FastifyRequest): FastifyReply {
-  const path = request.url.split("?")[0] ?? "";
-  const isAnthropic = path === "/v1/messages" || path === "/v1/messages/count_tokens";
-
-  if (isAnthropic) {
-    return reply.code(401).send({
-      type: "error",
-      error: {
-        type: "authentication_error",
-        message: "Invalid or missing authentication token.",
-      },
-    });
-  }
-
-  return reply.code(401).send({
-    error: {
-      message: "Invalid or missing authentication token.",
-      type: "authentication_error",
-    },
   });
 }

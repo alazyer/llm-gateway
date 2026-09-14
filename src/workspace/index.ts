@@ -33,7 +33,6 @@ export {
 
 export {
   registerWorkspaceAuth,
-  extractWorkspaceToken,
   scopeSatisfies,
   type RegisterWorkspaceAuthOptions,
 } from "./auth.js";

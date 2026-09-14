@@ -3,8 +3,7 @@
  * Follows the same pattern as CopilotProxyTokenStore.
  */
 
-import { randomUUID, createHash, randomFillSync } from "node:crypto";
-import { Buffer } from "node:buffer";
+import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 
 import { getRawSqlClient } from "../db/client.js";
@@ -101,13 +100,6 @@ function hashToken(token: string): string {
 
 function createTokenValue(): string {
   return `wks_${randomBytes(24).toString("base64url")}`;
-}
-
-function randomBytes(n: number): Buffer {
-  const buf = Buffer.alloc(n);
-  // Use Node.js crypto.randomFillSync for synchronous random bytes
-  randomFillSync(buf);
-  return buf;
 }
 
 function isoNow(): string {

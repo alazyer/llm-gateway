@@ -15,7 +15,7 @@ import { AiChatRouteError, UpstreamCircuitOpenError } from "../errors.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 import { createIpRateLimiter } from "../rate-limit.js";
-import { setSseHeaders } from "../shared.js";
+import { formatSseEvent, nowMillis, setSseHeaders } from "../shared.js";
 import {
   filterActiveModels,
   findConfiguredModel,
@@ -203,10 +203,6 @@ function extractUserId(request: FastifyRequest): string | null {
     return raw[0].trim();
   }
   return null;
-}
-
-function nowMillis(): number {
-  return Date.now();
 }
 
 function createRequestId(): string {
@@ -752,10 +748,6 @@ async function drainSseStream(stream: ReadableStream<Uint8Array>): Promise<strin
   }
   body += decoder.decode();
   return body;
-}
-
-function sseEvent(event: string, data: Record<string, unknown>): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
 async function ensureOwnedSession(sessionId: string, userId: string): Promise<void> {
@@ -1334,7 +1326,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         .header("connection", "keep-alive");
 
       const frames: string[] = [];
-      frames.push(sseEvent("started", {
+      frames.push(formatSseEvent("started", {
         sessionId,
         messageId: assistantMessageId,
         model: routedModel.stampedModel,
@@ -1342,14 +1334,14 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       }));
       let charsSinceHeartbeat = 0;
       for (const delta of streamResult.deltas) {
-        frames.push(sseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
-        frames.push(sseEvent("delta", { messageId: assistantMessageId, delta }));
+        frames.push(formatSseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
+        frames.push(formatSseEvent("delta", { messageId: assistantMessageId, delta }));
         charsSinceHeartbeat += delta.length;
         if (charsSinceHeartbeat >= STREAM_HEARTBEAT_INTERVAL_CHARS) {
           charsSinceHeartbeat = 0;
         }
       }
-      frames.push(sseEvent("error", toSseErrorPayload(streamResult.error, terminalRequestId)));
+      frames.push(formatSseEvent("error", toSseErrorPayload(streamResult.error, terminalRequestId)));
       return reply.send(Readable.from(frames));
     }
 
@@ -1400,17 +1392,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       .header("connection", "keep-alive");
 
     const frames: string[] = [];
-    frames.push(sseEvent("started", {
+    frames.push(formatSseEvent("started", {
       sessionId,
       messageId: assistantMessageId,
       model: routedModel.stampedModel,
       requestId: terminalRequestId,
     }));
     for (const delta of streamResult.deltas) {
-      frames.push(sseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
-      frames.push(sseEvent("delta", { messageId: assistantMessageId, delta }));
+      frames.push(formatSseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
+      frames.push(formatSseEvent("delta", { messageId: assistantMessageId, delta }));
     }
-    frames.push(sseEvent("completed", {
+    frames.push(formatSseEvent("completed", {
       sessionId,
       messageId: assistantMessageId,
       usage: streamResult.usage ?? null,

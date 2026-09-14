@@ -39,7 +39,7 @@ import {
   parseInputModalities,
   parseOutputModalities,
 } from "../config.js";
-import { refreshRuntimeModels, refreshGatewaySettings } from "../runtime-config.js";
+import { refreshRuntimeModels, refreshGatewaySettings, parseModelFilter, toStringArray } from "../runtime-config.js";
 import { runInTransaction } from "../db/transactions.js";
 import { formatZodError } from "./zod-error.js";
 
@@ -511,50 +511,6 @@ function serialiseModelFilter(filter: {
   return JSON.stringify(filter);
 }
 
-/** Parse a stored value into a string array (defensive; falls back to []).
- *  Accepts either an already-parsed array (Drizzle JSON-mode column) or a JSON string. */
-function parseStringArray(value: unknown): string[] {
-  if (Array.isArray(value) && value.every((v) => typeof v === "string")) {
-    return value;
-  }
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value) as unknown;
-      if (Array.isArray(parsed) && parsed.every((v) => typeof v === "string")) {
-        return parsed;
-      }
-    } catch {
-      // Fall through.
-    }
-  }
-  return [];
-}
-
-/** Parse a stored value into the { include?, exclude? } shape.
- *  Accepts either an already-parsed object (Drizzle JSON-mode column) or a JSON string. */
-function parseModelFilter(value: unknown): { include?: string[]; exclude?: string[] } {
-  let parsed: unknown = value;
-  if (typeof value === "string") {
-    try {
-      parsed = JSON.parse(value) as unknown;
-    } catch {
-      return {};
-    }
-  }
-  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-    const obj = parsed as Record<string, unknown>;
-    const filter: { include?: string[]; exclude?: string[] } = {};
-    if (Array.isArray(obj.include) && obj.include.every((v) => typeof v === "string")) {
-      filter.include = obj.include;
-    }
-    if (Array.isArray(obj.exclude) && obj.exclude.every((v) => typeof v === "string")) {
-      filter.exclude = obj.exclude;
-    }
-    return filter;
-  }
-  return {};
-}
-
 /** Build the web-facing gateway_config info from a DB row (shared by GET + PATCH). */
 function buildGatewayConfigInfo(row: GatewayConfigRead): GatewayConfigInfo {
   return {
@@ -572,7 +528,7 @@ function buildGatewayConfigInfo(row: GatewayConfigRead): GatewayConfigInfo {
     copilot_proxy_heartbeat_interval_ms: row.copilot_proxy_heartbeat_interval_ms,
     copilot_proxy_heartbeat_timeout_ms: row.copilot_proxy_heartbeat_timeout_ms,
     copilot_proxy_max_inflight_per_connection: row.copilot_proxy_max_inflight_per_connection,
-    copilot_proxy_allowed_prefixes: parseStringArray(row.copilot_proxy_allowed_prefixes),
+    copilot_proxy_allowed_prefixes: toStringArray(row.copilot_proxy_allowed_prefixes),
     copilot_proxy_max_payload_bytes: row.copilot_proxy_max_payload_bytes,
     workspace_enabled: row.workspace_enabled === 1,
     rate_limit_rpm: row.rate_limit_rpm,

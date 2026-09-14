@@ -14,6 +14,8 @@ import type { AppConfig, GatewayModelConfig } from "../config.js";
 import type { ModelChainConfig } from "../contracts.js";
 import type { RegisteredCopilotProxyModel } from "../copilot-proxy/registry.js";
 
+const BASE_INSTRUCTIONS = "You are a helpful AI assistant. Follow developer and user instructions, keep responses accurate, and prefer concise plain-text output unless the caller asks for a specific format.";
+
 /**
  * Structural subset of `ResponsesRoutesOptions` the model-record builders read.
  * Defined locally so this module does not import back from `responses.ts`
@@ -97,8 +99,7 @@ function intersectChainModalities<T extends string>(memberLists: readonly (reado
 }
 
 function createModelRecord(model: GatewayModelConfig): ModelRecord {
-  const baseInstructions =
-    "You are a helpful AI assistant. Follow developer and user instructions, keep responses accurate, and prefer concise plain-text output unless the caller asks for a specific format.";
+  const baseInstructions = BASE_INSTRUCTIONS;
 
   const record: ModelRecord = {
     id: model.name,
@@ -138,8 +139,7 @@ function createModelRecord(model: GatewayModelConfig): ModelRecord {
 }
 
 function createCopilotModelRecord(model: RegisteredCopilotProxyModel): ModelRecord {
-  const baseInstructions =
-    "You are a helpful AI assistant. Follow developer and user instructions, keep responses accurate, and prefer concise plain-text output unless the caller asks for a specific format.";
+  const baseInstructions = BASE_INSTRUCTIONS;
 
   return {
     id: model.id,
@@ -179,8 +179,7 @@ function createCopilotModelRecord(model: RegisteredCopilotProxyModel): ModelReco
 }
 
 function createChainModelRecord(chain: ModelChainConfig): ModelRecord {
-  const baseInstructions =
-    "You are a helpful AI assistant. Follow developer and user instructions, keep responses accurate, and prefer concise plain-text output unless the caller asks for a specific format.";
+  const baseInstructions = BASE_INSTRUCTIONS;
 
   return {
     id: `chain-${chain.name}`,
