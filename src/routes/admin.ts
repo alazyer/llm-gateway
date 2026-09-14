@@ -29,6 +29,7 @@ import {
   replaceChainModels,
   recalculateChainStatus,
   getChainsFiltered,
+  getModelStatusesByNames,
 } from "../db/repository.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow } from "../db/types.js";
 import {
@@ -854,18 +855,27 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     const query = request.query as Record<string, string | undefined>;
     const filters = parseListFilters(query);
     const chains = (await getChainsFiltered(filters)) as ChainRead[];
-    const summaries = await Promise.all(chains.map(async (chain) => {
-      const chainModels = (await getChainModels(chain.name)) as ChainModelRead[];
-      const activeCount = (
-        await Promise.all(
-          chainModels.map(async (cm) => {
-            const model = await getModelByName(cm.model_name);
-            return model?.status === "active";
-          }),
-        )
-      ).filter(Boolean).length;
+
+    const chainsWithModels = await Promise.all(
+      chains.map(async (chain) => ({
+        chain,
+        chainModels: (await getChainModels(chain.name)) as ChainModelRead[],
+      })),
+    );
+
+    const allModelNames = chainsWithModels.flatMap(({ chainModels }) =>
+      chainModels.map((cm) => cm.model_name),
+    );
+
+    const statusMap = await getModelStatusesByNames(allModelNames);
+
+    const summaries = chainsWithModels.map(({ chain, chainModels }) => {
+      const activeCount = chainModels.filter(
+        (cm) => statusMap.get(cm.model_name) === "active",
+      ).length;
       return chainRowToSummary(chain, activeCount, chainModels.length);
-    }));
+    });
+
     return reply.send({ chains: summaries });
   });
 
@@ -884,13 +894,8 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     const chainModels = (await getChainModels(name)) as ChainModelRead[];
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of chainModels) {
-      const model = await getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
-    }
+    const modelNames = chainModels.map((cm) => cm.model_name);
+    const modelStatusByName = await getModelStatusesByNames(modelNames);
 
     return reply.send({ chain: chainRowToDetail(chain, chainModels, modelStatusByName) });
   });
@@ -903,9 +908,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     // Validate that all referenced models exist
+    const requestedNames = body.models.map((m) => m.model_name);
+    const modelStatusMap = await getModelStatusesByNames(requestedNames);
     for (const m of body.models) {
-      const model = await getModelByName(m.model_name);
-      if (!model) {
+      if (!modelStatusMap.has(m.model_name)) {
         return reply.code(400).send({
           error: {
             message: `Model '${m.model_name}' not found. Cannot add non-existent model to chain.`,
@@ -954,13 +960,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     await refresh();
     const created = (await getChainByName(body.name)) as ChainRead;
     const createdModels = (await getChainModels(body.name)) as ChainModelRead[];
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of createdModels) {
-      const model = await getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
-    }
+    const modelStatusByName = modelStatusMap;
 
     return reply.code(201).send({ chain: chainRowToDetail(created, createdModels, modelStatusByName) });
   });
@@ -984,10 +984,12 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     // Validate model references if models are being updated
+    let modelStatusMap: Map<string, string> | null = null;
     if (body.models) {
+      const requestedNames = body.models.map((m) => m.model_name);
+      modelStatusMap = await getModelStatusesByNames(requestedNames);
       for (const m of body.models) {
-        const model = await getModelByName(m.model_name);
-        if (!model) {
+        if (!modelStatusMap.has(m.model_name)) {
           return reply.code(400).send({
             error: {
               message: `Model '${m.model_name}' not found. Cannot add non-existent model to chain.`,
@@ -1027,12 +1029,13 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     await refresh();
     const updated = (await getChainByName(name)) as ChainRead;
     const updatedModels = (await getChainModels(name)) as ChainModelRead[];
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of updatedModels) {
-      const model = await getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
+    let modelStatusByName: Map<string, string>;
+    if (modelStatusMap) {
+      modelStatusByName = modelStatusMap;
+    } else {
+      modelStatusByName = await getModelStatusesByNames(
+        updatedModels.map((cm) => cm.model_name),
+      );
     }
 
     return reply.send({ chain: chainRowToDetail(updated, updatedModels, modelStatusByName) });

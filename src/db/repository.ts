@@ -90,6 +90,29 @@ export async function getModelByName(name: string): Promise<ModelRow | null> {
 }
 
 /**
+ * Batch-fetch multiple models by name using a single `IN (...)` query.
+ * Returns rows in unspecified order; missing models are absent from the result.
+ * Empty input short-circuits without querying the DB.
+ */
+export async function getModelsByNames(names: string[]): Promise<ModelRow[]> {
+  if (names.length === 0) return [];
+  const raw = getRawSqlClient();
+  const inList = sql.join(names.map((n) => sql`${n}`), sql`, `);
+  return raw.all(sql`SELECT * FROM models WHERE name IN (${inList})`) as Promise<ModelRow[]>;
+}
+
+/**
+ * Batch-fetch model statuses as a `Map<string, string>` keyed by model name.
+ * Missing models are absent from the Map (`get()` returns `undefined`).
+ * Empty input short-circuits without querying the DB.
+ */
+export async function getModelStatusesByNames(names: string[]): Promise<Map<string, string>> {
+  if (names.length === 0) return new Map();
+  const rows = await getModelsByNames(names);
+  return new Map(rows.map((r) => [r.name, r.status]));
+}
+
+/**
  * Return only models with `status = 'active'`.
  */
 export async function getActiveModels(): Promise<ModelRow[]> {
