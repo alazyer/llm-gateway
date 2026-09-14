@@ -503,10 +503,12 @@ export function createApp(options: CreateAppOptions) {
     fetchFn?: typeof fetch;
     copilotProxyRegistry?: CopilotProxyConnectionRegistry;
     allowedPrefixes?: readonly string[];
+    storage?: import("./workspace/storage.js").WorkspaceStorage;
   } = {
     config,
     copilotProxyRegistry,
     allowedPrefixes: copilotProxyConfig.allowedPrefixes,
+    ...(config.workspace.enabled ? { storage: workspaceStorage } : {}),
   };
 
   if (options.client) {
@@ -518,10 +520,11 @@ export function createApp(options: CreateAppOptions) {
   }
 
   void app.register(responsesRoutes, routeOptions);
-  const aiChatRouteOptions: { config: AppConfig; client?: ChatCompletionsTransport; fetchFn?: typeof fetch } = {
+  const aiChatRouteOptions: { config: AppConfig; client?: ChatCompletionsTransport; fetchFn?: typeof fetch; storage?: import("./workspace/storage.js").WorkspaceStorage } = {
     config,
     ...(options.client ? { client: options.client } : {}),
     ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    ...(config.workspace.enabled ? { storage: workspaceStorage } : {}),
   };
   void app.register(aiChatRoutes, aiChatRouteOptions);
   void app.register(adminRoutes, { config });

@@ -33,6 +33,10 @@ import {
   UpstreamHttpError,
   type ChatCompletionsTransport,
 } from "../src/upstream/chat-completions-client.js";
+import { InMemoryWorkspaceStorage } from "../src/workspace/storage.js";
+import { extractUsageFromBody } from "../src/workspace/usage.js";
+import type { Workspace } from "../src/workspace/entity.js";
+import { translateStream } from "../src/routes/stream-helpers.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -491,5 +495,288 @@ function setSseStyleHeaders(reply: FastifyReply): void {
     .header("cache-control", "no-cache, no-transform")
     .header("connection", "keep-alive")
     .header("x-accel-buffering", "no");
+}
+
+// ---------------------------------------------------------------------------
+// Workspace usage tracking tests
+// ---------------------------------------------------------------------------
+
+/** A response with usage data. */
+function chatCompletionResponseWithUsage(): ChatCompletionResponse {
+  return {
+    id: "chatcmpl-usage",
+    object: "chat.completion",
+    created: 1_718_000_000,
+    model: "glm-5.1-upstream",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: "Hello" },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 100, completion_tokens: 200, total_tokens: 300 },
+  };
+}
+
+/** SSE frames with a final usage chunk. */
+const STREAM_FRAMES_WITH_USAGE = [
+  'data: {"id":"chatcmpl-u","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1-upstream","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}\n\n',
+  'data: {"id":"chatcmpl-u","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1-upstream","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":60,"total_tokens":110}}\n\n',
+  "data: [DONE]\n\n",
+];
+
+/** SSE frames with no usage chunk. */
+const STREAM_FRAMES_NO_USAGE = [
+  'data: {"id":"chatcmpl-nu","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1-upstream","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}\n\n',
+  'data: {"id":"chatcmpl-nu","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1-upstream","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+  "data: [DONE]\n\n",
+];
+
+/** Surface with extractUsage (mirrors all three real surfaces). Uses translateStream
+ * so the translator side-channel can capture usage from the final SSE chunk. */
+const usageSurface: Surface<IdentityParsed> = {
+  format: "openai",
+  parse: (body) => body as IdentityParsed,
+  translatorsFor: () => ({
+    requestToCanonical: (parsed, upstreamModel) =>
+      ({ ...parsed, model: upstreamModel }) as ChatCompletionRequest,
+    responseFromCanonical: (response) => response,
+    streamFromCanonical: (upstream, opts, onUsage) =>
+      translateStream(upstream, opts ?? {}, onUsage),
+  }),
+  extractUsage: (response) =>
+    extractUsageFromBody(response as Record<string, unknown>),
+};
+
+async function createTestWorkspace(): Promise<{ storage: InMemoryWorkspaceStorage; workspace: Workspace }> {
+  const storage = new InMemoryWorkspaceStorage();
+  const workspace = await storage.createWorkspace({
+    name: "test",
+    displayName: "Test",
+    ownerId: "owner",
+  });
+  return { storage, workspace };
+}
+
+function buildAppWithUsage(opts: {
+  storage: InMemoryWorkspaceStorage;
+  workspace: Workspace;
+  getClient?: (m: GatewayModelConfig) => ChatCompletionsTransport;
+  surface?: Surface<IdentityParsed>;
+}): { app: FastifyInstance; storage: InMemoryWorkspaceStorage } {
+  const getClient = opts.getClient ?? (() => fakeTransport());
+  const app = Fastify({ logger: false });
+  const pipeline = createRequestPipeline({
+    config,
+    log: app.log,
+    getClient: (m) => getClient(m),
+    unknownFieldCounters: new Map(),
+    storage: opts.storage,
+  });
+  app.post("/", async (request: FastifyRequest<{ Body: unknown }>, reply: FastifyReply) => {
+    request.workspace = opts.workspace;
+    return pipeline.handle(opts.surface ?? usageSurface, request, reply);
+  });
+  return { app, storage: opts.storage };
+}
+
+describe("request pipeline — workspace usage tracking", () => {
+  it("records non-streaming usage with real token counts", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ response: chatCompletionResponseWithUsage() }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const summary = await storage.getUsageSummary(
+        workspace.id,
+        "2000-01-01T00:00:00.000Z",
+        "2999-12-31T23:59:59.999Z",
+      );
+      expect(summary.totalRequests).toBe(1);
+      expect(summary.totalPromptTokens).toBe(100);
+      expect(summary.totalCompletionTokens).toBe(200);
+      expect(summary.totalTokens).toBe(300);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records zeros when upstream response has no usage object", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const responseNoUsage: ChatCompletionResponse = {
+      ...chatCompletionResponseWithUsage(),
+      usage: undefined,
+    };
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ response: responseNoUsage }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const summary = await storage.getUsageSummary(
+        workspace.id,
+        "2000-01-01T00:00:00.000Z",
+        "2999-12-31T23:59:59.999Z",
+      );
+      expect(summary.totalRequests).toBe(1);
+      expect(summary.totalPromptTokens).toBe(0);
+      expect(summary.totalCompletionTokens).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records streaming usage via translator side-channel", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ stream: sseStream(STREAM_FRAMES_WITH_USAGE) }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", stream: true, messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const summary = await storage.getUsageSummary(
+        workspace.id,
+        "2000-01-01T00:00:00.000Z",
+        "2999-12-31T23:59:59.999Z",
+      );
+      expect(summary.totalRequests).toBe(1);
+      expect(summary.totalPromptTokens).toBe(50);
+      expect(summary.totalCompletionTokens).toBe(60);
+      expect(summary.totalTokens).toBe(110);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records zeros when streaming has no usage chunk (finally fallback)", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ stream: sseStream(STREAM_FRAMES_NO_USAGE) }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", stream: true, messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const summary = await storage.getUsageSummary(
+        workspace.id,
+        "2000-01-01T00:00:00.000Z",
+        "2999-12-31T23:59:59.999Z",
+      );
+      expect(summary.totalRequests).toBe(1);
+      expect(summary.totalPromptTokens).toBe(0);
+      expect(summary.totalCompletionTokens).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not double-record: onResponse hook skips when pipeline recorded", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ response: chatCompletionResponseWithUsage() }),
+    });
+
+    // Register the onResponse hook (same as registerUsageTracking)
+    registerUsageTrackingHook(app, storage);
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const summary = await storage.getUsageSummary(
+        workspace.id,
+        "2000-01-01T00:00:00.000Z",
+        "2999-12-31T23:59:59.999Z",
+      );
+      // Only 1 record (pipeline recorded real usage, hook skipped via dedup).
+      expect(summary.totalRequests).toBe(1);
+      expect(summary.totalPromptTokens).toBe(100);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("still returns 200 when storage.recordUsage throws", async () => {
+    const { storage, workspace } = await createTestWorkspace();
+    const recordUsageSpy = vi.spyOn(storage, "recordUsage").mockRejectedValue(new Error("DB down"));
+    const { app } = buildAppWithUsage({
+      storage,
+      workspace,
+      getClient: () => fakeTransport({ response: chatCompletionResponseWithUsage() }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(recordUsageSpy).toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+/** Helper: register the onResponse usage tracking hook on a Fastify app. */
+function registerUsageTrackingHook(app: FastifyInstance, storage: InMemoryWorkspaceStorage): void {
+  app.addHook("onResponse", async (request: FastifyRequest) => {
+    if (!request.workspace) return;
+    if (request.usageRecorded) return;
+    const path = request.url.split("?")[0] ?? "";
+    const body = request.body as Record<string, unknown> | undefined;
+    const model = typeof body?.["model"] === "string" ? body["model"] : "unknown";
+    await storage.recordUsage({
+      workspaceId: request.workspace.id,
+      model,
+      route: path,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+    });
+  });
 }
 

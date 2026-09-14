@@ -22,6 +22,8 @@ import {
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
 } from "./model-resolution.js";
 import { sendRouteError } from "./error-senders.js";
+import { recordRequestUsage } from "../workspace/usage.js";
+import type { WorkspaceStorage } from "../workspace/storage.js";
 import { runInTransaction } from "../db/transactions.js";
 
 import {
@@ -189,6 +191,7 @@ interface AiChatRoutesOptions {
   config: AppConfig;
   client?: ChatCompletionsTransport;
   fetchFn?: typeof fetch;
+  storage?: WorkspaceStorage;
 }
 
 function extractUserId(request: FastifyRequest): string | null {
@@ -1141,6 +1144,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
       const assistantMessageId = randomUUID();
 
+      if (request.workspace && options.storage) {
+        try {
+          recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+            promptTokens: inputTokens ?? 0,
+            completionTokens: outputTokens ?? 0,
+            totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
+          });
+          request.usageRecorded = true;
+        } catch (error) {
+          request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+        }
+      }
+
       await insertAiChatMessage({
         id: assistantMessageId,
         session_id: sessionId,
@@ -1248,6 +1264,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       };
     } else {
       streamResult = parseUpstreamStreamPayload(upstream.body);
+    }
+
+    if (request.workspace && options.storage) {
+      try {
+        recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+          promptTokens: streamResult.usage?.inputTokens ?? 0,
+          completionTokens: streamResult.usage?.outputTokens ?? 0,
+          totalTokens: streamResult.usage?.totalTokens ?? 0,
+        });
+        request.usageRecorded = true;
+      } catch (error) {
+        request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+      }
     }
 
     const assistantMessageId = randomUUID();

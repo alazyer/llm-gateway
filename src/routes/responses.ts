@@ -6,6 +6,7 @@ import type {
   AnthropicMessageResponse,
   AnthropicMessagesRequest,
   ChatCompletionResponse,
+  ChatCompletionUsage,
 } from "../contracts.js";
 import type { AppConfig, GatewayModelConfig } from "../config.js";
 import type {
@@ -51,6 +52,8 @@ import {
   type Surface,
   type UnknownFieldCounters,
 } from "./request-pipeline.js";
+import { extractUsageFromBody, recordRequestUsage } from "../workspace/usage.js";
+import type { WorkspaceStorage } from "../workspace/storage.js";
 import {
   buildTranslationOptions,
   getStatusFilter,
@@ -75,6 +78,52 @@ interface ResponsesRoutesOptions {
   fetchFn?: typeof fetch;
   copilotProxyRegistry?: CopilotProxyConnectionRegistry;
   allowedPrefixes?: readonly string[];
+  storage?: WorkspaceStorage;
+}
+
+/**
+ * Wrap a passthrough `AsyncIterable` so each SSE `data:` line is inspected for a
+ * `usage` JSON object. The wrapper yields each chunk unchanged (pure observer)
+ * and fires `onUsage` with the final usage seen before the stream ends. Used on
+ * identity/diagonal paths where no translator exists to capture usage via the
+ * side-channel.
+ */
+async function* observePassthroughUsage(
+  source: AsyncIterable<string | Uint8Array>,
+  onUsage?: (usage: ChatCompletionUsage) => void,
+): AsyncGenerator<Uint8Array> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of source) {
+    if (onUsage) {
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      let newlineIdx: number;
+      while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        const trimmed = line.trim();
+        if (trimmed.startsWith("data:") && !trimmed.includes("[DONE]")) {
+          const data = trimmed.slice(5).trim();
+          if (data.length > 0) {
+            try {
+              const parsed = JSON.parse(data) as Record<string, unknown>;
+              const usage = extractUsageFromBody(parsed);
+              if (usage) {
+                onUsage({
+                  prompt_tokens: usage.promptTokens,
+                  completion_tokens: usage.completionTokens,
+                  total_tokens: usage.totalTokens,
+                });
+              }
+            } catch {
+              // skip unparseable lines
+            }
+          }
+        }
+      }
+    }
+    yield chunk as Uint8Array;
+  }
 }
 
 // `RouteError` (and its `GatewayError` base) live in the shared `src/errors.ts`
@@ -263,6 +312,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     ...(options.allowedPrefixes !== undefined
       ? { allowedPrefixes: options.allowedPrefixes }
       : {}),
+    ...(options.storage !== undefined ? { storage: options.storage } : {}),
     getClient,
     unknownFieldCounters,
   });
@@ -285,7 +335,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         return {
           requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
           responseFromCanonical: (response) => response,
-          streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+          streamFromCanonical: (upstream, _opts, onUsage) =>
+            observePassthroughUsage(readableStreamToAsyncIterable(upstream), onUsage),
         };
       }
 
@@ -303,8 +354,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
             ),
           responseFromCanonical: (response, opts) =>
             translateChatCompletionResponse(response as ChatCompletionResponse, opts),
-          streamFromCanonical: (upstream, opts) =>
-            translateStream(upstream, opts),
+          streamFromCanonical: (upstream, opts, onUsage) =>
+            translateStream(upstream, opts, onUsage),
         };
       }
 
@@ -322,8 +373,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           ),
         responseFromCanonical: (response, opts) =>
           translateChatCompletionResponse(response as ChatCompletionResponse, opts),
-        streamFromCanonical: (upstream, opts) =>
-          translateStream(upstream, opts),
+        streamFromCanonical: (upstream, opts, onUsage) =>
+          translateStream(upstream, opts, onUsage),
       };
     },
     // The cross-family pair (responses-client ↔ anthropic-messages-upstream)
@@ -333,9 +384,11 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     resolveClientSurface: (upstreamSurface) =>
       upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface,
     buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel, log),
-    copilotStreamTranslator: (handle, model, opts) =>
-      translateCopilotResponseStream(handle, model, opts ?? { model }),
+    copilotStreamTranslator: (handle, model, opts, onUsage) =>
+      translateCopilotResponseStream(handle, model, opts ?? { model }, onUsage),
     handleUnknownFields: handleResponsesUnknownFields,
+    extractUsage: (response) =>
+      extractUsageFromBody(response as Record<string, unknown>),
   };
 
   // Anthropic surface: `/v1/messages`. Translation matrix by upstreamSurface:
@@ -354,7 +407,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         return {
           requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
           responseFromCanonical: (response) => response,
-          streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+          streamFromCanonical: (upstream, _opts, onUsage) =>
+            observePassthroughUsage(readableStreamToAsyncIterable(upstream), onUsage),
         };
       }
 
@@ -372,8 +426,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           },
           responseFromCanonical: (response, ctx) =>
             translateChatCompletionResponseToAnthropic(response as ChatCompletionResponse, ctx),
-          streamFromCanonical: (upstream, ctx) =>
-            translateAnthropicStream(upstream, ctx),
+          streamFromCanonical: (upstream, ctx, onUsage) =>
+            translateAnthropicStream(upstream, ctx, onUsage),
         };
       }
 
@@ -391,8 +445,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         },
         responseFromCanonical: (response, ctx) =>
           translateChatCompletionResponseToAnthropic(response as ChatCompletionResponse, ctx),
-        streamFromCanonical: (upstream, ctx) =>
-          translateAnthropicStream(upstream, ctx),
+        streamFromCanonical: (upstream, ctx, onUsage) =>
+          translateAnthropicStream(upstream, ctx, onUsage),
       };
     },
     // The cross-family pair (anthropic-messages-client ↔ responses-upstream)
@@ -401,8 +455,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     // native surface.
     resolveClientSurface: (upstreamSurface) =>
       upstreamSurface === "responses" ? "chat-completions" : upstreamSurface,
-    copilotStreamTranslator: (handle, model) =>
-      translateCopilotAnthropicStream(handle, model),
+    copilotStreamTranslator: (handle, model, _opts, onUsage) =>
+      translateCopilotAnthropicStream(handle, model, onUsage),
     onStream406: async ({ client, upstreamRequest, requestId, model, timeoutMs, reply }) => {
       const { stream: _stream, ...nonStreamingUpstreamRequest } = upstreamRequest;
       const upstreamResponse = await client.createCompletion(nonStreamingUpstreamRequest, requestId, {
@@ -416,6 +470,8 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
 
       return reply.send(Readable.from(createAnthropicMessageResponseStream(anthropicResponse)));
     },
+    extractUsage: (response) =>
+      extractUsageFromBody(response as Record<string, unknown>),
   };
 
   // Chat Completions surface: `/v1/chat/completions`. Speaks the canonical
@@ -441,9 +497,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
               response as ResponsesStyleResponse,
               opts,
             ),
-          streamFromCanonical: (upstream, opts) => {
+          streamFromCanonical: (upstream, opts, onUsage) => {
             const translator = createChatCompletionFromResponsesStreamTranslator(opts);
-            return translateWithStreamTranslator(upstream, translator);
+            return translateWithStreamTranslator(upstream, translator, onUsage);
           },
         };
       }
@@ -468,9 +524,9 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
               response as AnthropicMessageResponse,
               opts,
             ),
-          streamFromCanonical: (upstream, opts) => {
+          streamFromCanonical: (upstream, opts, onUsage) => {
             const translator = createChatCompletionFromAnthropicStreamTranslator(opts);
-            return translateWithStreamTranslator(upstream, translator);
+            return translateWithStreamTranslator(upstream, translator, onUsage);
           },
         };
       }
@@ -481,9 +537,12 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       return {
         requestToCanonical: (parsed, upstreamModel) => ({ ...parsed, model: upstreamModel }),
         responseFromCanonical: (response) => response,
-        streamFromCanonical: (upstream) => readableStreamToAsyncIterable(upstream),
+        streamFromCanonical: (upstream, _opts, onUsage) =>
+          observePassthroughUsage(readableStreamToAsyncIterable(upstream), onUsage),
       };
     },
+    extractUsage: (response) =>
+      extractUsageFromBody(response as Record<string, unknown>),
   };
 
   const responsesHandler = (
@@ -516,8 +575,23 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
         model: modelName,
       };
 
+      const estimatedTokens = estimateAnthropicInputTokens(normalizedRequest);
+
+      if (request.workspace && options.storage) {
+        try {
+          recordRequestUsage(options.storage, request.workspace.id, modelName, "/v1/messages/count_tokens", {
+            promptTokens: estimatedTokens,
+            completionTokens: 0,
+            totalTokens: estimatedTokens,
+          });
+          request.usageRecorded = true;
+        } catch (error) {
+          log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+        }
+      }
+
       return reply.code(200).send({
-        input_tokens: estimateAnthropicInputTokens(normalizedRequest),
+        input_tokens: estimatedTokens,
       });
     } catch (error) {
       return sendRouteError(reply, error, log, "anthropic", request.id);

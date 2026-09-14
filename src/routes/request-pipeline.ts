@@ -42,6 +42,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import type {
   ChatCompletionRequest,
+  ChatCompletionUsage,
   ModelChainConfig,
   ResponsesToolChoice,
 } from "../contracts.js";
@@ -69,6 +70,9 @@ import {
 } from "./model-resolution.js";
 import { sendRouteError, type ErrorFormat } from "./error-senders.js";
 import { RouteError } from "../errors.js";
+import type { UsageData } from "../workspace/usage.js";
+import { recordRequestUsage } from "../workspace/usage.js";
+import type { WorkspaceStorage } from "../workspace/storage.js";
 import {
   collectCopilotCompletion,
   createCopilotChatCompletionStream,
@@ -76,6 +80,68 @@ import {
   getCopilotProxyModelOrThrow,
 } from "./copilot-proxy-adapter.js";
 import { createReadableStreamFromAsyncIterable } from "./stream-helpers.js";
+
+/**
+ * Wrap an async iterable so a `finally` callback runs when the generator
+ * completes (normally or via throw). Used to record zero-token usage when the
+ * stream's `onUsage` callback never fired.
+ */
+async function* wrapWithFinally<T>(
+  source: AsyncIterable<T>,
+  onFinally: () => void,
+): AsyncGenerator<T> {
+  try {
+    for await (const chunk of source) {
+      yield chunk;
+    }
+  } finally {
+    onFinally();
+  }
+}
+
+/**
+ * Observe a raw string stream for SSE `data:` lines containing `usage` JSON.
+ * Yields each chunk unchanged (pure observer). Used on the copilot raw path
+ * where no translator exists to capture usage via the side-channel.
+ */
+async function* observeRawStreamUsage(
+  source: AsyncIterable<string>,
+  onUsage?: (usage: ChatCompletionUsage) => void,
+): AsyncGenerator<string> {
+  if (!onUsage) {
+    yield* source;
+    return;
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of source) {
+    buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    let newlineIdx: number;
+    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, newlineIdx);
+      buffer = buffer.slice(newlineIdx + 1);
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data:") && !trimmed.includes("[DONE]")) {
+        const data = trimmed.slice(5).trim();
+        if (data.length > 0) {
+          try {
+            const parsed = JSON.parse(data) as Record<string, unknown>;
+            if (parsed.usage && typeof parsed.usage === "object") {
+              const u = parsed.usage as Record<string, unknown>;
+              const pt = typeof u.prompt_tokens === "number" ? u.prompt_tokens : 0;
+              const ct = typeof u.completion_tokens === "number" ? u.completion_tokens : 0;
+              const tt = typeof u.total_tokens === "number" ? u.total_tokens : (pt + ct);
+              onUsage({ prompt_tokens: pt, completion_tokens: ct, total_tokens: tt });
+            }
+          } catch {
+            // skip unparseable lines
+          }
+        }
+      }
+    }
+    yield chunk;
+  }
+}
 
 // Re-export so callers (responses.ts) that previously imported these from the
 // route module can still reach them without a second import site.
@@ -156,6 +222,7 @@ export interface CanonicalTranslators<
   streamFromCanonical: (
     upstream: ReadableStream<Uint8Array>,
     opts: TranslationOptions,
+    onUsage?: (usage: ChatCompletionUsage) => void,
   ) => AsyncIterable<string | Uint8Array>;
 }
 
@@ -193,6 +260,7 @@ export interface Surface<P extends ParsedRequest = ParsedRequest> {
     handle: CopilotProxyRequestHandle,
     model: string,
     opts?: TranslationOptions,
+    onUsage?: (usage: ChatCompletionUsage) => void,
   ) => AsyncIterable<string>;
   /** Responses-only: unknown top-level field warning/enforce. */
   handleUnknownFields?: (
@@ -215,6 +283,14 @@ export interface Surface<P extends ParsedRequest = ParsedRequest> {
     timeoutMs: number;
     reply: FastifyReply;
   }) => Promise<FastifyReply>;
+  /**
+   * Extract token usage from the raw upstream response. The pipeline calls
+   * this with the raw upstream response before `responseFromCanonical`
+   * translation. In v1 all upstreams are `chat-completions` so the response
+   * carries CC pivot usage fields (`prompt_tokens`, `completion_tokens`,
+   * `total_tokens`).
+   */
+  extractUsage?: (response: unknown) => UsageData | undefined;
 }
 
 /** Explicit plugin state the pipeline closes over (Q2=b: accept deps, don't create them). */
@@ -237,6 +313,7 @@ export interface PipelineContext {
     settings?: { timeoutMs?: number; maxRetries?: number },
   ) => UpstreamTransport<unknown, unknown>;
   unknownFieldCounters: Map<string, UnknownFieldCounters>;
+  storage?: WorkspaceStorage;
 }
 
 /**
@@ -518,6 +595,67 @@ export function createRequestPipeline(ctx: PipelineContext): {
 } {
   const log = ctx.log;
 
+  function recordUsageFromPipeline<P extends ParsedRequest>(
+    request: FastifyRequest,
+    surface: Surface<P>,
+    upstreamResponse: unknown,
+    model: string,
+    route: string,
+  ): void {
+    if (!ctx.storage || !request.workspace) return;
+    const usage = surface.extractUsage?.(upstreamResponse)
+      ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    try {
+      recordRequestUsage(ctx.storage, request.workspace.id, model, route, usage);
+      request.usageRecorded = true;
+    } catch (error) {
+      log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+    }
+  }
+
+  function createStreamingUsageRecorder(
+    request: FastifyRequest,
+    model: string,
+    route: string,
+  ): ((usage: ChatCompletionUsage) => void) | undefined {
+    if (!ctx.storage || !request.workspace) return undefined;
+    let recorded = false;
+    return (usage: ChatCompletionUsage) => {
+      if (recorded) return;
+      recorded = true;
+      try {
+        recordRequestUsage(ctx.storage!, request.workspace!.id, model, route, {
+          promptTokens: usage.prompt_tokens,
+          completionTokens: usage.completion_tokens,
+          totalTokens: usage.total_tokens,
+        });
+        request.usageRecorded = true;
+      } catch (error) {
+        log.warn({ requestId: request.id, workspaceId: request.workspace!.id, error }, "Usage recording failed.");
+      }
+    };
+  }
+
+  function recordStreamingUsageFallback(
+    request: FastifyRequest,
+    model: string,
+    route: string,
+    recorded: () => boolean,
+  ): void {
+    if (!ctx.storage || !request.workspace) return;
+    if (recorded()) return;
+    try {
+      recordRequestUsage(ctx.storage, request.workspace.id, model, route, {
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      });
+      request.usageRecorded = true;
+    } catch (error) {
+      log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+    }
+  }
+
   async function handle<P extends ParsedRequest>(
     surface: Surface<P>,
     request: FastifyRequest<{ Body: unknown }>,
@@ -567,22 +705,42 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
         if (stream) {
           setStreamingHeaders(reply);
+          const route = request.url.split("?")[0] ?? "";
+          const onUsage = createStreamingUsageRecorder(request, copilotModel.id, route);
 
           if (surface.copilotStreamTranslator) {
+            let recorded = onUsage !== undefined ? false : true;
+            const check = onUsage ? () => recorded : () => true;
+            const wrappedOnUsage = onUsage
+              ? (usage: ChatCompletionUsage) => { recorded = true; onUsage(usage); }
+              : undefined;
             return reply.send(
               Readable.from(
-                surface.copilotStreamTranslator(handle, copilotModel.id, copilotOpts),
+                wrapWithFinally(
+                  surface.copilotStreamTranslator(handle, copilotModel.id, copilotOpts, wrappedOnUsage),
+                  () => recordStreamingUsageFallback(request, copilotModel.id, route, check),
+                ),
               ),
             );
           }
           // Chat Completions surface: forward the synthesized chat.completion.chunk
           // pivot frames raw.
+          let rawRecorded = false;
           return reply.send(
-            Readable.from(createCopilotChatCompletionStream(handle, copilotModel.id)),
+            Readable.from(
+              wrapWithFinally(
+                observeRawStreamUsage(
+                  createCopilotChatCompletionStream(handle, copilotModel.id),
+                  onUsage,
+                ),
+                () => recordStreamingUsageFallback(request, copilotModel.id, route, () => rawRecorded),
+              ),
+            ),
           );
         }
 
         const copilotResponse = await collectCopilotCompletion(handle, copilotModel.id);
+        recordUsageFromPipeline(request, surface, copilotResponse, copilotModel.id, request.url.split("?")[0] ?? "");
         return reply.code(200).send(
           translators.responseFromCanonical(copilotResponse, copilotOpts),
         );
@@ -612,32 +770,43 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
         if (stream) {
           setStreamingHeaders(reply);
+          const route = request.url.split("?")[0] ?? "";
+          const onUsage = createStreamingUsageRecorder(request, chainModel, route);
+          let recorded = onUsage !== undefined ? false : true;
+          const check = onUsage ? () => recorded : () => true;
+          const wrappedOnUsage = onUsage
+            ? (usage: ChatCompletionUsage) => { recorded = true; onUsage(usage); }
+            : undefined;
 
           const disconnectController = new AbortController();
           request.raw.once("close", () => disconnectController.abort());
           return reply.send(
             Readable.from(
-              translators.streamFromCanonical(
-                createReadableStreamFromAsyncIterable(
-                  executeChainStream({
-                    descriptor: selectedTarget,
-                    upstreamRequest,
-                    // Chains speak the Chat-Completions pivot internally in v1
-                    // (the inter-member handoff is CC-shaped), so the chain
-                    // executor's `transportFactory` is typed
-                    // `=> ChatCompletionsTransport`. `ctx.getClient` is widened to
-                    // `UpstreamTransport`; a chain member's direct upstream call
-                    // uses the member's own surface, but for v1 a chain member
-                    // resolves to a `ChatCompletionsClient` (default surface).
-                    transportFactory: (model, settings) =>
-                      ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
-                    gatewayTimeoutMs: ctx.config.requestTimeoutMs,
-                    gatewayMaxRetries: ctx.config.maxRetries,
-                    disconnectSignal: disconnectController.signal,
-                    logger: log,
-                  }),
+              wrapWithFinally(
+                translators.streamFromCanonical(
+                  createReadableStreamFromAsyncIterable(
+                    executeChainStream({
+                      descriptor: selectedTarget,
+                      upstreamRequest,
+                      // Chains speak the Chat-Completions pivot internally in v1
+                      // (the inter-member handoff is CC-shaped), so the chain
+                      // executor's `transportFactory` is typed
+                      // `=> ChatCompletionsTransport`. `ctx.getClient` is widened to
+                      // `UpstreamTransport`; a chain member's direct upstream call
+                      // uses the member's own surface, but for v1 a chain member
+                      // resolves to a `ChatCompletionsClient` (default surface).
+                      transportFactory: (model, settings) =>
+                        ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
+                      gatewayTimeoutMs: ctx.config.requestTimeoutMs,
+                      gatewayMaxRetries: ctx.config.maxRetries,
+                      disconnectSignal: disconnectController.signal,
+                      logger: log,
+                    }),
+                  ),
+                  chainOpts,
+                  wrappedOnUsage,
                 ),
-                chainOpts,
+                () => recordStreamingUsageFallback(request, chainModel, route, check),
               ),
             ),
           );
@@ -652,6 +821,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
           gatewayMaxRetries: ctx.config.maxRetries,
           logger: log,
         });
+        recordUsageFromPipeline(request, surface, upstreamResponse, chainModel, request.url.split("?")[0] ?? "");
         return reply.code(200).send(
           translators.responseFromCanonical(upstreamResponse, chainOpts),
         );
@@ -759,9 +929,21 @@ export function createRequestPipeline(ctx: PipelineContext): {
           armDisconnect();
 
           setStreamingHeaders(reply);
+          const route = request.url.split("?")[0] ?? "";
+          const onUsage = createStreamingUsageRecorder(request, selectedModel.name, route);
+          let recorded = onUsage !== undefined ? false : true;
+          const check = onUsage ? () => recorded : () => true;
+          const wrappedOnUsage = onUsage
+            ? (usage: ChatCompletionUsage) => { recorded = true; onUsage(usage); }
+            : undefined;
 
           return reply.send(
-            Readable.from(translators.streamFromCanonical(upstreamStream, modelOpts)),
+            Readable.from(
+              wrapWithFinally(
+                translators.streamFromCanonical(upstreamStream, modelOpts, wrappedOnUsage),
+                () => recordStreamingUsageFallback(request, selectedModel.name, route, check),
+              ),
+            ),
           );
         } catch (error) {
           if (!(error instanceof UpstreamHttpError) || error.statusCode !== 406 || !surface.onStream406) {
@@ -819,6 +1001,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
         timeoutMs,
         maxRetries: ctx.config.maxRetries,
       });
+      recordUsageFromPipeline(request, surface, upstreamResponse, selectedModel.name, request.url.split("?")[0] ?? "");
       // `upstreamResponse` is `unknown` (the widened cache boundary type). The
       // surface's `responseFromCanonical` accepts `unknown` and narrows to the
       // native response shape its translator pair expects — the surface strategy

@@ -11,6 +11,7 @@
  */
 
 import type { CopilotProxyRequestHandle } from "../copilot-proxy/registry.js";
+import type { ChatCompletionUsage } from "../contracts.js";
 import { createAnthropicMessageStreamTranslator } from "../translation/anthropic/stream.js";
 import { createChatCompletionStreamTranslator } from "../translation/stream.js";
 import { createCopilotChatCompletionStream } from "./copilot-proxy-adapter.js";
@@ -77,7 +78,8 @@ export async function* readableStreamToAsyncIterable(
  */
 async function* driveStreamTranslator(
   source: AsyncIterable<string | Uint8Array>,
-  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
+  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[]; getUsage?(): ChatCompletionUsage | undefined },
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
   for await (const chunk of source) {
     for (const frame of translator.push(chunk)) {
@@ -88,46 +90,59 @@ async function* driveStreamTranslator(
   for (const frame of translator.flush()) {
     yield frame;
   }
+
+  if (onUsage) {
+    const usage = translator.getUsage?.();
+    if (usage) { onUsage(usage); }
+  }
 }
 
 async function* translateCopilotResponseStream(
   handle: CopilotProxyRequestHandle,
   publicModel: string,
   options: TranslationOptions,
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
   yield* driveStreamTranslator(
     createCopilotChatCompletionStream(handle, publicModel),
     createChatCompletionStreamTranslator(options),
+    onUsage,
   );
 }
 
 async function* translateCopilotAnthropicStream(
   handle: CopilotProxyRequestHandle,
   publicModel: string,
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
   yield* driveStreamTranslator(
     createCopilotChatCompletionStream(handle, publicModel),
     createAnthropicMessageStreamTranslator({ model: publicModel }),
+    onUsage,
   );
 }
 
 async function* translateStream(
   upstreamStream: ReadableStream<Uint8Array>,
   options: TranslationOptions,
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
   yield* driveStreamTranslator(
     readableStreamToAsyncIterable(upstreamStream),
     createChatCompletionStreamTranslator(options),
+    onUsage,
   );
 }
 
 async function* translateAnthropicStream(
   upstreamStream: ReadableStream<Uint8Array>,
   opts: TranslationOptions,
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
   yield* driveStreamTranslator(
     readableStreamToAsyncIterable(upstreamStream),
     createAnthropicMessageStreamTranslator(opts),
+    onUsage,
   );
 }
 
@@ -141,9 +156,10 @@ async function* translateAnthropicStream(
  */
 async function* translateWithStreamTranslator(
   upstreamStream: ReadableStream<Uint8Array>,
-  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[] },
+  translator: { push(chunk: string | Uint8Array): string[]; flush(): string[]; getUsage?(): ChatCompletionUsage | undefined },
+  onUsage?: (usage: ChatCompletionUsage) => void,
 ): AsyncGenerator<string> {
-  yield* driveStreamTranslator(readableStreamToAsyncIterable(upstreamStream), translator);
+  yield* driveStreamTranslator(readableStreamToAsyncIterable(upstreamStream), translator, onUsage);
 }
 
 export {

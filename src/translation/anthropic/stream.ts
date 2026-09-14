@@ -213,6 +213,8 @@ export class AnthropicMessageStreamTranslator {
     this.options = options;
   }
 
+  public getUsage(): ChatCompletionUsage | undefined { return this.usage; }
+
   public push(chunk: string | Uint8Array): string[] {
     if (this.terminal) {
       return [];
@@ -555,6 +557,8 @@ class AnthropicStreamToChatTranslator {
   public constructor(options: AnthropicStreamToChatOptions = {}) {
     this.options = options;
   }
+
+  public getUsage(): ChatCompletionUsage | undefined { return this.usage; }
 
   public push(chunk: string | Uint8Array): string[] {
     if (this.terminal) {

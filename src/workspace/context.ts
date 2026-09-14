@@ -14,6 +14,7 @@ declare module "fastify" {
   interface FastifyRequest {
     workspace?: Workspace | undefined;
     workspaceModelConfig?: WorkspaceModelConfig | undefined;
+    usageRecorded?: boolean;
   }
 }
 

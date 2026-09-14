@@ -238,6 +238,15 @@ export class ChatCompletionStreamTranslator {
     return events;
   }
 
+  public getUsage(): ChatCompletionUsage | undefined {
+    if (!this.usage) return undefined;
+    return {
+      prompt_tokens: this.usage.input_tokens,
+      completion_tokens: this.usage.output_tokens,
+      total_tokens: this.usage.total_tokens,
+    };
+  }
+
   flush(): string[] {
     if (this.terminal) {
       return [];
@@ -808,6 +817,8 @@ class ResponsesStreamToChatTranslator {
   public constructor(options: ResponseTranslationOptions = {}) {
     this.options = normalizeSamplingOptions(options);
   }
+
+  public getUsage(): ChatCompletionUsage | undefined { return this.usage; }
 
   public push(chunk: string | Uint8Array): string[] {
     if (this.terminal) {
