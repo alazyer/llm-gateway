@@ -163,6 +163,8 @@ export function registerCopilotProxyWebsocket(
       }
     };
     let cleanedUp = false;
+    // Idempotent: the check-and-set is synchronous before the first await,
+    // so concurrent close/error invocations cannot both enter the body.
     const cleanupConnection = async (): Promise<void> => {
       if (cleanedUp) {
         return;
@@ -176,9 +178,11 @@ export function registerCopilotProxyWebsocket(
     };
 
     const heartbeatInterval = setInterval(() => {
+      if (socket.readyState !== socket.OPEN) return;
       clearHeartbeatTimeout();
       socket.send(JSON.stringify({ type: "ping" }));
       heartbeatTimeout = setTimeout(() => {
+        clearInterval(heartbeatInterval);
         options.registry.markUnhealthy(connectionId);
         request.log.warn({ connectionId }, "Copilot proxy WebSocket missed heartbeat.");
         socket.close(1001, "Heartbeat timeout.");
@@ -216,8 +220,17 @@ export function registerCopilotProxyWebsocket(
 
       if (parsed.type === "disconnect") {
         options.registry.markClosing(connectionId);
-        cleanupConnection();
-        socket.close(1000, parsed.reason ?? "Extension disconnected.");
+        try {
+          await cleanupConnection();
+        } catch (error) {
+          request.log.error(
+            { connectionId, error: error instanceof Error ? error.message : String(error) },
+            "Failed to clean up Copilot proxy WebSocket connection on disconnect.",
+          );
+        }
+        if (socket.readyState === socket.OPEN) {
+          socket.close(1000, parsed.reason ?? "Extension disconnected.");
+        }
         return;
       }
 
@@ -231,7 +244,9 @@ export function registerCopilotProxyWebsocket(
             "Rejected Copilot proxy model registration.",
           );
           options.registry.clearRegistration(connectionId);
-          socket.close(1008, "Invalid model registration.");
+          if (socket.readyState === socket.OPEN) {
+            socket.close(1008, "Invalid model registration.");
+          }
         }
         return;
       }
@@ -257,11 +272,21 @@ export function registerCopilotProxyWebsocket(
     });
 
     socket.on("close", () => {
-      cleanupConnection();
+      cleanupConnection().catch((error) => {
+        request.log.error(
+          { connectionId, error: error instanceof Error ? error.message : String(error) },
+          "Failed to clean up Copilot proxy WebSocket connection on close.",
+        );
+      });
     });
 
     socket.on("error", () => {
-      cleanupConnection();
+      cleanupConnection().catch((error) => {
+        request.log.error(
+          { connectionId, error: error instanceof Error ? error.message : String(error) },
+          "Failed to clean up Copilot proxy WebSocket connection on error.",
+        );
+      });
     });
   });
 }

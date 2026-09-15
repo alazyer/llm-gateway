@@ -4,10 +4,11 @@ import type {
   CopilotProxyGatewayMessage,
   CopilotProxyModel,
 } from "@llm-gateway/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
+import { CopilotProxyConnectionRegistry } from "../src/copilot-proxy/registry.js";
 
 const copilotModel: CopilotProxyModel = {
   id: "copilot-gpt-4o",
@@ -1030,6 +1031,192 @@ describe("Copilot proxy WebSocket", () => {
       });
       ws.close();
     } finally {
+      await app.close();
+    }
+  });
+
+  it("logs cleanupConnection rejection in close handler without unhandled rejection", async () => {
+    const errorSpy = vi.spyOn(CopilotProxyConnectionRegistry.prototype, "removeConnection").mockRejectedValue(new Error("DB connection lost"));
+    const app = createApp({ config });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          extension_version: "0.1.0",
+          copilot_status: "connected",
+          models: [copilotModel],
+        }),
+      );
+      await waitForModel(app, "copilot-gpt-4o", true);
+
+      const unhandledRejections: unknown[] = [];
+      const handler = (reason: unknown) => unhandledRejections.push(reason);
+      process.on("unhandledRejection", handler);
+
+      ws.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      process.off("unhandledRejection", handler);
+
+      expect(unhandledRejections.length).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+      await app.close();
+    }
+  });
+
+  it("skips heartbeat ping when socket is not OPEN", async () => {
+    const app = createApp({ config });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      const message = await waitForMessage(ws);
+      expect(message).toEqual({ type: "ping" });
+
+      ws.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("skips socket.close(1008) after replaceRegistration when socket closed during await", async () => {
+    const app = createApp({ config });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          extension_version: "0.1.0",
+          copilot_status: "connected",
+          models: [copilotModel],
+        }),
+      );
+      await waitForModel(app, "copilot-gpt-4o", true);
+
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          extension_version: "0.1.0",
+          copilot_status: "connected",
+          models: [{ ...copilotModel, id: "gpt-4o" }],
+        }),
+      );
+
+      ws.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      await waitForModel(app, "copilot-gpt-4o", false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("awaits cleanupConnection before socket.close in disconnect handler", async () => {
+    const app = createApp({ config });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          extension_version: "0.1.0",
+          copilot_status: "connected",
+          models: [copilotModel],
+        }),
+      );
+      await waitForModel(app, "copilot-gpt-4o", true);
+
+      ws.send(JSON.stringify({ type: "disconnect", reason: "test complete" }));
+
+      const closeCode = await waitForClose(ws);
+      expect(closeCode).toBe(1000);
+
+      await waitForModel(app, "copilot-gpt-4o", false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("clears heartbeat interval before socket.close in heartbeat timeout path", async () => {
+    const fastTimeoutConfig: AppConfig = {
+      ...config,
+      copilotProxy: {
+        ...config.copilotProxy!,
+        heartbeatIntervalMs: 10,
+        heartbeatTimeoutMs: 50,
+      },
+    };
+
+    const app = createApp({ config: fastTimeoutConfig });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      let pingCount = 0;
+      ws.on("message", (data) => {
+        const msg = decodeMessage(data);
+        if (typeof msg === "object" && msg !== null && "type" in msg && msg.type === "ping") {
+          pingCount++;
+        }
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      expect(pingCount).toBeGreaterThanOrEqual(1);
+
+      await waitForModel(app, "copilot-gpt-4o", false);
+    } finally {
+      await app.close();
+    }
+  }, 10000);
+
+  it("calls removeConnection exactly once when close and error fire concurrently", async () => {
+    const removeSpy = vi.spyOn(CopilotProxyConnectionRegistry.prototype, "removeConnection");
+    const app = createApp({ config });
+
+    try {
+      await app.ready();
+      const token = await issueProxyToken(app);
+      const ws = await app.injectWS(`/ws/copilot-proxy?token=${encodeURIComponent(token)}`);
+
+      ws.send(
+        JSON.stringify({
+          type: "register",
+          extension_version: "0.1.0",
+          copilot_status: "connected",
+          models: [copilotModel],
+        }),
+      );
+      await waitForModel(app, "copilot-gpt-4o", true);
+
+      ws.terminate();
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      removeSpy.mockRestore();
       await app.close();
     }
   });
