@@ -82,6 +82,7 @@ const LOCALIZED_MESSAGES = {
   RATE_LIMITED: "Rate limit exceeded. Please wait and retry shortly.",
   UPSTREAM_TIMEOUT: "The model took too long to respond. Please try again.",
   UPSTREAM_UNAVAILABLE: "The model is currently unavailable. Please retry.",
+  UPSTREAM_INVALID_RESPONSE: "The model returned an invalid response. Please try again or contact support.",
   VALIDATION_ERROR: "The request could not be processed. Please check your input.",
   UNAUTHORIZED: "Authentication is required to use Web AI Chat.",
   FORBIDDEN: "You do not have access to this chat session.",
@@ -1122,89 +1123,155 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         return sendRouteError(reply, terminalError, request.log, "ai-chat", requestId);
       }
 
-      const upstreamBody = JSON.parse(upstream.body) as Record<string, unknown>;
-      const choices = Array.isArray(upstreamBody.choices) ? upstreamBody.choices : [];
-      const firstChoice = choices[0] as Record<string, unknown> | undefined;
-      const messageObj = (firstChoice?.message as Record<string, unknown> | undefined) ?? {};
-      const assistantContent = typeof messageObj.content === "string"
-        ? messageObj.content
-        : "";
-      const usageObj = (upstreamBody.usage as Record<string, unknown> | undefined) ?? {};
-      const inputTokens = typeof usageObj.prompt_tokens === "number" ? usageObj.prompt_tokens : null;
-      const outputTokens = typeof usageObj.completion_tokens === "number" ? usageObj.completion_tokens : null;
-      const totalTokens = typeof usageObj.total_tokens === "number" ? usageObj.total_tokens : null;
-      const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
-      const assistantMessageId = randomUUID();
+      try {
+        const upstreamBody = JSON.parse(upstream.body) as Record<string, unknown>;
+        const choices = Array.isArray(upstreamBody.choices) ? upstreamBody.choices : [];
+        const firstChoice = choices[0] as Record<string, unknown> | undefined;
+        const messageObj = (firstChoice?.message as Record<string, unknown> | undefined) ?? {};
+        const assistantContent = typeof messageObj.content === "string"
+          ? messageObj.content
+          : "";
+        const usageObj = (upstreamBody.usage as Record<string, unknown> | undefined) ?? {};
+        const inputTokens = typeof usageObj.prompt_tokens === "number" ? usageObj.prompt_tokens : null;
+        const outputTokens = typeof usageObj.completion_tokens === "number" ? usageObj.completion_tokens : null;
+        const totalTokens = typeof usageObj.total_tokens === "number" ? usageObj.total_tokens : null;
+        const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
+        const assistantMessageId = randomUUID();
 
-      if (request.workspace && options.storage) {
-        try {
-          recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
-            promptTokens: inputTokens ?? 0,
-            completionTokens: outputTokens ?? 0,
-            totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
-          });
-          request.usageRecorded = true;
-        } catch (error) {
-          request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+        if (request.workspace && options.storage) {
+          try {
+            recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+              promptTokens: inputTokens ?? 0,
+              completionTokens: outputTokens ?? 0,
+              totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
+            });
+            request.usageRecorded = true;
+          } catch (error) {
+            request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+          }
         }
-      }
 
-      await insertAiChatMessage({
-        id: assistantMessageId,
-        session_id: sessionId,
-        user_id: userId,
-        role: "assistant",
-        content: assistantContent,
-        model: routedModel.stampedModel,
-        request_id: assistantRequestId,
-        status: "done",
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        total_tokens: totalTokens,
-        client_message_id: null,
-        created_at: nowMillis(),
-      });
-      await touchAiChatSession(sessionId, nowMillis());
-
-      request.log.info(
-        {
-          event: "ai_chat_complete",
-          requestId: assistantRequestId,
-          sessionId,
-          userId,
-          retryCount: upstream.retryCount,
-          latencyMs: nowMillis() - requestStartedAt,
-          streamInterrupted: false,
-        },
-        "Web AI Chat non-stream request completed.",
-      );
-      await writeAuditEvent(request, {
-        actor: userId,
-        action: "send",
-        requestId: assistantRequestId,
-        sessionId,
-        outcome: "completed",
-        retryCount: upstream.retryCount,
-        errorClass: null,
-        latencyMs: nowMillis() - requestStartedAt,
-        streamInterrupted: false,
-      });
-
-      return reply.code(200).send({
-        sessionId,
-        messageId: assistantMessageId,
-        assistantMessage: {
+        await insertAiChatMessage({
+          id: assistantMessageId,
+          session_id: sessionId,
+          user_id: userId,
           role: "assistant",
           content: assistantContent,
-        },
-        usage: {
-          inputTokens,
-          outputTokens,
-          totalTokens,
-        },
-        model: routedModel.stampedModel,
-        requestId: assistantRequestId,
-      });
+          model: routedModel.stampedModel,
+          request_id: assistantRequestId,
+          status: "done",
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          total_tokens: totalTokens,
+          client_message_id: null,
+          created_at: nowMillis(),
+        });
+        await touchAiChatSession(sessionId, nowMillis());
+
+        request.log.info(
+          {
+            event: "ai_chat_complete",
+            requestId: assistantRequestId,
+            sessionId,
+            userId,
+            retryCount: upstream.retryCount,
+            latencyMs: nowMillis() - requestStartedAt,
+            streamInterrupted: false,
+          },
+          "Web AI Chat non-stream request completed.",
+        );
+        await writeAuditEvent(request, {
+          actor: userId,
+          action: "send",
+          requestId: assistantRequestId,
+          sessionId,
+          outcome: "completed",
+          retryCount: upstream.retryCount,
+          errorClass: null,
+          latencyMs: nowMillis() - requestStartedAt,
+          streamInterrupted: false,
+        });
+
+        return reply.code(200).send({
+          sessionId,
+          messageId: assistantMessageId,
+          assistantMessage: {
+            role: "assistant",
+            content: assistantContent,
+          },
+          usage: {
+            inputTokens,
+            outputTokens,
+            totalTokens,
+          },
+          model: routedModel.stampedModel,
+          requestId: assistantRequestId,
+        });
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) {
+          throw error;
+        }
+
+        request.log.debug({ requestId, upstreamBody: upstream.body }, "Upstream returned non-JSON 200 body.");
+
+        try {
+          await insertAiChatMessage({
+            id: randomUUID(),
+            session_id: sessionId,
+            user_id: userId,
+            role: "assistant",
+            content: "",
+            model: routedModel.stampedModel,
+            request_id: requestId,
+            status: "failed",
+            input_tokens: null,
+            output_tokens: null,
+            total_tokens: null,
+            client_message_id: null,
+            created_at: nowMillis(),
+          });
+          await touchAiChatSession(sessionId, nowMillis());
+        } catch (persistenceError) {
+          request.log.error(
+            { requestId, sessionId, error: persistenceError },
+            "Failed to persist failed assistant message after JSON.parse error.",
+          );
+        }
+
+        request.log.warn(
+          {
+            event: "ai_chat_fail",
+            requestId,
+            sessionId,
+            code: "UPSTREAM_INVALID_RESPONSE",
+            retryCount: 0,
+            errorClass: "UPSTREAM_INVALID_RESPONSE",
+            latencyMs: nowMillis() - requestStartedAt,
+            streamInterrupted: false,
+          },
+          "Web AI Chat non-stream request failed: upstream returned invalid JSON.",
+        );
+
+        await writeAuditEvent(request, {
+          actor: userId,
+          action: "send",
+          requestId,
+          sessionId,
+          outcome: "failed",
+          retryCount: 0,
+          errorClass: "UPSTREAM_INVALID_RESPONSE",
+          latencyMs: nowMillis() - requestStartedAt,
+          streamInterrupted: false,
+        });
+
+        const parseError = new AiChatRouteError(
+          502,
+          "UPSTREAM_INVALID_RESPONSE",
+          localizedMessage("UPSTREAM_INVALID_RESPONSE"),
+          { retryable: false, retryCount: 0, errorClass: "UPSTREAM_INVALID_RESPONSE" },
+        );
+        return sendRouteError(reply, parseError, request.log, "ai-chat", requestId);
+      }
     }
 
     const requestStartedAt = nowMillis();
