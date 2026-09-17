@@ -313,6 +313,24 @@ export async function getChainModels(chainName: string): Promise<ChainModelRow[]
 }
 
 /**
+ * Batch-fetch the chain-model associations for multiple chains in a single
+ * `IN (...)` query. Rows are ordered by `chain_name` (so the caller can group
+ * them) then `position` (for per-chain order). Missing chains are simply absent
+ * from the result. Empty input short-circuits without querying the DB.
+ *
+ * This eliminates the N+1 round trips that `getChainModels` would incur when
+ * fetching associations for every chain in a listing.
+ */
+export async function getChainModelsForChains(chainNames: string[]): Promise<ChainModelRow[]> {
+  if (chainNames.length === 0) return [];
+  const raw = getRawSqlClient();
+  const inList = sql.join(chainNames.map((n) => sql`${n}`), sql`, `);
+  return raw.all(
+    sql`SELECT * FROM chain_models WHERE chain_name IN (${inList}) ORDER BY chain_name, position`,
+  ) as Promise<ChainModelRow[]>;
+}
+
+/**
  * Insert a chain and its associated chain-model rows.
  * Note: This function does NOT manage its own transaction. The caller is
  * responsible for wrapping calls in a transaction if atomicity is required.

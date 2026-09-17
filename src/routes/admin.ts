@@ -20,6 +20,7 @@ import {
   getAllChains,
   getChainByName,
   getChainModels,
+  getChainModelsForChains,
   getGatewayConfig,
   updateGatewayConfig,
   insertModel,
@@ -812,12 +813,25 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     const filters = parseListFilters(query);
     const chains = (await getChainsFiltered(filters)) as ChainRead[];
 
-    const chainsWithModels = await Promise.all(
-      chains.map(async (chain) => ({
-        chain,
-        chainModels: (await getChainModels(chain.name)) as ChainModelRead[],
-      })),
-    );
+    // Batch-fetch all chain-model associations in a single query instead of
+    // one query per chain (N+1). Group the flat result by `chain_name` in
+    // memory; the SQL already orders rows by `chain_name, position`, so each
+    // group preserves the per-chain `position` ordering.
+    const chainNames = chains.map((c) => c.name);
+    const allChainModels = await getChainModelsForChains(chainNames);
+    const chainModelsByName = new Map<string, ChainModelRead[]>();
+    for (const cm of allChainModels as ChainModelRead[]) {
+      const group = chainModelsByName.get(cm.chain_name);
+      if (group) {
+        group.push(cm);
+      } else {
+        chainModelsByName.set(cm.chain_name, [cm]);
+      }
+    }
+    const chainsWithModels = chains.map((chain) => ({
+      chain,
+      chainModels: chainModelsByName.get(chain.name) ?? [],
+    }));
 
     const allModelNames = chainsWithModels.flatMap(({ chainModels }) =>
       chainModels.map((cm) => cm.model_name),
