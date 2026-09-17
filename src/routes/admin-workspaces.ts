@@ -213,7 +213,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     });
   });
 
-  app.get("/admin/workspaces/:id/tokens", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+  app.get("/admin/workspaces/:id/tokens", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { limit?: string; offset?: string } }>, reply: FastifyReply) => {
     const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
@@ -221,7 +221,11 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const tokens = await storage.listTokens(request.params.id);
+    const { limit, offset } = request.query;
+    const tokens = await storage.listTokens(request.params.id, {
+      limit: limit ? parseInt(limit, 10) : undefined,
+      offset: offset ? parseInt(offset, 10) : undefined,
+    });
     // Strip hashes from the response
     const safe = tokens.map((t) => ({
       id: t.id,
@@ -253,7 +257,7 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
 
   // ── RBAC ───────────────────────────────────────────────────
 
-  app.get("/admin/workspaces/:id/members", async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+  app.get("/admin/workspaces/:id/members", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { limit?: string; offset?: string } }>, reply: FastifyReply) => {
     const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
       return reply.code(404).send({
@@ -261,7 +265,11 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const members = await storage.listMembers(request.params.id);
+    const { limit, offset } = request.query;
+    const members = await storage.listMembers(request.params.id, {
+      limit: limit ? parseInt(limit, 10) : undefined,
+      offset: offset ? parseInt(offset, 10) : undefined,
+    });
     return reply.send({ data: members });
   });
 

@@ -39,13 +39,13 @@ export interface WorkspaceStorage {
 
   // Auth tokens
   createToken(input: CreateTokenInput): Promise<{ token: string; record: WorkspaceToken }>;
-  listTokens(workspaceId: string): Promise<WorkspaceToken[]>;
+  listTokens(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceToken[]>;
   validateToken(token: string): Promise<WorkspaceToken | undefined>;
   revokeToken(workspaceId: string, tokenId: string): Promise<boolean>;
 
   // RBAC
   addMember(input: AddMemberInput): Promise<WorkspaceMember>;
-  listMembers(workspaceId: string): Promise<WorkspaceMember[]>;
+  listMembers(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceMember[]>;
   updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<WorkspaceMember | undefined>;
   removeMember(workspaceId: string, userId: string): Promise<boolean>;
   getMemberRole(workspaceId: string, userId: string): Promise<WorkspaceRole | undefined>;
@@ -79,6 +79,14 @@ export interface ListWorkspacesOptions {
   offset?: number | undefined;
 }
 
+// Pagination-only subset shared by listTokens/listMembers. Mirrors the
+// limit/offset fields of ListWorkspacesOptions so callers can reuse the same
+// pagination shape; callers that pass no options get the full list.
+export interface ListPageOptions {
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
+
 export interface CreateTokenInput {
   workspaceId: string;
   name: string;
@@ -104,6 +112,28 @@ function createTokenValue(): string {
 
 function isoNow(): string {
   return new Date().toISOString();
+}
+
+// Build a dialect-safe LIMIT/OFFSET clause for raw SQL. SQLite requires LIMIT
+// before OFFSET and rejects a bare OFFSET; PostgreSQL rejects negative LIMIT.
+// When an offset is requested without an explicit limit, emit a very large
+// LIMIT instead of `LIMIT NULL`: better-sqlite3 rejects `LIMIT NULL` ("datatype
+// mismatch") in every form (bound param, raw keyword, inline literal), so the
+// portable cross-dialect choice is a positive integer limit larger than any
+// realistic result set (Number.MAX_SAFE_INTEGER, emitted raw to avoid param
+// binding). Returns an empty fragment when no pagination is requested.
+function buildPagingClause(options?: { limit?: number | undefined; offset?: number | undefined }): ReturnType<typeof sql> {
+  const offset = options?.offset ?? 0;
+  if (options?.limit !== undefined && offset > 0) {
+    return sql`LIMIT ${options.limit} OFFSET ${offset}`;
+  }
+  if (options?.limit !== undefined) {
+    return sql`LIMIT ${options.limit}`;
+  }
+  if (offset > 0) {
+    return sql`LIMIT ${sql.raw(String(Number.MAX_SAFE_INTEGER))} OFFSET ${offset}`;
+  }
+  return sql``;
 }
 
 // ── DB Row Types ───────────────────────────────────────────────────
@@ -268,14 +298,18 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return { token: tokenValue, record };
   }
 
-  public async listTokens(workspaceId: string): Promise<WorkspaceToken[]> {
+  public async listTokens(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceToken[]> {
     const result: WorkspaceToken[] = [];
     for (const record of this.tokenById.values()) {
       if (record.workspaceId === workspaceId) {
         result.push(record);
       }
     }
-    return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    result.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const offset = options?.offset ?? 0;
+    const limit = options?.limit ?? result.length;
+    return result.slice(offset, offset + limit);
   }
 
   public async validateToken(token: string): Promise<WorkspaceToken | undefined> {
@@ -336,14 +370,17 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     return member;
   }
 
-  public async listMembers(workspaceId: string): Promise<WorkspaceMember[]> {
+  public async listMembers(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceMember[]> {
     const result: WorkspaceMember[] = [];
     for (const member of this.members.values()) {
       if (member.workspaceId === workspaceId) {
         result.push(member);
       }
     }
-    return result;
+
+    const offset = options?.offset ?? 0;
+    const limit = options?.limit ?? result.length;
+    return result.slice(offset, offset + limit);
   }
 
   public async updateMemberRole(workspaceId: string, userId: string, role: WorkspaceRole): Promise<WorkspaceMember | undefined> {
@@ -566,23 +603,7 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
 
   public async listWorkspaces(options?: ListWorkspacesOptions): Promise<Workspace[]> {
     const raw = this.raw();
-    const offset = options?.offset ?? 0;
-
-    // Build LIMIT/OFFSET portably. SQLite requires LIMIT before OFFSET and
-    // rejects a bare OFFSET; PostgreSQL rejects negative LIMIT. The safe
-    // combination across both dialects: emit LIMIT only when set, emit OFFSET
-    // only when > 0, and when an offset is requested without an explicit limit
-    // use `LIMIT NULL` (accepted by both as "no limit").
-    let paging: ReturnType<typeof sql>;
-    if (options?.limit !== undefined && offset > 0) {
-      paging = sql`LIMIT ${options.limit} OFFSET ${offset}`;
-    } else if (options?.limit !== undefined) {
-      paging = sql`LIMIT ${options.limit}`;
-    } else if (offset > 0) {
-      paging = sql`LIMIT NULL OFFSET ${offset}`;
-    } else {
-      paging = sql``;
-    }
+    const paging = buildPagingClause(options);
 
     const rows = (options?.status
       ? await raw.all(sql`SELECT * FROM workspaces WHERE status = ${options.status} ORDER BY created_at DESC ${paging}`)
@@ -679,10 +700,11 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     return { token: tokenValue, record };
   }
 
-  public async listTokens(workspaceId: string): Promise<WorkspaceToken[]> {
+  public async listTokens(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceToken[]> {
     const raw = this.raw();
+    const paging = buildPagingClause(options);
     const rows = await raw.all(
-      sql`SELECT * FROM workspace_tokens WHERE workspace_id = ${workspaceId} ORDER BY created_at DESC`,
+      sql`SELECT * FROM workspace_tokens WHERE workspace_id = ${workspaceId} ORDER BY created_at DESC ${paging}`,
     ) as unknown as WorkspaceTokenRow[];
     return rows.map((r) => this.mapToken(r));
   }
@@ -749,10 +771,11 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
     return member;
   }
 
-  public async listMembers(workspaceId: string): Promise<WorkspaceMember[]> {
+  public async listMembers(workspaceId: string, options?: ListPageOptions): Promise<WorkspaceMember[]> {
     const raw = this.raw();
+    const paging = buildPagingClause(options);
     const rows = await raw.all(
-      sql`SELECT * FROM workspace_members WHERE workspace_id = ${workspaceId}`,
+      sql`SELECT * FROM workspace_members WHERE workspace_id = ${workspaceId} ${paging}`,
     ) as unknown as WorkspaceMemberRow[];
     return rows.map((r) => this.mapMember(r));
   }
