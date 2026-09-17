@@ -45,6 +45,15 @@ import {
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 30;
+/**
+ * Max entries the `getClient` `clientCache` may hold before the oldest entry
+ * is evicted. The cache is keyed on `baseUrl::apiKey` (admin-controlled), so in
+ * practice the working set is small and stable; the cap is a backstop against
+ * unbounded growth from many workspaces / model configs / rotated keys over
+ * time. 128 comfortably exceeds any realistic distinct-endpoint count while
+ * bounding worst-case memory (each entry holds one `ChatCompletionsClient`).
+ */
+const CLIENT_CACHE_MAX_ENTRIES = 128;
 const AI_CHAT_MAX_RETRIES = 2;
 const STREAM_HEARTBEAT_INTERVAL_CHARS = 1;
 const LEGACY_QUICK_VALIDATION_MESSAGES_PATH = "/api/ai-chat/quick-validation/messages";
@@ -824,6 +833,40 @@ function ensureModelRuntimeReady(
   );
 }
 
+/**
+ * Get-or-insert a value into a bounded `Map` cache. On a cache hit the cached
+ * value is returned as-is (FIFO, not LRU — see the comment on
+ * `CLIENT_CACHE_MAX_ENTRIES` for why re-ordering on access isn't worth it here).
+ * On a miss the value is inserted; if the cache is already at `maxEntries` the
+ * oldest entry (first in `Map` insertion order) is evicted first so the size
+ * never exceeds the cap. Eviction is O(1): `Map.keys().next()` is the oldest key
+ * and `Map` iterates in insertion order, so no scan of the map is needed.
+ *
+ * Exported so the cap + eviction is unit-testable without spinning up the full
+ * route / a real `ChatCompletionsClient` (the closure-bound `getClient` below is
+ * hard to reach directly).
+ */
+export function upsertBoundedClientCache<V>(
+  cache: Map<string, V>,
+  key: string,
+  create: () => V,
+  maxEntries: number,
+): V {
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const value = create();
+  if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+  return value;
+}
+
 export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app, options) => {
   const clientCache = new Map<string, ChatCompletionsTransport>();
 
@@ -846,32 +889,33 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return options.client;
     }
     const cacheKey = `${model.baseUrl}::${model.apiKey}`;
-    const cached = clientCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-    const clientOptions: {
-      baseUrl: string;
-      apiKey: string;
-      fetchFn?: typeof fetch;
-      maxRetries: number;
-      circuitBreakerFailureThreshold: number;
-      circuitBreakerCooldownMs: number;
-      logger?: { debug: (...args: unknown[]) => void; info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
-    } = {
-      baseUrl: model.baseUrl,
-      apiKey: model.apiKey,
-      maxRetries: 0,
-      circuitBreakerFailureThreshold: options.config.circuitBreakerFailureThreshold,
-      circuitBreakerCooldownMs: options.config.circuitBreakerCooldownMs,
-      logger: app.log.child({ component: "upstream-client", upstreamBaseUrl: model.baseUrl }),
-    };
-    if (options.fetchFn) {
-      clientOptions.fetchFn = options.fetchFn;
-    }
-    const client = new ChatCompletionsClient(clientOptions);
-    clientCache.set(cacheKey, client);
-    return client;
+    return upsertBoundedClientCache(
+      clientCache,
+      cacheKey,
+      () => {
+        const clientOptions: {
+          baseUrl: string;
+          apiKey: string;
+          fetchFn?: typeof fetch;
+          maxRetries: number;
+          circuitBreakerFailureThreshold: number;
+          circuitBreakerCooldownMs: number;
+          logger?: { debug: (...args: unknown[]) => void; info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
+        } = {
+          baseUrl: model.baseUrl,
+          apiKey: model.apiKey,
+          maxRetries: 0,
+          circuitBreakerFailureThreshold: options.config.circuitBreakerFailureThreshold,
+          circuitBreakerCooldownMs: options.config.circuitBreakerCooldownMs,
+          logger: app.log.child({ component: "upstream-client", upstreamBaseUrl: model.baseUrl }),
+        };
+        if (options.fetchFn) {
+          clientOptions.fetchFn = options.fetchFn;
+        }
+        return new ChatCompletionsClient(clientOptions);
+      },
+      CLIENT_CACHE_MAX_ENTRIES,
+    );
   };
 
   app.post("/api/ai-chat/messages", async (request, reply) => {
