@@ -724,14 +724,21 @@ export function createRequestPipeline(ctx: PipelineContext): {
             );
           }
           // Chat Completions surface: forward the synthesized chat.completion.chunk
-          // pivot frames raw.
+          // pivot frames raw. Wire `onUsage` through a wrapper that flips
+          // `rawRecorded` to true once usage has been recorded, so the `finally`
+          // fallback's `check` reflects whether the recorder already fired and we
+          // never emit a spurious zero-token entry alongside the real one. Mirrors
+          // the `copilotStreamTranslator` branch's `recorded`/`check` pattern above.
           let rawRecorded = false;
+          const wrappedOnUsage = onUsage
+            ? (usage: ChatCompletionUsage) => { rawRecorded = true; onUsage(usage); }
+            : undefined;
           return reply.send(
             Readable.from(
               wrapWithFinally(
                 observeRawStreamUsage(
                   createCopilotChatCompletionStream(handle, copilotModel.id),
-                  onUsage,
+                  wrappedOnUsage,
                 ),
                 () => recordStreamingUsageFallback(request, copilotModel.id, route, () => rawRecorded),
               ),

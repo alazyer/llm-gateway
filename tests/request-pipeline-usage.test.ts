@@ -22,8 +22,10 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { describe, expect, it, vi } from "vitest";
 
+import type { CopilotProxyModel, CopilotProxyStreamMessage } from "@llm-gateway/shared";
 import type { AppConfig, GatewayModelConfig } from "../src/config.js";
 import type { ChatCompletionRequest, ChatCompletionResponse } from "../src/contracts.js";
+import type { CopilotProxyConnectionRegistry } from "../src/copilot-proxy/registry.js";
 import { createRequestPipeline, type Surface, type UnknownFieldCounters } from "../src/routes/request-pipeline.js";
 import { createAnthropicMessageStreamTranslator } from "../src/translation/anthropic/stream.js";
 import { createChatCompletionStreamTranslator } from "../src/translation/stream.js";
@@ -130,6 +132,81 @@ function fakeTransport(opts?: {
     createCompletionStream: vi.fn(async () => opts?.stream ?? sseStream(STREAM_WITH_USAGE)) as ChatCompletionsTransport["createCompletionStream"],
   };
 }
+
+// ---------------------------------------------------------------------------
+// Copilot-proxy raw CC streaming branch fixtures
+// ---------------------------------------------------------------------------
+//
+// The `openaiSurface` above routes through `surface.translatorsFor(...)`'s
+// `streamFromCanonical` (the `openaiSurface`-local `observePassthroughUsage`
+// side-channel) on the *direct-model* path — it never reaches the copilot-proxy
+// raw CC branch in `request-pipeline.ts` (the `!surface.copilotStreamTranslator`
+// branch around line 728), which is exactly why the `rawRecorded` double-record
+// bug went uncaught by the tests above. The fixtures below exercise that branch
+// directly: a fake `CopilotProxyConnectionRegistry` that resolves a registered
+// copilot model and dispatches a handle whose `events` emit a canned stream of
+// `CopilotProxyStreamMessage`s. The pipeline's
+// `createCopilotChatCompletionStream` synthesizes raw `chat.completion.chunk`
+// frames from those messages; `observeRawStreamUsage` parses them and fires
+// `onUsage` when a `stream_done` chunk carries `usage`.
+
+const COPILOT_MODEL_ID = "copilot-glm";
+
+const copilotModel: CopilotProxyModel = {
+  id: COPILOT_MODEL_ID,
+  name: "GLM Copilot",
+  native_id: "copilot-glm-native",
+  source: "copilot-",
+  capabilities: {
+    supports_streaming: true,
+    supports_tools: true,
+    supports_usage: true,
+    supports_progress: false,
+  },
+};
+
+/**
+ * A minimal fake `CopilotProxyConnectionRegistry` exposing only the two methods
+ * the pipeline touches on the raw CC streaming branch (`findModel` and
+ * `dispatchRequest`). `findModel` returns the single registered copilot model;
+ * `dispatchRequest` returns a handle whose `events` async-iterates the supplied
+ * stream messages. The pipeline reads `copilotModel.id` (the public id) as the
+ * recorded `model` value.
+ */
+function fakeCopilotRegistry(events: CopilotProxyStreamMessage[]): CopilotProxyConnectionRegistry {
+  const registry = {
+    findModel: (modelId: string) =>
+      modelId === copilotModel.id
+        ? { ...copilotModel, connectionId: "conn-1", created: 1_718_000_000 }
+        : undefined,
+    dispatchRequest: () => ({
+      connectionId: "conn-1",
+      events: (async function* () {
+        for (const message of events) {
+          yield message;
+        }
+      })(),
+      cancel: () => {},
+    }),
+  } as unknown as CopilotProxyConnectionRegistry;
+  return registry;
+}
+
+/** A copilot stream that emits a text delta then a `stream_done` carrying usage. */
+const COPILOT_STREAM_WITH_USAGE: CopilotProxyStreamMessage[] = [
+  { type: "stream_delta", id: "req-1", content_type: "text", content: "Hi" },
+  {
+    type: "stream_done",
+    id: "req-1",
+    usage: { input_tokens: 70, output_tokens: 80, total_tokens: 150 },
+  },
+];
+
+/** A copilot stream that emits a text delta then a `stream_done` with no usage. */
+const COPILOT_STREAM_NO_USAGE: CopilotProxyStreamMessage[] = [
+  { type: "stream_delta", id: "req-1", content_type: "text", content: "Hi" },
+  { type: "stream_done", id: "req-1" },
+];
 
 // ---------------------------------------------------------------------------
 // Surfaces — one per real surface's stream side-channel
@@ -281,6 +358,8 @@ function buildApp(opts: {
   workspace?: Workspace;
   surface?: Surface<Parsed>;
   getClient?: (m: GatewayModelConfig) => ChatCompletionsTransport;
+  copilotProxyRegistry?: CopilotProxyConnectionRegistry;
+  allowedPrefixes?: readonly string[];
 }): UsageHarness {
   const storage = opts.storage ?? new InMemoryWorkspaceStorage();
   const getClient = opts.getClient ?? (() => fakeTransport());
@@ -290,6 +369,8 @@ function buildApp(opts: {
     log: app.log,
     getClient: (m) => getClient(m),
     unknownFieldCounters: new Map() as Map<string, UnknownFieldCounters>,
+    ...(opts.copilotProxyRegistry ? { copilotProxyRegistry: opts.copilotProxyRegistry } : {}),
+    ...(opts.allowedPrefixes ? { allowedPrefixes: opts.allowedPrefixes } : {}),
     // Omit `storage` when there is no workspace so the pipeline's
     // `!ctx.storage || !request.workspace` guards short-circuit cleanly.
     ...(opts.workspace ? { storage } : {}),
@@ -493,6 +574,91 @@ describe("request pipeline usage — no workspace / no storage", () => {
       });
       expect(nonStream.statusCode).toBe(200);
       // No storage to spy on; the invariant is "no throw, 200 both modes".
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Copilot-proxy raw CC streaming branch (`!surface.copilotStreamTranslator`):
+// the `rawRecorded` guard must feed back from `onUsage` so the finally-fallback
+// does not double-record. The surfaces above route through translator
+// side-channels (or the direct-model path) and never reach this branch.
+// ---------------------------------------------------------------------------
+
+describe("request pipeline usage — copilot raw CC streaming branch", () => {
+  it("records real tokens exactly once when a usage chunk is present (no spurious zero-token fallback)", async () => {
+    // Regression for COM-763: the raw CC branch declared `rawRecorded` but
+    // never flipped it to `true` after `onUsage` fired, so the finally-fallback
+    // recorded a second zero-token entry. After the fix, `wrappedOnUsage` sets
+    // `rawRecorded = true` and the fallback skips.
+    const { storage, workspace } = await createTestWorkspace();
+    const { app, recordUsage } = buildApp({
+      storage,
+      workspace,
+      surface: openaiSurface,
+      copilotProxyRegistry: fakeCopilotRegistry(COPILOT_STREAM_WITH_USAGE),
+      allowedPrefixes: ["copilot-"],
+    });
+
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: COPILOT_MODEL_ID, stream: true, messages: [{ role: "user", content: "hi" }] },
+      });
+      expect(res.statusCode).toBe(200);
+      // Exactly-once invariant: `onUsage` recorded the real tokens once and the
+      // finally-fallback saw `rawRecorded === true` and skipped. Pre-fix this
+      // asserted `toHaveBeenCalledTimes(2)`.
+      expect(recordUsage).toHaveBeenCalledTimes(1);
+      const [record] = recordUsage.mock.calls[0]!;
+      expect(record).toMatchObject({
+        workspaceId: workspace.id,
+        model: COPILOT_MODEL_ID,
+        // `translateCopilotUsage` maps input_tokens→prompt_tokens,
+        // output_tokens→completion_tokens, total_tokens→total_tokens.
+        promptTokens: 70,
+        completionTokens: 80,
+        totalTokens: 150,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("records a single zero-token entry via the fallback when no usage chunk is present", async () => {
+    // Regression guard for the fix: when the copilot stream emits no usage, the
+    // raw CC branch must still record exactly one zero-token entry through the
+    // finally-fallback (rawRecorded stays false → fallback fires once).
+    const { storage, workspace } = await createTestWorkspace();
+    const { app, recordUsage } = buildApp({
+      storage,
+      workspace,
+      surface: openaiSurface,
+      copilotProxyRegistry: fakeCopilotRegistry(COPILOT_STREAM_NO_USAGE),
+      allowedPrefixes: ["copilot-"],
+    });
+
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: COPILOT_MODEL_ID, stream: true, messages: [{ role: "user", content: "hi" }] },
+      });
+      expect(res.statusCode).toBe(200);
+      // No usage chunk → `onUsage` never fired → `rawRecorded` stays false →
+      // the fallback records a single zero-token entry.
+      expect(recordUsage).toHaveBeenCalledTimes(1);
+      const [record] = recordUsage.mock.calls[0]!;
+      expect(record).toMatchObject({
+        workspaceId: workspace.id,
+        model: COPILOT_MODEL_ID,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      });
     } finally {
       await app.close();
     }
