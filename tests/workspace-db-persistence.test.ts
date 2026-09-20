@@ -93,24 +93,47 @@ describe("DbWorkspaceStorage — restart persistence", () => {
   });
 
   it("a revoked token stays revoked after restart (durable revocation)", async () => {
-    // Instance A: create + revoke.
+    // Instance A: create a doomed token plus a control token that should keep
+    // working, then revoke only the doomed one. The control proves the reload
+    // didn't nuke unrelated state; the doomed one proves revocation persisted.
     await openAndMigrate();
     const storageA = new DbWorkspaceStorage();
     const ws = await storageA.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
-    const { token, record } = await storageA.createToken({
+    const { token: revokedToken, record: revokedRecord } = await storageA.createToken({
       workspaceId: ws.id,
       name: "doomed",
       scopes: ["read"],
     });
-    expect(await storageA.revokeToken(ws.id, record.id)).toBe(true);
+    const { token: liveToken, record: liveRecord } = await storageA.createToken({
+      workspaceId: ws.id,
+      name: "survivor",
+      scopes: ["read", "write"],
+    });
 
-    // Restart.
+    // Both tokens validate before revocation.
+    expect(await storageA.validateToken(revokedToken)).toBeDefined();
+    expect(await storageA.validateToken(liveToken)).toBeDefined();
+
+    // Revoke only the doomed token.
+    expect(await storageA.revokeToken(ws.id, revokedRecord.id)).toBe(true);
+
+    // Restart: close the singleton, reopen at the SAME path, build instance B.
+    // The DB file is the only shared state — instance B holds none of A's maps.
     await closeDatabase();
     await openAndMigrate();
     const storageB = new DbWorkspaceStorage();
 
-    // Token is gone — validation fails and listing excludes it.
-    expect(await storageB.validateToken(token)).toBeUndefined();
-    expect(await storageB.listTokens(ws.id)).toHaveLength(0);
+    // Revoked token stays revoked — no resurrection across the reload.
+    expect(await storageB.validateToken(revokedToken)).toBeUndefined();
+
+    // The control token still validates after the restart.
+    const survivor = await storageB.validateToken(liveToken);
+    expect(survivor).toBeDefined();
+    expect(survivor?.id).toBe(liveRecord.id);
+
+    // Listing reflects exactly the surviving token — the revoked one is gone.
+    const remaining = await storageB.listTokens(ws.id);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.id).toBe(liveRecord.id);
   });
 });
