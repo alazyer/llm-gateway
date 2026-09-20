@@ -12,10 +12,48 @@ import {
   insertGatewayConfig,
 } from "./db/repository.js";
 import type { ChainModelRow, GatewayConfigRow, ModelRow } from "./db/types.js";
+import { collectMetrics } from "./metrics/collector.js";
+import type { LoggerLike } from "./upstream/transport.js";
 
 /** Coerce a stored integer (0/1) boolean column to a `boolean`. */
 function fromSqlBool(value: number): boolean {
   return value === 1;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-config logger (D1)
+// ---------------------------------------------------------------------------
+
+/**
+ * No-op logger used until {@link initRuntimeConfigLogger} wires in the real
+ * Fastify logger at bootstrap. Mirrors the {@link initRepositoryLogger} pattern
+ * in `src/db/repository.ts`: `refreshGatewaySettings` has a bootstrap call site
+ * (via {@link applyDatabaseFallbackConfig}, before `createApp` exposes `app.log`)
+ * and an admin-write call site (which does reach `app.log`), so a module-level
+ * setter — not a threaded parameter — keeps `refreshGatewaySettings`'s signature
+ * unchanged and gives both paths one logger. All four severity methods are empty.
+ */
+const noopLogger: LoggerLike = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+/**
+ * Module-level logger resolved at call time by {@link refreshGatewaySettings}.
+ * Defaults to {@link noopLogger} until {@link initRuntimeConfigLogger} overrides it.
+ */
+let runtimeConfigLogger: LoggerLike = noopLogger;
+
+/**
+ * Inject the Fastify application logger so gateway-config reload events flow
+ * through `app.log` (and thus the gateway's redaction policy). Called once at
+ * bootstrap in `server.ts` right after `initRepositoryLogger(app.log)`.
+ * Free-function setter mirroring {@link initRepositoryLogger}.
+ */
+export function initRuntimeConfigLogger(logger: LoggerLike): void {
+  runtimeConfigLogger = logger;
 }
 
 /**
@@ -375,18 +413,81 @@ export async function refreshGatewaySettings(config: AppConfig, _env: NodeJS.Pro
     return;
   }
 
+  // Snapshot the seven reloadable fields' current values before mutating (D2),
+  // so a `changedFields` transition list can be built from old vs new. `===`
+  // suffices for every reloadable field (numbers, booleans, the
+  // `defaultModel` string, the `healthProbeQuorum` enum).
+  const nextHealthProbeQuorum = parseHealthProbeQuorum(row.healthProbeQuorum);
+  const before = {
+    requestTimeoutMs: config.requestTimeoutMs,
+    maxRetries: config.maxRetries,
+    circuitBreakerFailureThreshold: config.circuitBreakerFailureThreshold,
+    circuitBreakerCooldownMs: config.circuitBreakerCooldownMs,
+    healthProbeEnabled: config.healthProbeEnabled,
+    healthProbeQuorum: config.healthProbeQuorum,
+    defaultModel: config.defaultModel,
+  };
+
   config.requestTimeoutMs = row.requestTimeoutMs;
   config.maxRetries = row.maxRetries;
   config.circuitBreakerFailureThreshold = row.circuitBreakerFailureThreshold;
   config.circuitBreakerCooldownMs = row.circuitBreakerCooldownMs;
   config.healthProbeEnabled = row.healthProbeEnabled;
-  config.healthProbeQuorum = parseHealthProbeQuorum(row.healthProbeQuorum);
+  config.healthProbeQuorum = nextHealthProbeQuorum;
 
   // Only override the default model when the column is non-null, mirroring
   // applyDatabaseFallbackConfig:278 — a null column leaves the existing value.
+  // Per D2, `defaultModel` is "changed" iff the column is non-null AND differs
+  // from the current value; a null column means the field is untouched, not a
+  // transition to report.
   if (row.defaultModel !== null) {
     config.defaultModel = row.defaultModel;
   }
+
+  // Build the transition list of fields that actually changed (D2/D3). Only
+  // reloadable fields appear; secrets and setup-bound fields are never logged.
+  const transitions: Array<{ field: string; from: unknown; to: unknown }> = [];
+  if (before.requestTimeoutMs !== row.requestTimeoutMs) {
+    transitions.push({ field: "requestTimeoutMs", from: before.requestTimeoutMs, to: row.requestTimeoutMs });
+  }
+  if (before.maxRetries !== row.maxRetries) {
+    transitions.push({ field: "maxRetries", from: before.maxRetries, to: row.maxRetries });
+  }
+  if (before.circuitBreakerFailureThreshold !== row.circuitBreakerFailureThreshold) {
+    transitions.push({
+      field: "circuitBreakerFailureThreshold",
+      from: before.circuitBreakerFailureThreshold,
+      to: row.circuitBreakerFailureThreshold,
+    });
+  }
+  if (before.circuitBreakerCooldownMs !== row.circuitBreakerCooldownMs) {
+    transitions.push({
+      field: "circuitBreakerCooldownMs",
+      from: before.circuitBreakerCooldownMs,
+      to: row.circuitBreakerCooldownMs,
+    });
+  }
+  if (before.healthProbeEnabled !== row.healthProbeEnabled) {
+    transitions.push({ field: "healthProbeEnabled", from: before.healthProbeEnabled, to: row.healthProbeEnabled });
+  }
+  if (before.healthProbeQuorum !== nextHealthProbeQuorum) {
+    transitions.push({ field: "healthProbeQuorum", from: before.healthProbeQuorum, to: nextHealthProbeQuorum });
+  }
+  // `defaultModel` only transitions when the column is non-null and differs.
+  if (row.defaultModel !== null && before.defaultModel !== row.defaultModel) {
+    transitions.push({ field: "defaultModel", from: before.defaultModel, to: row.defaultModel });
+  }
+
+  const outcome = transitions.length > 0 ? "applied" : "noop";
+  // Pino-style call: object (context) first, message second. A swapped call
+  // compiles (the first arg is `unknown`) but silently drops the context
+  // object — keep this order. The noop event is emitted too (D3) so an
+  // operator can distinguish "reload ran, nothing changed" from "no reload ran".
+  runtimeConfigLogger.info(
+    { changed: transitions.map((t) => t.field), transitions },
+    "gateway config reloaded",
+  );
+  collectMetrics.configReloadsTotal.inc({ outcome });
 }
 
 export async function applyDatabaseFallbackConfig(
@@ -436,6 +537,13 @@ export async function applyDatabaseFallbackConfig(
   // model-derived config.upstreamBaseUrl is current before the scalar
   // default_model is written (Q2).
   await refreshRuntimeModels(config, env);
+  // Bootstrap reload: this runs during applyDatabaseFallbackConfig, BEFORE
+  // server.ts can call initRuntimeConfigLogger(app.log) (the setter is wired
+  // after createApp returns). At bootstrap the runtime-config logger is still
+  // the noopLogger, so this reload emits no log line and no counter increment.
+  // That is intended (D5): bootstrap is the initial load, not an incident-time
+  // admin write, and counting it as a "reload" would be noise. The observability
+  // target is the post-bootstrap admin-write path, which reaches app.log.
   await refreshGatewaySettings(config, env);
   config.upstreamBaseUrl = config.models[0]?.baseUrl ?? baseConfig.upstreamBaseUrl;
 
