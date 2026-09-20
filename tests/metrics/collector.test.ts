@@ -1,7 +1,7 @@
 /**
  * Unit tests for the Prometheus metrics collector (`src/metrics/collector.ts`).
  *
- * Coverage bar: `statusClassFromCode` per branch, the singleton's five
+ * Coverage bar: `statusClassFromCode` per branch, the singleton's six
  * instruments (names + label names), counter/histogram/gauge increment +
  * registry reflection, reset idempotency. Uses the module singleton
  * `collectMetrics` directly (Decision D5 — do NOT construct a second instance).
@@ -40,11 +40,12 @@ describe("statusClassFromCode", () => {
 });
 
 describe("collectMetrics singleton instruments", () => {
-  it("registers exactly five instruments with the documented names and label names", () => {
+  it("registers exactly six instruments with the documented names and label names", () => {
     const json = collectMetrics.registry.getMetricsAsArray();
     const names = json.map((m) => m.name).sort();
     expect(names).toEqual(
       [
+        "gateway_config_reloads_total",
         "gateway_in_flight_requests",
         "gateway_rate_limit_hits_total",
         "gateway_requests_total",
@@ -59,6 +60,7 @@ describe("collectMetrics singleton instruments", () => {
     expect(byName["gateway_upstream_errors_total"].labelNames).toEqual(["surface", "model", "status_class", "error_kind"]);
     expect(byName["gateway_rate_limit_hits_total"].labelNames).toEqual(["surface"]);
     expect(byName["gateway_in_flight_requests"].labelNames).toEqual(["surface"]);
+    expect(byName["gateway_config_reloads_total"].labelNames).toEqual(["outcome"]);
   });
 
   it("histogram exposes the documented latency buckets", () => {
@@ -129,6 +131,14 @@ describe("instrument increments are reflected in the registry", () => {
     collectMetrics.inFlight.dec(labels);
     expect(findValue("gateway_in_flight_requests", labels)?.value).toBe(0);
   });
+
+  it("configReloadsTotal.inc reflects the applied/noop outcome labels", () => {
+    collectMetrics.configReloadsTotal.inc({ outcome: "applied" });
+    collectMetrics.configReloadsTotal.inc({ outcome: "applied" });
+    collectMetrics.configReloadsTotal.inc({ outcome: "noop" });
+    expect(findValue("gateway_config_reloads_total", { outcome: "applied" })?.value).toBe(2);
+    expect(findValue("gateway_config_reloads_total", { outcome: "noop" })?.value).toBe(1);
+  });
 });
 
 describe("reset()", () => {
@@ -139,9 +149,9 @@ describe("reset()", () => {
 
     collectMetrics.reset();
 
-    // All five instruments remain registered after reset.
+    // All six instruments remain registered after reset.
     const names = collectMetrics.registry.getMetricsAsArray().map((m) => m.name);
-    expect(names).toHaveLength(5);
+    expect(names).toHaveLength(6);
 
     // A previously-incremented counter has no sample after reset (zeroed).
     expect(findValue("gateway_requests_total", labels)).toBeUndefined();

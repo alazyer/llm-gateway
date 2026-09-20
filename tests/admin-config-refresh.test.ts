@@ -17,7 +17,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
-import { applyDatabaseFallbackConfig, refreshGatewaySettings } from "../src/runtime-config.js";
+import { applyDatabaseFallbackConfig, initRuntimeConfigLogger, refreshGatewaySettings } from "../src/runtime-config.js";
+import { collectMetrics } from "../src/metrics/collector.js";
 import { closeDatabase, openDatabase, getDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
@@ -317,10 +318,27 @@ describe("refreshRuntimeModels unit", () => {
 });
 
 describe("refreshGatewaySettings unit", () => {
+  // Noop logger restored in afterEach so the module-level runtimeConfigLogger
+  // does not leak a stub into sibling describe blocks.
+  const noopRuntimeConfigLogger = {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+  let infoSpy: ReturnType<typeof vi.fn>;
+
   beforeEach(async () => {
     await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-refresh-settings-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     resetCircuitBreakers();
+    collectMetrics.reset();
+    infoSpy = vi.fn();
+    initRuntimeConfigLogger({ ...noopRuntimeConfigLogger, info: infoSpy });
+  });
+
+  afterEach(() => {
+    initRuntimeConfigLogger(noopRuntimeConfigLogger);
   });
 
   it("re-reads reloadable gateway fields from the DB singleton and mutates config in-place", async () => {
@@ -389,6 +407,98 @@ describe("refreshGatewaySettings unit", () => {
     await updateGatewayConfig({ default_model: null });
     await refreshGatewaySettings(config, BASE_ENV);
     expect(config.defaultModel).toBe("glm-5");
+  });
+
+  /**
+   * Read the `gateway_config_reloads_total` counter sample for a given outcome
+   * label from the singleton registry (mirrors `tests/metrics/collector.test.ts`).
+   * Returns undefined when no sample has been recorded for that outcome.
+   */
+  function readReloadCounter(outcome: string): number | undefined {
+    const metric = collectMetrics.registry.getMetricsAsArray().find(
+      (m) => m.name === "gateway_config_reloads_total",
+    ) as
+      | { hashMap: Record<string, { value: number; labels: Record<string, string> }> }
+      | undefined;
+    if (!metric) return undefined;
+    const sample = Object.values(metric.hashMap).find((v) => v.labels.outcome === outcome);
+    return sample?.value;
+  }
+
+  it("a changing reload logs an applied event with transitioned field names and increments the applied counter", async () => {
+    openDatabase({ GATEWAY_DB_PATH: join(tempDir, "applied.db") });
+    await runMigrations(getDatabase(), allMigrations);
+    await seedFromConfig({ ...baseConfig(), models: [] });
+
+    const config = await applyDatabaseFallbackConfig(
+      baseConfig(),
+      { missingModels: false, missingModelChains: false },
+      BASE_ENV,
+    );
+
+    // Bootstrap already ran one (noop) reload under the stub logger; reset the
+    // spy + counter so only the changing reload below is observed.
+    infoSpy.mockClear();
+    collectMetrics.reset();
+
+    await updateGatewayConfig({
+      request_timeout_ms: 60000,
+      max_retries: 4,
+      circuit_breaker_failure_threshold: 3,
+      health_probe_quorum: "majority",
+    });
+    await refreshGatewaySettings(config, BASE_ENV);
+
+    // Pino-style call: object (context) first, message second.
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    const [context, message] = infoSpy.mock.calls[0];
+    expect(message).toBe("gateway config reloaded");
+    expect(context).toMatchObject({ changed: expect.arrayContaining([
+      "requestTimeoutMs",
+      "maxRetries",
+      "circuitBreakerFailureThreshold",
+      "healthProbeQuorum",
+    ]) });
+    // Only the four changed fields transitioned — no unchanged field leaks in.
+    expect(context.changed).toHaveLength(4);
+    expect(context.transitions).toHaveLength(4);
+    for (const t of context.transitions) {
+      expect(t).toHaveProperty("field");
+      expect(t).toHaveProperty("from");
+      expect(t).toHaveProperty("to");
+      expect(t.from).not.toEqual(t.to);
+    }
+
+    // The applied counter incremented; the noop counter did not.
+    expect(readReloadCounter("applied")).toBe(1);
+    expect(readReloadCounter("noop")).toBeUndefined();
+  });
+
+  it("a no-change reload logs a noop event (changed: []) and increments the noop counter with no applied increment", async () => {
+    openDatabase({ GATEWAY_DB_PATH: join(tempDir, "noop.db") });
+    await runMigrations(getDatabase(), allMigrations);
+    await seedFromConfig({ ...baseConfig(), models: [] });
+
+    const config = await applyDatabaseFallbackConfig(
+      baseConfig(),
+      { missingModels: false, missingModelChains: false },
+      BASE_ENV,
+    );
+
+    // Reset after bootstrap so only the no-change reload below is observed.
+    infoSpy.mockClear();
+    collectMetrics.reset();
+
+    // No DB mutation: the re-read matches the in-memory config exactly.
+    await refreshGatewaySettings(config, BASE_ENV);
+
+    expect(infoSpy).toHaveBeenCalledTimes(1);
+    const [context, message] = infoSpy.mock.calls[0];
+    expect(message).toBe("gateway config reloaded");
+    expect(context).toMatchObject({ changed: [], transitions: [] });
+
+    expect(readReloadCounter("noop")).toBe(1);
+    expect(readReloadCounter("applied")).toBeUndefined();
   });
 
   it("is a no-op when no gateway_config singleton row exists", async () => {

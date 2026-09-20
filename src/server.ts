@@ -5,7 +5,7 @@ import { loadConfigForRuntime } from "./config.js";
 import { closeDatabase, openDatabase } from "./db/index.js";
 import { allMigrations } from "./db/migrations/all.js";
 import { runMigrations } from "./db/migrations/index.js";
-import { applyDatabaseFallbackConfig } from "./runtime-config.js";
+import { applyDatabaseFallbackConfig, initRuntimeConfigLogger } from "./runtime-config.js";
 import { initRepositoryLogger } from "./db/repository.js";
 
 /**
@@ -167,6 +167,12 @@ async function main(): Promise<void> {
   // gateway's redaction policy applies. Wired after createApp returns app.log
   // and before app.listen.
   initRepositoryLogger(app.log);
+  // D1: route gateway-config reload events through the Fastify logger too, so
+  // the redaction policy applies and post-bootstrap admin writes are observable.
+  // Wired right after initRepositoryLogger; the bootstrap reload already ran
+  // (above, in applyDatabaseFallbackConfig) under the noop default and is
+  // intentionally silent (D5).
+  initRuntimeConfigLogger(app.log);
 
   const controller = createShutdownController({
     log: app.log as unknown as ShutdownLogger,

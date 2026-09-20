@@ -1,7 +1,7 @@
 /**
  * Prometheus metrics collector for the LLM Gateway.
  *
- * Defines the five gateway-specific instruments on a shared `Registry` exposed
+ * Defines the six gateway-specific instruments on a shared `Registry` exposed
  * via `GET /metrics`. Process-level default metrics are intentionally NOT
  * collected — the design (Stage 1 `design.md` Decision 4) bounds cardinality to
  * the gateway's own request/upstream surface, not the Node runtime.
@@ -42,6 +42,8 @@ class GatewayMetrics {
   public readonly rateLimitHits: Counter<string>;
   /** Currently in-flight gateway requests, by surface. */
   public readonly inFlight: Gauge<string>;
+  /** Gateway-config hot-reloads, by reload outcome (`applied` / `noop`). */
+  public readonly configReloadsTotal: Counter<string>;
 
   public constructor() {
     this.registry = new Registry();
@@ -79,6 +81,13 @@ class GatewayMetrics {
       name: "gateway_in_flight_requests",
       help: "Currently in-flight gateway requests, by surface.",
       labelNames: ["surface"],
+      registers: [this.registry],
+    });
+
+    this.configReloadsTotal = new Counter({
+      name: "gateway_config_reloads_total",
+      help: "Gateway-config hot-reloads, by reload outcome.",
+      labelNames: ["outcome"],
       registers: [this.registry],
     });
   }
