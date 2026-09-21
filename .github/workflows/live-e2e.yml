@@ -1,0 +1,223 @@
+# Nightly live end-to-end verification — release-confidence signal, NOT a
+# merge gate. The existing per-PR `ci.yml` remains the merge gate; this job runs
+# the live 2-prompts × 3-endpoints matrix against a real (built) gateway on a
+# schedule, catching real-HTTP regressions (translation, streaming close timing,
+# auth passthrough) the stubbed per-PR e2e suite cannot.
+#
+# Graceful degradation (core design): the job has two legs selected at runtime by
+# whether the `E2E_LIVE_API_KEY` secret is present.
+#   - Leg A (live):  key present  → gateway points at the real upstream LLM, the
+#                    live matrix runs against a real model.
+#   - Leg B (stub):  key absent   → a tiny stub upstream serves canned OpenAI
+#                    payloads, the live matrix still runs and proves
+#                    boot/bind/serve + a genuine 2×3 round-trip with no live LLM.
+# The job NEVER fails solely because the key is absent — Leg B is a valid green
+# outcome. Step-level `if` cannot reference `secrets.*` directly, so a job-level
+# `env.HAS_LIVE_KEY` bridge selects the leg.
+name: Live E2E (nightly)
+
+on:
+  schedule:
+    # 09:07 UTC daily — non-:00 minute per the anti-:00 convention. GitHub
+    # Actions cron is UTC-only.
+    - cron: "7 9 * * *"
+  # Path-filtered push/PR so a change to the live tests or this workflow itself
+  # exercises the job on the PR that touches them — cheap on-demand runs without
+  # running it on every PR (the live matrix is too slow/expensive for every PR).
+  push:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/live-e2e.yml"
+      - ".github/live-e2e/**"
+      - "tests/e2e/live/**"
+      - "scripts/e2e-verify.sh"
+  pull_request:
+    paths:
+      - ".github/workflows/live-e2e.yml"
+      - ".github/live-e2e/**"
+      - "tests/e2e/live/**"
+      - "scripts/e2e-verify.sh"
+  workflow_dispatch:
+    # Manual trigger — lets a human run either leg on demand. Leg selection still
+    # keys off the `E2E_LIVE_API_KEY` secret; a manual run with no key runs Leg B.
+
+# Cancel superseded runs on the same ref (esp. for path-filtered PR pushes).
+concurrency:
+  group: live-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-e2e:
+    name: Live e2e matrix
+    runs-on: ubuntu-latest
+    # Step-level `if` cannot read `secrets.*`; bridge it through an env var so
+    # the two legs can branch on key presence.
+    env:
+      HAS_LIVE_KEY: ${{ secrets.E2E_LIVE_API_KEY != '' }}
+      E2E_MODEL: ${{ secrets.E2E_MODEL || 'glm-5.1' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0 # matches packageManager in package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24 # matches Dockerfile's node:24-alpine
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build gateway
+        run: pnpm build
+
+      - name: Report leg
+        # Surface which leg is about to run so the run log states it plainly.
+        run: |
+          if [[ "${HAS_LIVE_KEY}" == "true" ]]; then
+            echo "::notice::Leg A (live upstream) — E2E_LIVE_API_KEY is present."
+          else
+            echo "::notice::Leg B (stubbed upstream) — E2E_LIVE_API_KEY absent, graceful degradation."
+          fi
+
+      # ── Leg B only: boot the standalone stub upstream ──────────────────────
+      # The gateway is a standalone `pnpm start` process (production fidelity),
+      # so it uses the real global `fetch` — it needs a reachable upstream to
+      # return 200s without a live LLM. This stub serves the same canned OpenAI
+      # payloads the in-process e2e stub returns. Leg A skips this and points
+      # the gateway at the real upstream instead.
+      - name: Start stub upstream (Leg B)
+        if: env.HAS_LIVE_KEY != 'true'
+        run: |
+          PORT=4199 node .github/live-e2e/stub-upstream.mjs > stub-upstream.log 2>&1 &
+          echo "STUB_UPSTREAM_PID=$!" >> "$GITHUB_ENV"
+          # Wait for the stub to accept connections before the gateway points
+          # at it — bounded retry, fails fast if the stub did not bind.
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4199/healthz >/dev/null; then
+              echo "Stub upstream is ready."
+              break
+            fi
+            sleep 1
+            if [[ "$i" == "30" ]]; then
+              echo "::error::Stub upstream failed to start within 30s."
+              cat stub-upstream.log
+              exit 1
+            fi
+          done
+
+      - name: Generate gateway config
+        # Throwaway config (gitignored filename). base_url differs per leg;
+        # api_key_env resolves the key the gateway reads at boot — Leg A reads
+        # the real key, Leg B reads a stub value (the gateway validates the env
+        # var is non-empty at boot, so it must be set in both legs).
+        # NOTE: the heredoc body is flush-left because a plain `<<YAML` (not
+        # `<<-YAML`) preserves leading whitespace literally — an indented body
+        # would produce a YAML root with leading spaces (invalid YAML).
+        run: |
+          if [[ "${HAS_LIVE_KEY}" == "true" ]]; then
+            BASE_URL="${{ secrets.E2E_LIVE_BASE_URL }}"
+          else
+            BASE_URL="http://127.0.0.1:4199"
+          fi
+          cat > gateway.config.live-e2e.yaml <<YAML
+          default_model: ${E2E_MODEL}
+          models:
+            - name: ${E2E_MODEL}
+              upstream_model: ${E2E_MODEL}
+              base_url: ${BASE_URL}
+              api_key_env: E2E_LIVE_API_KEY
+              supports_tools: true
+              supports_streaming: true
+              unknown_field_mode: warn
+          YAML
+          echo "Generated gateway.config.live-e2e.yaml (base_url: ${BASE_URL})"
+
+      - name: Seed gateway database
+        # `server.ts`'s main() reads models from the DB at runtime (not from the
+        # YAML) and does not seed from config — on a fresh CI runner the DB is
+        # empty and the gateway would 404 every request. Run the explicit
+        # openDatabase → runMigrations → seedFromConfig boot path (mirrors
+        # scripts/smoke-sqlite-persistence.ts) against the live-e2e config so
+        # the gateway reads a seeded DB. Same GATEWAY_DB_PATH as the gateway.
+        env:
+          GATEWAY_CONFIG_PATH: ${{ github.workspace }}/gateway.config.live-e2e.yaml
+          GATEWAY_DB_PATH: ${{ github.workspace }}/data/gateway.db
+          # Leg A: the real key; Leg B: a stub value so the gateway's
+          # api_key_env validation passes at seed time.
+          E2E_LIVE_API_KEY: ${{ env.HAS_LIVE_KEY == 'true' && secrets.E2E_LIVE_API_KEY || 'stub-api-key' }}
+        run: pnpm exec tsx .github/live-e2e/seed-db.mjs
+
+      - name: Start gateway
+        # Boot the BUILT gateway on PORT=3001 (matches the verification recipe).
+        # Auth is left disabled (no gateway_auth_token_env) so both the vitest
+        # live tests and the shell helper succeed without E2E_AUTH — the plan's
+        # default (open question 2).
+        env:
+          GATEWAY_CONFIG_PATH: ${{ github.workspace }}/gateway.config.live-e2e.yaml
+          GATEWAY_DB_PATH: ${{ github.workspace }}/data/gateway.db
+          PORT: "3001"
+          HOST: "127.0.0.1"
+          LOG_LEVEL: info
+          # Leg A: the real key; Leg B: a stub value so the gateway's
+          # api_key_env validation passes at boot.
+          E2E_LIVE_API_KEY: ${{ env.HAS_LIVE_KEY == 'true' && secrets.E2E_LIVE_API_KEY || 'stub-api-key' }}
+        run: |
+          node dist/server.js > gateway.log 2>&1 &
+          echo "GATEWAY_PID=$!" >> "$GITHUB_ENV"
+
+      - name: Wait for gateway /healthz
+        # Workflow-level assertion that the gateway booted and bound before the
+        # matrix runs (deliverable #5). Bounded retry: 30 tries × 2s.
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3001/healthz >/dev/null; then
+              echo "Gateway is ready (/healthz 200)."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Gateway /healthz never returned 200 within 60s."
+          echo "--- gateway.log ---"
+          cat gateway.log
+          exit 1
+
+      - name: Run live e2e matrix
+        # Both legs run the live vitest project (it runs because E2E_BASE_URL is
+        # set). Leg A targets a real LLM; Leg B targets the stub upstream. Then
+        # the shell helper prints the human-readable Go/No-Go table.
+        env:
+          E2E_BASE_URL: http://127.0.0.1:3001
+        run: |
+          pnpm test:e2e:live
+          bash scripts/e2e-verify.sh
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-e2e-logs
+          path: |
+            gateway.log
+            stub-upstream.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Teardown gateway
+        # Always stop the gateway and stub — never leave a running instance,
+        # even on failure.
+        if: always()
+        run: |
+          if [[ -n "${GATEWAY_PID}" ]]; then
+            kill "${GATEWAY_PID}" 2>/dev/null || true
+            wait "${GATEWAY_PID}" 2>/dev/null || true
+          fi
+          if [[ -n "${STUB_UPSTREAM_PID}" ]]; then
+            kill "${STUB_UPSTREAM_PID}" 2>/dev/null || true
+          fi
