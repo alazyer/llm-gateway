@@ -337,35 +337,38 @@ describe("CC ↔ Anthropic reverse translators — field-level parity", () => {
 // and a `log.warn` (§9.1 / §9.2).
 // ---------------------------------------------------------------------------
 
-describe("cross-family pairs — pivot fallback is observable (v1)", () => {
-  it("/v1/responses → anthropic-messages-upstream falls back to the CC pivot with an observable signal", async () => {
-    // The model declares an anthropic-messages upstream, but the client surface
-    // is /v1/responses — a cross-family pair with no native translator in v1.
-    // The gateway falls back to the CC pivot: Responses → CC request, CC
-    // upstream call (a ChatCompletionsClient), CC → Responses response.
+describe("cross-family pairs — v2 native path (no pivot fallback)", () => {
+  it("/v1/responses → anthropic-messages-upstream routes through the native MessagesClient (no pivot)", async () => {
+    // v2: the cross-family pair (Responses-client ↔ anthropic-messages-upstream)
+    // now has a direct composed translator (Responses→CC→Anthropic) feeding the
+    // model's declared native `MessagesClient`. The upstream call speaks
+    // Anthropic, NOT the CC pivot — so the fetch mock returns an Anthropic
+    // Messages response and is called at the /v1/messages path.
     const crossModel = makeModel({
       name: "cross-resp-anth",
       upstreamModel: "cross-resp-anth-upstream",
       upstreamSurface: "anthropic-messages",
     });
 
-    const fetchMock = vi.fn(async () =>
-      jsonOk({
-        id: "chatcmpl-1",
-        object: "chat.completion",
-        created: 1_718_000_000,
+    const fetchMock = vi.fn(async (url: string) => {
+      // §9.3: the native transport selection uses the model's declared
+      // upstreamSurface — the MessagesClient calls ${baseUrl}/v1/messages.
+      expect(String(url)).toContain("/v1/messages");
+      return jsonOk({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
         model: "cross-resp-anth-upstream",
-        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "pivot ok" } }],
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-      }),
-    );
+        content: [{ type: "text", text: "native ok" }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 2 },
+      });
+    });
     const app = createApp({
       config: makeConfig([crossModel]),
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    // §9.1: the pivot fallback emits a `log.warn` carrying the resolved surface
-    // and the model's declared upstream surface (best-effort spy — the
-    // `x-pivot-fallback` header below is the primary asserted signal).
     const warnSpy = vi.spyOn(app.log, "warn");
 
     try {
@@ -375,45 +378,59 @@ describe("cross-family pairs — pivot fallback is observable (v1)", () => {
         payload: { model: "cross-resp-anth", input: "hi" },
       });
 
-      // Served correctly via the pivot (a Responses-shaped response).
+      // Served correctly via the composed translator (a Responses-shaped
+      // response translated from the native Anthropic upstream).
       expect(response.statusCode).toBe(200);
       const body = response.json();
       expect(body.object).toBe("response");
-      expect(body.output_text).toBe("pivot ok");
-      // §9.2: the fallback is observable — the pivot-fallback header is set.
-      expect(response.headers["x-upstream-surface-used"]).toBeUndefined();
-      expect(response.headers["x-pivot-fallback"]).toBe("true");
-      // §9.1: a warn log marks the native path was skipped.
-      expect(warnSpy).toHaveBeenCalled();
+      expect(body.output_text).toBe("native ok");
+      // §9.2 (v2): the pivot fallback is NOT taken — the header is absent.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+      // §9.1 (v2): the pivot-fallback warn is NOT emitted.
       const pivotWarn = warnSpy.mock.calls.find(
         (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
       );
-      expect(pivotWarn?.[0]).toMatchObject({
-        declaredUpstreamSurface: "anthropic-messages",
-        resolvedSurface: "chat-completions",
-      });
+      expect(pivotWarn).toBeUndefined();
+      // The native MessagesClient was called exactly once.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }
   });
 
-  it("/v1/messages → responses-upstream falls back to the CC pivot with an observable signal", async () => {
+  it("/v1/messages → responses-upstream routes through the native ResponsesClient (no pivot)", async () => {
+    // v2: the cross-family pair (anthropic-messages-client ↔ responses-upstream)
+    // now has a direct composed translator (Anthropic→CC→Responses) feeding the
+    // model's declared native `ResponsesClient`. The upstream call speaks
+    // Responses, NOT the CC pivot.
     const crossModel = makeModel({
       name: "cross-anth-resp",
       upstreamModel: "cross-anth-resp-upstream",
       upstreamSurface: "responses",
     });
 
-    const fetchMock = vi.fn(async () =>
-      jsonOk({
-        id: "chatcmpl-1",
-        object: "chat.completion",
-        created: 1_718_000_000,
+    const fetchMock = vi.fn(async (url: string) => {
+      // The ResponsesClient calls ${baseUrl}/responses.
+      expect(String(url)).toContain("/responses");
+      return jsonOk({
+        id: "resp_1",
+        object: "response",
+        created_at: 1_718_000_000,
         model: "cross-anth-resp-upstream",
-        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "pivot ok" } }],
-        usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-      }),
-    );
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            id: "resp_1:output:0",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: "native ok" }],
+          },
+        ],
+        output_text: "native ok",
+        usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+      });
+    });
     const app = createApp({
       config: makeConfig([crossModel]),
       fetchFn: fetchMock as unknown as typeof fetch,
@@ -429,21 +446,103 @@ describe("cross-family pairs — pivot fallback is observable (v1)", () => {
 
       expect(response.statusCode).toBe(200);
       const body = response.json();
-      // Served correctly via the pivot (an Anthropic-shaped response).
+      // Served correctly via the composed translator (an Anthropic-shaped
+      // response translated from the native Responses upstream).
       expect(body.type).toBe("message");
-      expect(body.content[0].text).toBe("pivot ok");
-      // §9.2: the fallback is observable — the pivot-fallback header is set.
-      expect(response.headers["x-upstream-surface-used"]).toBeUndefined();
-      expect(response.headers["x-pivot-fallback"]).toBe("true");
-      // §9.1: a warn log marks the native path was skipped.
-      expect(warnSpy).toHaveBeenCalled();
+      expect(body.content[0].text).toBe("native ok");
+      // §9.2 (v2): the pivot fallback is NOT taken.
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+      // §9.1 (v2): the pivot-fallback warn is NOT emitted.
       const pivotWarn = warnSpy.mock.calls.find(
         (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
       );
-      expect(pivotWarn?.[0]).toMatchObject({
-        declaredUpstreamSurface: "responses",
-        resolvedSurface: "chat-completions",
+      expect(pivotWarn).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("the diagonal and CC-native cross-surface pairs are unchanged (no pivot, no cross-family translator)", async () => {
+    // §9.4 no-regression: the CC-client ↔ responses-upstream and CC-client ↔
+    // anthropic-messages-upstream pairs are the v1 native reverse translators
+    // (NOT cross-family composed translators). They select the native transport
+    // directly and set no pivot-fallback header. The CC↔responses cell here.
+    const responsesModel = makeModel({
+      name: "cc-native-resp",
+      upstreamModel: "cc-native-resp-upstream",
+      upstreamSurface: "responses",
+    });
+    const fetchMock = vi.fn(async () =>
+      jsonOk({
+        id: "resp_1",
+        object: "response",
+        created_at: 1_718_000_000,
+        model: "cc-native-resp-upstream",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            id: "resp_1:output:0",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: "ok" }],
+          },
+        ],
+        output_text: "ok",
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }),
+    );
+    const app = createApp({
+      config: makeConfig([responsesModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        payload: { model: "cc-native-resp", messages: [{ role: "user", content: "hi" }] },
       });
+      expect(response.statusCode).toBe(200);
+      // No pivot fallback — the CC-client ↔ responses pair is native (not a
+      // cross-family pair).
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a chat-completions-defaulted model is unaffected (no pivot, no cross-family translator)", async () => {
+    // §9.5 no-regression: a model whose `upstreamSurface` defaults to
+    // `chat-completions` on any endpoint selects the CC passthrough diagonal —
+    // no composed cross-family translator, no pivot fallback.
+    const ccModel = makeModel({
+      name: "cc-default",
+      upstreamModel: "cc-default-upstream",
+      upstreamSurface: "chat-completions",
+    });
+    const fetchMock = vi.fn(async () =>
+      jsonOk({
+        id: "chatcmpl-1",
+        object: "chat.completion",
+        created: 1_718_000_000,
+        model: "cc-default-upstream",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    );
+    const app = createApp({
+      config: makeConfig([ccModel]),
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { model: "cc-default", input: "hi" },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -689,15 +788,22 @@ describe("Responses-only fields — per-target reject / drop / passthrough", () 
   });
 
   it("logs + drops `store` on the anthropic-messages cross-surface target", async () => {
+    // v2: `/v1/responses` with an `anthropic-messages`-native model is now a
+    // cross-family pair (Responses→CC→Anthropic) feeding a MessagesClient, so
+    // the upstream mock returns an Anthropic Messages response. `store` is
+    // still logged+dropped by `buildChatCompletionRequest` (leg 1), whose
+    // log+drop path fires for `targetUpstreamSurface: "anthropic-messages"`.
     const crossModel = makeModel({ name: "cc-store-anth", upstreamSurface: "anthropic-messages" });
     const fetchMock = vi.fn(async () =>
       jsonOk({
-        id: "chatcmpl-1",
-        object: "chat.completion",
-        created: 1_718_000_000,
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
         model: "cc-store-anth",
-        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
       }),
     );
     const app = createApp({
@@ -717,6 +823,7 @@ describe("Responses-only fields — per-target reject / drop / passthrough", () 
           typeof call[0] === "object" && call[0] !== null && (call[0] as { field?: string }).field === "store",
       );
       expect(storeWarn).toBeTruthy();
+      expect((storeWarn![0] as { upstreamSurface: string }).upstreamSurface).toBe("anthropic-messages");
     } finally {
       await app.close();
     }

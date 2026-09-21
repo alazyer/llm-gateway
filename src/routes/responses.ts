@@ -35,6 +35,14 @@ import {
   createChatCompletionFromResponsesStreamTranslator,
 } from "../translation/stream.js";
 import {
+  buildAnthropicRequestFromResponses,
+  buildResponsesRequestFromAnthropic,
+  streamAnthropicToResponses,
+  streamResponsesToAnthropic,
+  translateAnthropicResponseToResponses,
+  translateResponsesResponseToAnthropic,
+} from "../translation/cross-family.js";
+import {
   ChatCompletionsClient,
   type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
@@ -360,9 +368,40 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       }
 
       // `anthropic-messages`: cross-family pair (Responses-client ↔
-      // anthropic-messages-upstream) — silent pivot fallback in v1. Fall back
-      // to the chat-completions pivot translators; the client is also CC-shaped
-      // (see resolveClientSurface). No log/metric/header signals the fallback.
+      // anthropic-messages-upstream) — direct composed translator
+      // (Responses→CC→Anthropic), feeding the model's declared native
+      // `MessagesClient`. No pivot fallback (v2): the upstream call speaks the
+      // model's declared native surface, not a CC-shaped fallback.
+      if (upstreamSurface === "anthropic-messages") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => {
+            // D4 — single two-leg try/catch around the entire composition so a
+            // first-leg throw never feeds the second leg outside the try.
+            try {
+              return buildAnthropicRequestFromResponses(
+                { ...parsed, model: upstreamModel },
+                { targetUpstreamSurface: upstreamSurface, log },
+              );
+            } catch (error) {
+              if (error instanceof RouteError) throw error; // defensive: neither leg throws RouteError today
+              if (error instanceof TranslatorFieldError) {
+                throw new RouteError(400, error.message, { field: error.field });
+              }
+              throw new RouteError(400, error instanceof Error ? error.message : String(error));
+            }
+          },
+          responseFromCanonical: (response, opts) =>
+            translateAnthropicResponseToResponses(response as AnthropicMessageResponse, opts),
+          streamFromCanonical: (upstream, opts, onUsage) =>
+            streamAnthropicToResponses(upstream, opts, onUsage),
+        };
+      }
+
+      // Default / unrecognized surface (including `undefined`, which
+      // `parseUpstreamSurface` normalizes to `chat-completions`): fall back to
+      // the chat-completions pivot translators. This preserves the v1 default
+      // for any model whose `upstreamSurface` is not explicitly one of the
+      // three known surfaces.
       return {
         requestToCanonical: (parsed, upstreamModel) =>
           wrapFieldErrors(() =>
@@ -377,12 +416,6 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           translateStream(upstream, opts, onUsage),
       };
     },
-    // The cross-family pair (responses-client ↔ anthropic-messages-upstream)
-    // falls back to the chat-completions pivot: both translators AND client are
-    // CC-shaped. The diagonal and chat-completions entries use the model's own
-    // native surface.
-    resolveClientSurface: (upstreamSurface) =>
-      upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface,
     buildTranslationOptions: (parsed, publicModel) => buildTranslationOptions(parsed, publicModel, log),
     copilotStreamTranslator: (handle, model, opts, onUsage) =>
       translateCopilotResponseStream(handle, model, opts ?? { model }, onUsage),
@@ -432,9 +465,36 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       }
 
       // `responses`: cross-family pair (anthropic-messages-client ↔
-      // responses-upstream) — silent pivot fallback in v1. Fall back to the
-      // chat-completions pivot translators; the client is also CC-shaped (see
-      // resolveClientSurface). No log/metric/header signals the fallback.
+      // responses-upstream) — direct composed translator
+      // (Anthropic→CC→Responses), feeding the model's declared native
+      // `ResponsesClient`. No pivot fallback (v2): the upstream call speaks
+      // the model's declared native surface, not a CC-shaped fallback.
+      if (upstreamSurface === "responses") {
+        return {
+          requestToCanonical: (parsed, upstreamModel) => {
+            // D4 — single two-leg try/catch around the entire composition.
+            try {
+              return buildResponsesRequestFromAnthropic({ ...parsed, model: upstreamModel });
+            } catch (error) {
+              if (error instanceof RouteError) throw error; // defensive
+              if (error instanceof TranslatorFieldError) {
+                throw new RouteError(400, error.message, { field: error.field });
+              }
+              throw new RouteError(400, error instanceof Error ? error.message : String(error));
+            }
+          },
+          responseFromCanonical: (response, ctx) =>
+            translateResponsesResponseToAnthropic(response as ResponsesStyleResponse, ctx),
+          streamFromCanonical: (upstream, ctx, onUsage) =>
+            streamResponsesToAnthropic(upstream, ctx, onUsage),
+        };
+      }
+
+      // Default / unrecognized surface (including `undefined`, which
+      // `parseUpstreamSurface` normalizes to `chat-completions`): fall back to
+      // the chat-completions pivot translators. This preserves the v1 default
+      // for any model whose `upstreamSurface` is not explicitly one of the
+      // three known surfaces.
       return {
         requestToCanonical: (parsed, upstreamModel) => {
           try {
@@ -449,12 +509,6 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
           translateAnthropicStream(upstream, ctx, onUsage),
       };
     },
-    // The cross-family pair (anthropic-messages-client ↔ responses-upstream)
-    // falls back to the chat-completions pivot: both translators AND client are
-    // CC-shaped. The diagonal and chat-completions entries use the model's own
-    // native surface.
-    resolveClientSurface: (upstreamSurface) =>
-      upstreamSurface === "responses" ? "chat-completions" : upstreamSurface,
     copilotStreamTranslator: (handle, model, _opts, onUsage) =>
       translateCopilotAnthropicStream(handle, model, onUsage),
     onStream406: async ({ client, upstreamRequest, requestId, model, timeoutMs, reply }) => {

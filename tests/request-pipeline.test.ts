@@ -760,6 +760,101 @@ describe("request pipeline — workspace usage tracking", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Improvement 3 — cross-family pivot-fallback override site remains reachable
+// for a future fourth surface (D3). After the two production `resolveClientSurface`
+// instance hooks were removed (responses/anthropic surfaces), the override site
+// at `request-pipeline.ts:884-906` (`log.warn` + `x-pivot-fallback: true`) goes
+// quiet for every current `upstreamSurface` value — but the interface hook
+// `Surface.resolveClientSurface?` stays, so a future fourth surface (or a
+// test stub with a non-identity hook) still trips it. This proves the
+// safety net is live and was not ripped out wholesale.
+// ---------------------------------------------------------------------------
+
+describe("cross-family pivot-fallback override site — reachable for a future fourth surface (D3)", () => {
+  it("fires the pivot-fallback warn + x-pivot-fallback header when a Surface's resolveClientSurface rewrites the upstream surface", async () => {
+    // A model declaring a `responses` upstream surface...
+    const responsesModel: GatewayModelConfig = { ...model, upstreamSurface: "responses" };
+    const responsesConfig: AppConfig = { ...config, models: [responsesModel] };
+
+    // ...paired with a test-only Surface whose `resolveClientSurface` rewrites
+    // `responses` → `chat-completions` (mimicking a future fourth-surface
+    // fallback). The production surfaces no longer carry this hook; the stub
+    // proves the override site is still reachable through the interface seam.
+    const stubSurface: Surface<IdentityParsed> = {
+      ...identitySurface,
+      resolveClientSurface: (upstreamSurface) =>
+        upstreamSurface === "responses" ? "chat-completions" : upstreamSurface,
+    };
+
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      config: responsesConfig,
+      getClient: () => fakeTransport({ createCompletion }),
+      surface: stubSurface,
+    });
+    const warnSpy = vi.spyOn(app.log, "warn");
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      // §9.2: the pivot-fallback header IS set — the override site fired.
+      expect(response.headers["x-pivot-fallback"]).toBe("true");
+      // §9.1: the warn log IS emitted, carrying the declared vs resolved surface.
+      const pivotWarn = warnSpy.mock.calls.find(
+        (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
+      );
+      expect(pivotWarn).toBeDefined();
+      expect(pivotWarn?.[0]).toMatchObject({
+        declaredUpstreamSurface: "responses",
+        resolvedSurface: "chat-completions",
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does NOT fire the pivot-fallback when no resolveClientSurface hook is present (the production default)", async () => {
+    // The identity surface has NO `resolveClientSurface` hook — mirroring the
+    // production surfaces after the two instance hooks were removed. The
+    // override site's optional chaining (`surface.resolveClientSurface?.(...)`)
+    // falls back to the declared surface, so `clientSurface === upstreamSurface`
+    // and no fallback fires.
+    const responsesModel: GatewayModelConfig = { ...model, upstreamSurface: "responses" };
+    const responsesConfig: AppConfig = { ...config, models: [responsesModel] };
+
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      config: responsesConfig,
+      getClient: () => fakeTransport({ createCompletion }),
+      surface: identitySurface,
+    });
+    const warnSpy = vi.spyOn(app.log, "warn");
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["x-pivot-fallback"]).toBeUndefined();
+      const pivotWarn = warnSpy.mock.calls.find(
+        (call) => typeof call[1] === "string" && call[1].includes("Cross-family pivot fallback"),
+      );
+      expect(pivotWarn).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 /** Helper: register the onResponse usage tracking hook on a Fastify app. */
 function registerUsageTrackingHook(app: FastifyInstance, storage: InMemoryWorkspaceStorage): void {
   app.addHook("onResponse", async (request: FastifyRequest) => {
