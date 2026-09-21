@@ -498,6 +498,139 @@ function setSseStyleHeaders(reply: FastifyReply): void {
 }
 
 // ---------------------------------------------------------------------------
+// §max_input_tokens budget gate
+// ---------------------------------------------------------------------------
+
+/**
+ * A surface that exposes a configurable `estimateInputTokens` hook, so the
+ * gate can be driven independently of the real translators. Mirrors the
+ * `identitySurface` shape but lets a test force the estimate (or omit the hook
+ * to exercise the opt-out path). The `format` is settable so the 400 body is
+ * produced by a real per-surface error builder.
+ */
+function surfaceWithEstimator(opts: {
+  format?: Surface<IdentityParsed>["format"];
+  estimateInputTokens?: (parsed: IdentityParsed) => number | undefined;
+}): Surface<IdentityParsed> {
+  return {
+    ...identitySurface,
+    ...(opts.format !== undefined ? { format: opts.format } : {}),
+    ...(opts.estimateInputTokens !== undefined
+      ? { estimateInputTokens: opts.estimateInputTokens }
+      : {}),
+  };
+}
+
+/** The three surfaces the gate must cover, each producing a distinct error body. */
+const GATE_SURFACE_FORMATS = ["openai", "anthropic", "gateway"] as const;
+
+describe("request pipeline — §max_input_tokens budget gate", () => {
+  it("rejects with 400 when the estimate exceeds max_input_tokens and makes NO upstream call (each surface format)", async () => {
+    for (const format of GATE_SURFACE_FORMATS) {
+      const getClient = vi.fn(() => fakeTransport());
+      const { app } = buildApp({
+        config: { ...config, models: [{ ...model, maxInputTokens: 5 }] },
+        getClient,
+        surface: surfaceWithEstimator({
+          format,
+          estimateInputTokens: () => 1000,
+        }),
+      });
+
+      try {
+        const response = await app.inject({
+          method: "POST",
+          url: "/",
+          payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+        });
+
+        expect(response.statusCode).toBe(400);
+        // The message names the model and the budget for operator clarity.
+        const body = response.json();
+        expect(JSON.stringify(body)).toContain("max input tokens");
+        expect(JSON.stringify(body)).toContain("glm-5.1");
+        // The load-bearing assertion: a budget-exceeded request MUST NOT reach
+        // the upstream client (no wasted round-trip). The fake transport's
+        // `createCompletion` throws on any non-stubbed URL in the e2e stub; here
+        // it is never constructed at all.
+        expect(getClient).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it("does not enforce when the estimate is under the budget (200, upstream called once)", async () => {
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      config: { ...config, models: [{ ...model, maxInputTokens: 100_000 }] },
+      getClient: () => fakeTransport({ createCompletion }),
+      surface: surfaceWithEstimator({ estimateInputTokens: () => 5 }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(createCompletion).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not enforce when max_input_tokens is null (200, upstream called once)", async () => {
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      // `maxInputTokens: null` is the default for any model without the field.
+      config: { ...config, models: [{ ...model, maxInputTokens: null }] },
+      getClient: () => fakeTransport({ createCompletion }),
+      surface: surfaceWithEstimator({ estimateInputTokens: () => 1000 }),
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(createCompletion).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not enforce when the surface omits estimateInputTokens (opt-out, 200, upstream called once)", async () => {
+    const createCompletion = vi.fn(async () => chatCompletionResponse());
+    const { app } = buildApp({
+      config: { ...config, models: [{ ...model, maxInputTokens: 5 }] },
+      getClient: () => fakeTransport({ createCompletion }),
+      // `identitySurface` has no `estimateInputTokens` hook — a surface that
+      // cannot estimate opts out cleanly via the `?.` + `undefined` check.
+      surface: identitySurface,
+    });
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/",
+        payload: { model: "glm-5.1", messages: [{ role: "user", content: "hi" }] },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(createCompletion).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Workspace usage tracking tests
 // ---------------------------------------------------------------------------
 
