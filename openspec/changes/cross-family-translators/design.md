@@ -25,12 +25,13 @@ The composition is authored in a single new module `src/translation/cross-family
 
 This is the load-bearing behavior change. On the v1 fallback path, `resolveClientSurface` rewrites the model's `upstreamSurface` to `"chat-completions"`, so `getClient` (`src/routes/responses.ts`) selects a `ChatCompletionsClient` and the upstream fetch is CC-shaped — regardless of the model's declared native surface. That is only correct when the upstream provider happens to also accept CC behind the same `baseUrl::apiKey`; for a genuinely Anthropic-native-only or Responses-native-only endpoint, the CC-shaped request is the wrong wire format.
 
-After this change, the two `resolveClientSurface` rewrites are dropped:
+After this change, the two `resolveClientSurface` instance hooks are **removed** (not reduced to identity):
 
-- `responsesSurface.resolveClientSurface` (`src/routes/responses.ts:384`): the `upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface` rewrite is removed; the hook returns `upstreamSurface` unchanged (identity) for all current enum values, so it can be removed entirely or reduced to `undefined`. **Recommendation: remove the hook from `responsesSurface`** — with no non-identity case remaining, an identity hook is dead weight and a trap for future readers. Same for `anthropicSurface.resolveClientSurface`.
-- With the hooks removed, `getClient` receives `selectedModel.upstreamSurface` verbatim, selects the native transport (`MessagesClient` for `anthropic-messages`, `ResponsesClient` for `responses`), and the upstream fetch speaks the model's declared native surface.
+- `responsesSurface.resolveClientSurface` (`src/routes/responses.ts:384`): the `upstreamSurface === "anthropic-messages" ? "chat-completions" : upstreamSurface` rewrite is removed — the instance field is deleted from `responsesSurface` entirely. An identity hook is dead weight and a trap for future readers; remove, do not reduce to identity.
+- `anthropicSurface.resolveClientSurface` (`src/routes/responses.ts:456`): the `upstreamSurface === "responses" ? "chat-completions" : upstreamSurface` rewrite is removed — same, the instance field is deleted from `anthropicSurface` entirely.
+- With the instance hooks gone, `getClient` receives `selectedModel.upstreamSurface` verbatim, selects the native transport (`MessagesClient` for `anthropic-messages`, `ResponsesClient` for `responses`), and the upstream fetch speaks the model's declared native surface.
 
-The `resolveClientSurface` hook stays on the `Surface` interface (`src/routes/request-pipeline.ts:235`) as the seam for a future fourth surface. It is not removed from the interface — only the two v1 rewrites are dropped.
+**Interface/instance split (confirmed, gatekeep against this reading):** (a) the *interface* hook `Surface.resolveClientSurface?` (`src/routes/request-pipeline.ts:235`) **stays** — it is optional, the seam for a future fourth surface; (b) the two *instance* hooks on `responsesSurface`/`anthropicSurface` are **removed** (set to `undefined`); (c) the call site uses optional chaining (`surface.resolveClientSurface?.(...) ?? selectedModel.upstreamSurface` at `request-pipeline.ts:884`), so an `undefined` instance hook is safe — `clientSurface` falls back to the declared surface via `??`, the override `if` never fires. Removing the instance hooks while keeping the interface declaration is internally consistent, and it is what makes test 5.2 (stub a `Surface` *with* a non-identity `resolveClientSurface` to prove the override site still fires) possible — that stub requires the hook to remain on the *interface*, not the instances.
 
 ### D3. The pivot-fallback override site in `request-pipeline.ts` is unchanged and goes quiet
 
@@ -53,7 +54,23 @@ The two currently-fallback branches become native entries:
 - `responsesSurface.translatorsFor("anthropic-messages")` (`src/routes/responses.ts`, the final `return` block): returns the Responses-client → Anthropic-native composed translators from D1, instead of the CC-pivot translators.
 - `anthropicSurface.translatorsFor("responses")` (`src/routes/responses.ts`, the final `return` block): returns the Anthropic-client → Responses-native composed translators from D1, instead of the CC-pivot translators.
 
-The `requestToCanonical` adapters wrap field-translation errors in `RouteError(400, ...)` consistent with the existing `anthropicSurface` `chat-completions` branch (which wraps `buildChatCompletionRequestFromAnthropic` errors). The `responseFromCanonical` and `streamFromCanonical` adapters compose the two response/stream legs.
+The `requestToCanonical` adapters wrap the **entire two-leg composition** in a single `try/catch` inside `requestToCanonical`, mirroring the existing v1 native pattern (the `chatCompletionsSurface` `anthropic-messages` branch at `responses.ts:512-521` and `wrapFieldErrors` in `request-parsers.ts:239-248`):
+
+```ts
+requestToCanonical: (parsed, upstreamModel) => {
+  try {
+    // Leg 1: surface → CC, then leg 2: CC → native upstream surface.
+    const cc = buildChatCompletionRequest({ ...parsed, model: upstreamModel }, { targetUpstreamSurface, log });
+    return buildAnthropicRequestFromChatCompletion(cc);
+  } catch (error) {
+    if (error instanceof RouteError) throw error;          // defensive: neither leg throws RouteError today
+    if (error instanceof TranslatorFieldError) throw new RouteError(400, error.message, { field: error.field });
+    throw new RouteError(400, error instanceof Error ? error.message : String(error));
+  }
+}
+```
+
+**Verified throw model (both legs):** `buildChatCompletionRequest` (leg 1, Responses→CC) throws plain `Error` and `TranslatorFieldError` (`src/translation/request.ts:82-345`); `buildAnthropicRequestFromChatCompletion` (leg 2, CC→Anthropic) throws plain `Error` (`src/translation/anthropic/request.ts:24-145`). **Neither leg throws `RouteError`**, so there is no double-wrap/re-wrap risk — the `if (error instanceof RouteError) throw error` guard is defensive (future-proof) only. The "shall not invoke the native upstream transport" guarantee holds because the throw is *inside* `requestToCanonical`, which the pipeline runs **before** `getClient`/the native transport is ever called (the throw short-circuits before `getClient` at `request-pipeline.ts` below the `requestToCanonical` call) — it is satisfied by throw-before-`getClient` ordering, not by a runtime check. The `responseFromCanonical` and `streamFromCanonical` adapters compose the two response/stream legs.
 
 ### D5. Option threading: one `TranslationOptions` feeds both legs
 
@@ -68,9 +85,15 @@ No option-splitting logic is introduced. The `model` field in `TranslationOption
 
 D6 of `upstream-surface` gates the `onStream406` hook on `parseUpstreamSurface(selectedModel.upstreamSurface) === "chat-completions"`. After this change, for an Anthropic-client → Responses-native cross-family request, `selectedModel.upstreamSurface` is `"responses"`, so the 406 gate already throws (does not fall back) — correct, because the `ResponsesClient` does not send the CC streaming `Accept` header that triggers 406. The gate is unchanged; this change does not touch it. (The `onStream406` hook remains Anthropic-surface-only and CC-upstream-only by design.)
 
-### D7. No streaming double-buffering
+### D7. Stream adapter shape — single `driveStreamTranslator`, exactly-one `onUsage` (settled)
 
-The stream composition reuses `driveStreamTranslator` (`src/routes/stream-helpers.ts`) over the upstream `ReadableStream<Uint8Array>`. For the cross-family stream, the upstream is the native Anthropic/Responses SSE byte stream; the first translator consumes it via `readableStreamToAsyncIterable` and emits CC-shaped SSE frames; the second translator consumes those frames and emits the client-surface SSE frames. This is the same two-stage push/flush composition already used when a surface composes a forward + reverse translator; no intermediate `ReadableStream` round-trip is introduced (the first translator's `string[]` output feeds the second translator's `push` directly within the same async generator). The Coder MAY author the stream adapter as a single generator that drives both translators in sequence, or as two `driveStreamTranslator` calls stitched by an intermediate async iterable — both are correct; the choice is an implementation detail for the Coder, not an architectural constraint.
+The stream composition drives **two translators in series**: leg 1 (upstream-native → CC) consumes the upstream `ReadableStream<Uint8Array>` via `readableStreamToAsyncIterable` and emits CC-shaped SSE frames; leg 2 (CC → client surface) consumes those frames and emits the client-surface SSE frames. No intermediate `ReadableStream` round-trip is introduced — leg 1's `string[]` output feeds leg 2's `push` directly within one async generator.
+
+**Settled shape (Shape A — one `driveStreamTranslator`, single-fire `onUsage`):** drive leg 1 inline (call its `push`/`flush` directly, do **not** route it through `driveStreamTranslator`), and drive leg 2 through `driveStreamTranslator` with the pipeline's single `onUsage`. Leg 1's `getUsage` is never queried; leg 2's `getUsage` is the single source for `onUsage`. The adapter MUST fire `onUsage` **exactly once**.
+
+**Why Shape A (not two `driveStreamTranslator` calls):** routing both legs through `driveStreamTranslator` (Shape B) would query both legs' `getUsage` and fire `onUsage` **twice** with the same value (double-counting). Routing only leg 2 through `driveStreamTranslator` and driving leg 1 inline fires `onUsage` exactly once.
+
+**Verified usage-flow mechanism (both directions):** usage is *not* dropped under Shape A — leg 2 captures it through the CC chunk leg 1 emits. Leg 1 sets its `this.usage` from the upstream-native usage bytes and emits a final CC chunk *carrying* `usage` (`AnthropicStreamToChatTranslator` at `src/translation/anthropic/stream.ts:801`; `ResponsesStreamToChatTranslator` at `src/translation/stream.ts:975-984` + its emitted CC chunk). Leg 2 reads `chunk.usage` from that CC chunk into its own `this.usage` (`ChatCompletionStreamTranslator` at `src/translation/stream.ts:373`; `AnthropicMessageStreamTranslator` at `src/translation/anthropic/stream.ts:419`). Thus leg 2's `getUsage()` returns the usage that originated upstream — it is the authoritative single source, and querying only leg 2's `getUsage` (Shape A) is both single-fire and lossless. (Symmetric across both cross-family directions.) The upstream-native leg "owns" the usage in the sense that it parses the upstream bytes; leg 2 carries the same value forward; either is correct as the single source — Shape A picks leg 2 because it is the one driven through `driveStreamTranslator`.
 
 ## Trade-offs
 

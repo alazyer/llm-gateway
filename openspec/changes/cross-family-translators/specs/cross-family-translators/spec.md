@@ -42,12 +42,13 @@ The cross-family translator pairs SHALL be composed from the existing CC↔Respo
 - **AND** SHALL emit the client-surface SSE frames in order without buffering the entire stream
 
 #### Scenario: Request-translation errors surface as HTTP 400
-- **WHEN** a cross-family request body cannot be translated (e.g. a malformed message or tool field)
-- **THEN** the gateway SHALL return HTTP 400 with the field-translation error message
-- **AND** SHALL NOT invoke the native upstream transport
+- **WHEN** a cross-family request body cannot be translated in either leg of the two-step `requestToCanonical` composition (e.g. a malformed message or tool field in the surface→CC leg or the CC→native leg)
+- **THEN** the gateway SHALL return HTTP 400 with the field-translation error message (a `TranslatorFieldError` mapped to `RouteError(400, message, { field })`; any other `Error` mapped to `RouteError(400, message)`; an existing `RouteError` re-thrown as-is)
+- **AND** SHALL NOT invoke the native upstream transport (the throw occurs inside `requestToCanonical`, which the pipeline runs before `getClient` selects the native transport — the guarantee holds by throw-before-`getClient` ordering, not a runtime check)
+- **AND** the entire two-leg composition SHALL be inside a single `try/catch` (a partial first-leg return SHALL NOT feed the second leg outside the `try`)
 
 ### Requirement: The resolveClientSurface pivot fallback SHALL be narrowed to the four cross-family cells
-The `resolveClientSurface` hook SHALL NOT rewrite the model's `upstreamSurface` to `"chat-completions"` for the four cross-family cells that now have direct translators. The `Responses` surface SHALL NOT rewrite `anthropic-messages`, and the `Anthropic` surface SHALL NOT rewrite `responses`. The pivot-fallback override site, the `log.warn`, and the `x-pivot-fallback` response header SHALL remain in `request-pipeline.ts` as the safety net for any future pair without a direct translator, but SHALL NOT fire for the four cross-family cells.
+The `resolveClientSurface` hook SHALL NOT rewrite the model's `upstreamSurface` to `"chat-completions"` for the four cross-family cells that now have direct translators. The `responsesSurface` instance hook SHALL be removed (not reduced to identity), and the `anthropicSurface` instance hook SHALL be removed. The optional `Surface.resolveClientSurface?` hook SHALL remain on the `Surface` interface (the seam for a future fourth surface), and the call site's optional chaining (`surface.resolveClientSurface?.(...) ?? selectedModel.upstreamSurface`) SHALL keep an `undefined` instance hook safe. The pivot-fallback override site, the `log.warn`, and the `x-pivot-fallback` response header SHALL remain in `request-pipeline.ts` as the safety net for any future pair without a direct translator, but SHALL NOT fire for the four cross-family cells.
 
 #### Scenario: The x-pivot-fallback header is absent on a cross-family direct path
 - **WHEN** a `/v1/responses` request targets a model with `upstreamSurface: "anthropic-messages"` (or a `/v1/messages` request targets `upstreamSurface: "responses"`)
@@ -84,6 +85,7 @@ The composed cross-family translators SHALL preserve the field semantics of the 
 - **WHEN** a cross-family streaming request is processed
 - **THEN** the emitted client-surface SSE frames SHALL preserve the upstream event ordering (modulo the two-leg translation)
 - **AND** the usage record SHALL be captured from the composed stream translator
+- **AND** the stream adapter SHALL fire the usage callback exactly once (the client-surface leg's `getUsage` is the single source; the upstream-native leg's `getUsage` SHALL NOT also be queried, to avoid double-counting the same usage value)
 
 ### Requirement: Backward compatibility SHALL be preserved for non-cross-family cells
 After this change, the diagonal (passthrough) cells, the two Chat-Completions-native cross-surface pairs, and all `chat-completions`-defaulted models SHALL behave identically to the v1 capability: same transport selection, same translators, same error rendering, same streaming and disconnect behavior. The narrowing SHALL NOT affect any cell other than the four cross-family cells.
