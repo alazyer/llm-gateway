@@ -163,6 +163,13 @@ async function* translateWithStreamTranslator(
 }
 
 export {
+  // O2 — `driveStreamTranslator` is exported so the cross-family stream adapter
+  // (`src/translation/cross-family.ts`) can drive leg 2 (CC → client surface)
+  // through it without re-implementing the push/flush/getUsage loop. The
+  // cross-family adapter drives leg 1 (upstream-native → CC) inline and feeds
+  // leg 2's push directly (design D7, Shape A); leg 2's `getUsage` is the
+  // single `onUsage` source.
+  driveStreamTranslator,
   translateAnthropicStream,
   translateCopilotAnthropicStream,
   translateCopilotResponseStream,
