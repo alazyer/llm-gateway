@@ -376,3 +376,21 @@ E2E_BASE_URL=http://localhost:3001 pnpm test:e2e:live
 ```
 
 The live suite sends `Hi` and `List all files in the current directory` to each of `POST /v1/responses`, `POST /v1/messages`, and `POST /v1/chat/completions` (non-streaming and streaming). A task is considered successful when all three endpoints respond successfully to both prompts.
+
+### Nightly live-e2e CI job
+
+`.github/workflows/live-e2e.yml` runs the live matrix on a schedule against a **built** gateway (`pnpm build && node dist/server.js`) on `PORT=3001`, polling `/healthz` before the matrix runs and tearing the gateway down in an `if: always()` step. It is a **release-confidence signal, not a merge gate** — the per-PR `ci.yml` remains the merge gate. It also fires on pushes/PRs scoped to the workflow, the live-suite paths, and the `e2e-verify.sh` helper, plus `workflow_dispatch` for manual runs.
+
+**Graceful degradation (two legs):** the leg is chosen at runtime by whether the `E2E_LIVE_API_KEY` secret is present.
+
+- **Leg A (live)** — `E2E_LIVE_API_KEY` present: the gateway points at the real upstream LLM and the live matrix exercises real translation/streaming end to end.
+- **Leg B (stubbed)** — `E2E_LIVE_API_KEY` absent: a tiny standalone stub upstream (`.github/live-e2e/stub-upstream.mjs`) serves canned OpenAI payloads, and the live matrix still runs and proves boot/bind/serve + a genuine 2×3 round-trip with no live LLM.
+
+The job **never fails solely because the key is absent** — Leg B is a valid green outcome.
+
+| Secret | Required? | Notes |
+| --- | --- | --- |
+| `E2E_LIVE_API_KEY` | Optional (gates Leg A vs Leg B) | Real upstream LLM API key. Absent → Leg B (stubbed). |
+| `E2E_LIVE_BASE_URL` | Required for Leg A | Real upstream base URL (e.g. `https://provider.example/v1`). |
+| `E2E_MODEL` | Optional (defaults to `glm-5.1`) | Model name to send. Set to a model the live key can serve. |
+| `E2E_AUTH` | Optional | Gateway auth token — only if the CI gateway runs with auth enabled. The nightly boots **without** auth by default, so the vitest live tests and `e2e-verify.sh` succeed without it. |
