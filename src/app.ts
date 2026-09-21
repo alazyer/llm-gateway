@@ -24,6 +24,7 @@ import { registerWorkspaceContext } from "./workspace/context.js";
 import { registerWorkspaceAuth } from "./workspace/auth.js";
 import { registerUsageTracking } from "./workspace/usage.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
+import { createUpstreamFetch } from "./upstream/http-agent.js";
 import { aiChatRoutes } from "./routes/ai-chat.js";
 import { copilotImportRoutes } from "./copilot-import/routes.js";
 // `surfaceFromUrl` is the single source of truth for the `surface` metric label
@@ -482,6 +483,14 @@ export function createApp(options: CreateAppOptions) {
     });
   }
 
+  // Shared upstream fetch: caller-supplied `fetchFn` (e2e stub / tests /
+  // explicit override) wins verbatim via `??`; otherwise the agent-bound fetch
+  // (undici `fetch` + shared `Agent`/`ProxyAgent`) is constructed once and
+  // threaded through the `fetchFn` seam. When `options.fetchFn` is set
+  // (tests/e2e), `createUpstreamFetch` is never called — the stub path and its
+  // no-egress throw are untouched. See `src/upstream/http-agent.ts`.
+  const upstreamFetch = options.fetchFn ?? createUpstreamFetch(config);
+
   const routeOptions: {
     config: AppConfig;
     client?: ChatCompletionsTransport;
@@ -500,15 +509,16 @@ export function createApp(options: CreateAppOptions) {
     routeOptions.client = options.client;
   }
 
-  if (options.fetchFn) {
-    routeOptions.fetchFn = options.fetchFn;
-  }
+  // Unconditional: `upstreamFetch` is always defined (the `??` precedence lives
+  // in the one-liner above). When a caller `fetchFn` is supplied, `upstreamFetch
+  // === options.fetchFn`, so behavior is identical to today for the stub path.
+  routeOptions.fetchFn = upstreamFetch;
 
   void app.register(responsesRoutes, routeOptions);
   const aiChatRouteOptions: { config: AppConfig; client?: ChatCompletionsTransport; fetchFn?: typeof fetch; storage?: import("./workspace/storage.js").WorkspaceStorage } = {
     config,
     ...(options.client ? { client: options.client } : {}),
-    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    fetchFn: upstreamFetch,
     ...(config.workspace.enabled ? { storage: workspaceStorage } : {}),
   };
   void app.register(aiChatRoutes, aiChatRouteOptions);

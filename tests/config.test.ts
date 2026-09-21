@@ -317,4 +317,18 @@ copilot_import_model_filter:
     expect(sourcePresence.missingModels).toBe(true);
     expect(sourcePresence.missingModelChains).toBe(true);
   });
+
+  it("UPSTREAM_KEEPALIVE_MAX_CONNECTIONS=0 opts out of pooling (env route reachable)", () => {
+    // Regression: the schema previously used `.positive()`, which rejects 0, so
+    // the documented `=0` opt-out threw at config load before the env value ever
+    // reached createUpstreamFetch. `=0` must resolve to 0 (the agent-level opt-out
+    // in http-agent.ts then falls back to the global fetch). `.min(0)` permits it.
+    const { config } = loadConfigForRuntime({
+      HOST: "127.0.0.1",
+      PORT: "4000",
+      UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: "0",
+    });
+
+    expect(config.upstreamKeepaliveMaxConnections).toBe(0);
+  });
 });

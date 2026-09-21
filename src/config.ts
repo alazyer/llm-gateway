@@ -30,6 +30,24 @@ const envSchema = z
      * ignored otherwise. Enforced by the `superRefine` below.
      */
     DATABASE_URL: z.string().trim().min(1).optional(),
+    /**
+     * Idle-socket keep-alive timeout for the shared upstream undici Agent (ms).
+     * Restart-only — the agent lifecycle is process-scoped, so rebuilding it
+     * mid-flight would orphan pooled connections. NOT in `refreshGatewaySettings`.
+     */
+    UPSTREAM_KEEPALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(1000),
+    /**
+     * Max keep-alive connections per origin for the shared upstream undici
+     * Agent. Restart-only (see `UPSTREAM_KEEPALIVE_TIMEOUT_MS`). Set to `0` to
+     * opt out of pooling (the module then falls back to the global `fetch`).
+     */
+    UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: z.coerce.number().int().min(0).default(100),
+    /**
+     * Upstream proxy URL; when set, a `ProxyAgent` is constructed instead of a
+     * plain `Agent` so all upstream LLM traffic egresses through the proxy.
+     * Restart-only.
+     */
+    UPSTREAM_PROXY_URL: z.string().trim().url().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.DB_DIALECT === "postgres" && !value.DATABASE_URL) {
@@ -348,6 +366,12 @@ export interface AppConfig {
   copilotImport?: CopilotImportConfig;
   models: GatewayModelConfig[];
   modelChains: ModelChainConfig[];
+  /** Idle-socket keep-alive timeout for the shared upstream undici Agent (ms, restart-only). */
+  upstreamKeepaliveTimeoutMs: number;
+  /** Max keep-alive connections per origin for the shared upstream undici Agent (restart-only). */
+  upstreamKeepaliveMaxConnections: number;
+  /** Upstream proxy URL; when set, a ProxyAgent replaces the plain Agent (restart-only). */
+  upstreamProxyUrl?: string;
 }
 
 export interface CopilotProxyConfig {
@@ -698,6 +722,9 @@ export function loadConfigForRuntime(
     copilotImport,
     models: [],
     modelChains: [],
+    upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
+    upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.UPSTREAM_PROXY_URL ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL } : {}),
   };
 
   return {
@@ -752,6 +779,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     copilotImport: configSource.copilotImport,
     models: configSource.models,
     modelChains: configSource.modelChains,
+    upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
+    upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.UPSTREAM_PROXY_URL
+      ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL }
+      : {}),
   };
 
   if (configSource.defaultModel) {

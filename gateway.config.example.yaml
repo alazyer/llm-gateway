@@ -9,7 +9,12 @@
 # the admin API / Settings page too.
 #
 # Bootstrap-only keys (env, not here): HOST, PORT, LOG_LEVEL, GATEWAY_DB_PATH,
-# GATEWAY_CONFIG_PATH.
+# GATEWAY_CONFIG_PATH. Upstream HTTP connection pooling is also env-only and
+# restart-only (the shared undici Agent is process-scoped — rebuilding it
+# mid-flight would orphan pooled connections): UPSTREAM_KEEPALIVE_TIMEOUT_MS
+# (default 1000), UPSTREAM_KEEPALIVE_MAX_CONNECTIONS (default 100; set to 0 to
+# opt out), UPSTREAM_PROXY_URL (optional — when set, a ProxyAgent replaces the
+# plain Agent so all upstream LLM traffic egresses through the proxy).
 # ──────────────────────────────────────────────────────────────────────────
 
 default_model: glm-5.1
