@@ -124,6 +124,9 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
   ): Promise<ChatCompletionResponse> {
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    // Thread the current request's id into the shared error-mapper log sites
+    // (Improvement 5) before the breaker brackets the call.
+    this.mapError.setRequestId?.(requestId);
     const startedAt = nowMillis();
     try {
       const response = await withCircuitBreaker(
@@ -144,7 +147,7 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
       this.logger?.info(
         {
           surface: "/v1/chat/completions",
-          model: request.model,
+          publicModel: request.model,
           stream: false,
           latencyMs,
           requestId,
@@ -161,7 +164,7 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
       this.logger?.info(
         {
           surface: "/v1/chat/completions",
-          model: request.model,
+          publicModel: request.model,
           stream: false,
           latencyMs,
           requestId,
@@ -194,6 +197,9 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
 
     const requestOptions = resolveRequestOptions(options, this.instanceMaxRetries, this.instanceTimeoutMs);
     applyRequestId(requestOptions, requestId);
+    // Thread the current request's id into the shared error-mapper log sites
+    // (Improvement 5) before the breaker brackets the call.
+    this.mapError.setRequestId?.(requestId);
     const dispatchedAt = nowMillis();
     try {
       // The breaker brackets the stream CONNECTION (the `await` that resolves
@@ -229,7 +235,7 @@ export class ChatCompletionsClient implements ChatCompletionsTransport {
         this.logger?.info(
           {
             surface: "/v1/chat/completions",
-            model: request.model,
+            publicModel: request.model,
             stream: true,
             ttfbMs,
             requestId,

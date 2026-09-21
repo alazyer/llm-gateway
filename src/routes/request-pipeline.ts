@@ -62,7 +62,7 @@ import {
   UpstreamHttpError,
 } from "../upstream/chat-completions-client.js";
 import type { UpstreamTransport } from "../upstream/transport.js";
-import { requestUsesTools, setStreamingHeaders } from "../shared.js";
+import { nowMillis, requestUsesTools, setStreamingHeaders, surfaceFromUrl } from "../shared.js";
 import {
   findChain,
   findConfiguredModel,
@@ -163,6 +163,90 @@ export {
   createReadableStreamFromAsyncIterable,
   readableStreamToAsyncIterable,
 } from "./stream-helpers.js";
+
+// ---------------------------------------------------------------------------
+// Canonical request-lifecycle log context (Improvement 5 — standardize
+// structured request/response log fields). The normalized field set every
+// pipeline + transport log site carries, assembled once by
+// `buildRequestLogContext` so log queries and `gateway_*` metric queries share
+// one vocabulary (field names mirror the metric labels in
+// `src/metrics/collector.ts`).
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical request-lifecycle log context — the normalized field set every
+ * pipeline + transport log site carries. Field names mirror the `gateway_*`
+ * metric labels (`src/metrics/collector.ts`) so log and metric queries share
+ * one vocabulary. Omit a field when it is genuinely unavailable at a site (do
+ * not null-pad) — absence is meaningful.
+ */
+export interface RequestLogContext {
+  /** Inbound request id (echoed as X-Request-ID). Always present. */
+  requestId: string;
+  /** Gateway surface from `surfaceFromUrl` (`src/shared.js`); mirrors metric `surface` label. */
+  surface: string;
+  /** HTTP method of the inbound request. */
+  method: string;
+  /** Inbound request path (URL without query). */
+  path: string;
+  /** Whether the request asked for streaming. */
+  stream: boolean;
+  /**
+   * Public model name the caller sent (the `model` field). Canonical name —
+   * supersedes the ad-hoc `requestedModel` (entry log) and `model` (transport
+   * mapper / chat-completions-client).
+   */
+  publicModel?: string;
+  /** Upstream model name the gateway resolves to. Paired with `publicModel`. */
+  upstreamModel?: string;
+  /** Upstream surface the model targets (`chat-completions`/`responses`/`anthropic-messages`). */
+  upstreamSurface?: string;
+  /** Coarse status class (`2xx`/`4xx`/`5xx`) via `statusClassFromCode`; on response/error logs. */
+  statusClass?: string;
+  /** Request wall-clock latency in ms (entry → this log site); where timing is available. */
+  latencyMs?: number;
+  /** Terminal outcome of this lifecycle event. Mirrors the metric `error_kind` taxonomy. */
+  outcome?: "ok" | "upstream_error" | "rate_limited" | "circuit_open" | "pivot_fallback" | "budget_rejected";
+  /** The error object/message, on error logs only. */
+  error?: unknown;
+}
+
+/**
+ * Input to {@link buildRequestLogContext} — the pieces already in hand at each
+ * log site, assembled into the canonical {@link RequestLogContext}. Optional
+ * fields are `| undefined` so callers can pass `x ?? undefined` under
+ * `exactOptionalPropertyTypes` without a type error.
+ */
+export interface RequestLogContextInput {
+  requestId: string;
+  surface: string;
+  method: string;
+  path: string;
+  stream: boolean;
+  publicModel?: string | undefined;
+  upstreamModel?: string | undefined;
+  upstreamSurface?: string | undefined;
+  statusClass?: string | undefined;
+  latencyMs?: number | undefined;
+  outcome?: RequestLogContext["outcome"] | undefined;
+  error?: unknown | undefined;
+}
+
+/**
+ * Assemble the canonical {@link RequestLogContext} fields from a FastifyRequest
+ * plus the resolved model/surface context. Returns a partial object the caller
+ * merges into its log call alongside any site-specific extras. Omits undefined
+ * fields so absence stays meaningful (a plain object spread would emit the
+ * nulls). Pure field assembly — does not log.
+ */
+export function buildRequestLogContext(input: RequestLogContextInput): RequestLogContext {
+  // Strip undefined keys so the emitted record only carries present fields.
+  const ctx: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (v !== undefined) ctx[k] = v;
+  }
+  return ctx as unknown as RequestLogContext;
+}
 
 /**
  * Options carried through a Responses-surface translation: the public model name
@@ -616,7 +700,22 @@ export function createRequestPipeline(ctx: PipelineContext): {
       recordRequestUsage(ctx.storage, request.workspace.id, model, route, usage);
       request.usageRecorded = true;
     } catch (error) {
-      log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+      log.warn(
+        {
+          ...buildRequestLogContext({
+            requestId: request.id,
+            surface: surfaceFromUrl(request.url),
+            method: request.method,
+            path: request.url.split("?")[0] ?? "",
+            stream: false,
+            publicModel: model,
+            outcome: "ok",
+          }),
+          workspaceId: request.workspace.id,
+          error,
+        },
+        "Usage recording failed.",
+      );
     }
   }
 
@@ -638,7 +737,22 @@ export function createRequestPipeline(ctx: PipelineContext): {
         });
         request.usageRecorded = true;
       } catch (error) {
-        log.warn({ requestId: request.id, workspaceId: request.workspace!.id, error }, "Usage recording failed.");
+        log.warn(
+          {
+            ...buildRequestLogContext({
+              requestId: request.id,
+              surface: surfaceFromUrl(request.url),
+              method: request.method,
+              path: request.url.split("?")[0] ?? "",
+              stream: true,
+              publicModel: model,
+              outcome: "ok",
+            }),
+            workspaceId: request.workspace!.id,
+            error,
+          },
+          "Usage recording failed.",
+        );
       }
     };
   }
@@ -659,7 +773,22 @@ export function createRequestPipeline(ctx: PipelineContext): {
       });
       request.usageRecorded = true;
     } catch (error) {
-      log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+      log.warn(
+        {
+          ...buildRequestLogContext({
+            requestId: request.id,
+            surface: surfaceFromUrl(request.url),
+            method: request.method,
+            path: request.url.split("?")[0] ?? "",
+            stream: true,
+            publicModel: model,
+            outcome: "ok",
+          }),
+          workspaceId: request.workspace.id,
+          error,
+        },
+        "Usage recording failed.",
+      );
     }
   }
 
@@ -668,17 +797,30 @@ export function createRequestPipeline(ctx: PipelineContext): {
     request: FastifyRequest<{ Body: unknown }>,
     reply: FastifyReply,
   ): Promise<FastifyReply> {
+    // The resolved public model name — captured in outer scope so the catch's
+    // `sendRouteError` call can thread it into `logError` even when the throw
+    // happens mid-pipeline (it stays `undefined` until the direct-model branch
+    // resolves `selectedModel`, which is correct: an error before resolution
+    // has no public model in scope).
+    let resolvedPublicModel: string | undefined;
     try {
       const parsedRequest = surface.parse(request.body);
       const stream = parsedRequest.stream ?? false;
       const requestedModel = parsedRequest.model;
+      // One `Date.now()` per request — captured at entry so every downstream
+      // site can compute `latencyMs = nowMillis() - startedAt` without a second
+      // timestamp source. Negligible cost; mirrors the per-request `startedAt`
+      // the upstream client already captures (`chat-completions-client.ts:127`).
+      const startedAt = nowMillis();
       log.info(
-        {
+        buildRequestLogContext({
           requestId: request.id,
-          path: request.url,
+          surface: surfaceFromUrl(request.url),
+          method: request.method,
+          path: request.url.split("?")[0] ?? "",
           stream,
-          requestedModel: requestedModel ?? null,
-        },
+          publicModel: requestedModel ?? undefined,
+        }),
         `Handling ${surface.format} request.`,
       );
 
@@ -843,6 +985,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
       // --- Direct-model branch --------------------------------------------
       const selectedModel = selectedTarget;
+      resolvedPublicModel = selectedModel.name;
       ensureModelRuntimeReady(selectedModel);
       ensureModelActive(selectedModel);
 
@@ -888,9 +1031,15 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
       log.debug(
         {
-          requestId: request.id,
-          publicModel: selectedModel.name,
-          upstreamModel: selectedModel.upstreamModel,
+          ...buildRequestLogContext({
+            requestId: request.id,
+            surface: surfaceFromUrl(request.url),
+            method: request.method,
+            path: request.url.split("?")[0] ?? "",
+            stream,
+            publicModel: selectedModel.name,
+            upstreamModel: selectedModel.upstreamModel,
+          }),
           upstreamBaseUrl: selectedModel.baseUrl,
         },
         `Selected upstream target for ${surface.format} request.`,
@@ -921,11 +1070,21 @@ export function createRequestPipeline(ctx: PipelineContext): {
       if (clientSurface !== selectedModel.upstreamSurface) {
         log.warn(
           {
-            requestId: request.id,
+            ...buildRequestLogContext({
+              requestId: request.id,
+              surface: surfaceFromUrl(request.url),
+              method: request.method,
+              path: request.url.split("?")[0] ?? "",
+              stream,
+              publicModel: selectedModel.name,
+              upstreamSurface: selectedModel.upstreamSurface,
+              outcome: "pivot_fallback",
+            }),
+            // Site-specific extras: the client × upstream pair that triggered
+            // the fallback. Kept alongside the canonical base.
             clientSurface: surface.format,
             declaredUpstreamSurface: selectedModel.upstreamSurface,
             resolvedSurface: clientSurface,
-            publicModel: selectedModel.name,
           },
           "Cross-family pivot fallback taken: native path skipped, routing through chat-completions pivot.",
         );
@@ -940,10 +1099,16 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
       if (stream) {
         log.info(
-          {
+          buildRequestLogContext({
             requestId: request.id,
+            surface: surfaceFromUrl(request.url),
+            method: request.method,
+            path: request.url.split("?")[0] ?? "",
+            stream,
             publicModel: selectedModel.name,
-          },
+            upstreamModel: selectedModel.upstreamModel,
+            latencyMs: nowMillis() - startedAt,
+          }),
           `Proxying streaming ${surface.format} request upstream.`,
         );
         const { controller: disconnectController, arm: armDisconnect } =
@@ -1006,8 +1171,15 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
           log.info(
             {
-              requestId: request.id,
-              publicModel: selectedModel.name,
+              ...buildRequestLogContext({
+                requestId: request.id,
+                surface: surfaceFromUrl(request.url),
+                method: request.method,
+                path: request.url.split("?")[0] ?? "",
+                stream,
+                publicModel: selectedModel.name,
+                outcome: "pivot_fallback",
+              }),
               upstreamStatusCode: error.statusCode,
             },
             "Upstream rejected streaming Accept header; falling back to non-stream completion for Anthropic request.",
@@ -1025,10 +1197,16 @@ export function createRequestPipeline(ctx: PipelineContext): {
       }
 
       log.info(
-        {
+        buildRequestLogContext({
           requestId: request.id,
+          surface: surfaceFromUrl(request.url),
+          method: request.method,
+          path: request.url.split("?")[0] ?? "",
+          stream,
           publicModel: selectedModel.name,
-        },
+          upstreamModel: selectedModel.upstreamModel,
+          latencyMs: nowMillis() - startedAt,
+        }),
         `Proxying non-stream ${surface.format} request upstream.`,
       );
       const upstreamResponse = await client.createCompletion(upstreamRequest, request.id, {
@@ -1045,7 +1223,15 @@ export function createRequestPipeline(ctx: PipelineContext): {
         translators.responseFromCanonical(upstreamResponse, modelOpts),
       );
     } catch (error) {
-      return sendRouteError(reply, error, log, surface.format, request.id);
+      return sendRouteError(
+        reply,
+        error,
+        log,
+        surface.format,
+        request.id,
+        surfaceFromUrl(request.url),
+        resolvedPublicModel,
+      );
     }
   }
 

@@ -26,31 +26,16 @@ import { registerUsageTracking } from "./workspace/usage.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { aiChatRoutes } from "./routes/ai-chat.js";
 import { copilotImportRoutes } from "./copilot-import/routes.js";
+// `surfaceFromUrl` is the single source of truth for the `surface` metric label
+// AND the canonical log-context `surface` field — see `buildRequestLogContext`
+// in `routes/request-pipeline.ts`. Imported (not redefined) so log and metric
+// surfaces agree byte-for-byte.
+import { surfaceFromUrl } from "./shared.js";
 
 export interface CreateAppOptions {
   config: AppConfig;
   client?: ChatCompletionsTransport;
   fetchFn?: typeof fetch;
-}
-
-/**
- * Derive the metric `surface` label from a request URL. Only the four data
- * routes are labelled with their canonical surface; everything else (system
- * paths like `/healthz`, `/metrics`, `/models`) collapses to `"system"` so the
- * data-surface cardinality stays bounded and is not polluted by probes.
- */
-function surfaceFromUrl(url: string): string {
-  const path = url.split("?")[0] ?? "";
-  if (path === "/v1/chat/completions") {
-    return "/v1/chat/completions";
-  }
-  if (path === "/v1/responses" || path === "/responses") {
-    return "/v1/responses";
-  }
-  if (path === "/v1/messages" || path === "/v1/messages/count_tokens") {
-    return "/v1/messages";
-  }
-  return "system";
 }
 
 function getCopilotProxyConfig(config: AppConfig): CopilotProxyConfig {

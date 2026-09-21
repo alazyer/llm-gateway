@@ -42,6 +42,30 @@ export function toErrorMessage(error: unknown): string {
 }
 
 /**
+ * Derive the canonical `surface` label from a request URL — the single source
+ * of truth shared by the metrics hooks (`app.ts` `onRequest`/`onSend`) and the
+ * request pipeline's log context (`buildRequestLogContext` in
+ * `routes/request-pipeline.ts`), so the metric `surface` label and the log
+ * `surface` field agree byte-for-byte. Only the four data routes are labelled
+ * with their canonical surface; everything else (system paths like `/healthz`,
+ * `/metrics`, `/models`) collapses to `"system"` so the data-surface
+ * cardinality stays bounded and is not polluted by probes.
+ */
+export function surfaceFromUrl(url: string): string {
+  const path = url.split("?")[0] ?? "";
+  if (path === "/v1/chat/completions") {
+    return "/v1/chat/completions";
+  }
+  if (path === "/v1/responses" || path === "/responses") {
+    return "/v1/responses";
+  }
+  if (path === "/v1/messages" || path === "/v1/messages/count_tokens") {
+    return "/v1/messages";
+  }
+  return "system";
+}
+
+/**
  * Current wall-clock time in milliseconds. Promotes the shared `Date.now()`
  * timing source so the three upstream clients (non-stream total latency +
  * stream time-to-first-byte) and the metrics collector read from one place.
