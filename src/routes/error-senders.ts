@@ -23,7 +23,9 @@ import {
 } from "../chain-executor.js";
 import { AiChatRouteError, RouteError, UpstreamCircuitOpenError } from "../errors.js";
 import { toErrorMessage } from "../shared.js";
+import { statusClassFromCode } from "../metrics/collector.js";
 import { UpstreamHttpError } from "../upstream/chat-completions-client.js";
+import type { RequestLogContext } from "./request-pipeline.js";
 
 export type ErrorFormat = "gateway" | "anthropic" | "openai" | "ai-chat";
 
@@ -186,18 +188,59 @@ function classifyError(error: unknown): ErrorCategory {
 }
 
 /**
+ * Map an {@link ErrorCategory} to the canonical log `outcome` field. Mirrors
+ * the metric `error_kind` taxonomy where the category is unambiguous. On the
+ * `route` category, `outcome` is **omitted** (returns `undefined`): a generic
+ * 400 (unknown fields, unsupported streaming, missing model) is not a
+ * `budget_rejected`, and mislabeling is worse than omission. The only `route`
+ * outcome that would warrant `budget_rejected` is a provable `max_input_tokens`
+ * budget rejection — none is thrown today, so `outcome` stays omitted on `route`
+ * until such a throw carries an unambiguous signal.
+ */
+function outcomeFromCategory(info: ErrorCategory): RequestLogContext["outcome"] | undefined {
+  switch (info.category) {
+    case "upstream":
+      return "upstream_error";
+    case "circuit-open":
+      return "circuit_open";
+    case "chain-budget-exceeded":
+      return "budget_rejected";
+    // `route` and the chain-exhausted / chain-inactive / unknown categories
+    // carry no unambiguous outcome — omit (see jsdoc above).
+    default:
+      return undefined;
+  }
+}
+
+/**
  * Log the classified error at the severity the original senders used. Logging
  * is identical across all three formats — only the response body differs.
+ *
+ * The canonical log-context fields (`surface`, `publicModel`, `outcome`,
+ * `statusClass`) are threaded in from the pipeline's `sendRouteError` call site
+ * (Improvement 5). They are additive — when the caller omits them (e.g. the
+ * ai-chat route, out of scope for this normalization) the emitted record is
+ * unchanged from before.
  */
 function logError(
   log: FastifyReply["log"],
   info: ErrorCategory,
   requestId: string | undefined,
+  surface?: string,
+  publicModel?: string,
 ): void {
+  const outcome = outcomeFromCategory(info);
+  const statusClass = statusClassFromCode(info.statusCode);
+  // Canonical base — omit undefined fields so absence stays meaningful.
+  const base: Record<string, unknown> = { requestId, statusClass };
+  if (surface !== undefined) base.surface = surface;
+  if (publicModel !== undefined) base.publicModel = publicModel;
+  if (outcome !== undefined) base.outcome = outcome;
+
   if (info.category === "upstream" && info.upstream) {
     log.warn(
       {
-        requestId,
+        ...base,
         statusCode: info.upstream.statusCode,
         statusText: info.upstream.statusText,
       },
@@ -209,7 +252,7 @@ function logError(
   if (info.category === "circuit-open") {
     log.warn(
       {
-        requestId,
+        ...base,
         statusCode: info.statusCode,
         retryAfterSeconds: info.retryAfter,
       },
@@ -222,7 +265,7 @@ function logError(
     const method = info.statusCode >= 500 ? log.error.bind(log) : log.warn.bind(log);
     method(
       {
-        requestId,
+        ...base,
         statusCode: info.statusCode,
         details: info.details,
       },
@@ -234,7 +277,7 @@ function logError(
   if (info.category === "unknown") {
     log.error(
       {
-        requestId,
+        ...base,
         error: info.message,
       },
       "Unhandled gateway error.",
@@ -415,6 +458,11 @@ function formatAiChatError(info: ErrorCategory, requestId?: string): Record<stri
  * `application/json; charset=utf-8` (so a prior `text/event-stream` from a
  * streaming path does not cause an invalid-payload-type error), and sends the
  * body produced by the format builder matching `format`. Returns the reply.
+ *
+ * `surface` and `publicModel` (Improvement 5) thread the canonical log-context
+ * fields into {@link logError}. Additive — existing callers omit them and the
+ * emitted log record is unchanged from before (the ai-chat route is out of
+ * scope for this normalization).
  */
 export function sendRouteError(
   reply: FastifyReply,
@@ -422,6 +470,8 @@ export function sendRouteError(
   log: FastifyReply["log"],
   format: ErrorFormat,
   requestId?: string,
+  surface?: string,
+  publicModel?: string,
 ): FastifyReply {
   // Ensure the content-type is reset to application/json so Fastify can
   // serialize the error object. If a streaming path already set
@@ -430,7 +480,7 @@ export function sendRouteError(
   reply.type("application/json; charset=utf-8");
 
   const info = classifyError(error);
-  logError(log, info, requestId);
+  logError(log, info, requestId, surface, publicModel);
 
   // Circuit-open path advertises the remaining breaker cooldown so a client
   // knows when the upstream may be probed again (RFC 7231 `Retry-After`).

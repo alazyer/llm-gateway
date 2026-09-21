@@ -748,7 +748,7 @@ describe("logging severity", () => {
     const { reply, captured } = createReplyMock();
     sendRouteError(reply, makeUpstreamError(503), reply.log, "gateway", "req");
     expect(reply.log.warn).toHaveBeenCalledWith(
-      { requestId: "req", statusCode: 503, statusText: "Service Unavailable" },
+      { requestId: "req", statusClass: "5xx", outcome: "upstream_error", statusCode: 503, statusText: "Service Unavailable" },
       "Upstream API request failed.",
     );
     expect(reply.log.error).not.toHaveBeenCalled();
@@ -759,7 +759,7 @@ describe("logging severity", () => {
     const { reply } = createReplyMock();
     sendRouteError(reply, makeCircuitOpenError(), reply.log, "gateway", "req");
     expect(reply.log.warn).toHaveBeenCalledWith(
-      { requestId: "req", statusCode: 503, retryAfterSeconds: 30 },
+      { requestId: "req", statusClass: "5xx", outcome: "circuit_open", statusCode: 503, retryAfterSeconds: 30 },
       "Upstream circuit open — request short-circuited.",
     );
     expect(reply.log.error).not.toHaveBeenCalled();
@@ -769,14 +769,14 @@ describe("logging severity", () => {
     const warnMock = createReplyMock();
     sendRouteError(warnMock.reply, new RouteError(400, "bad", { foo: "bar" }), warnMock.reply.log, "gateway", "req");
     expect(warnMock.reply.log.warn).toHaveBeenCalledWith(
-      { requestId: "req", statusCode: 400, details: { foo: "bar" } },
+      { requestId: "req", statusClass: "4xx", statusCode: 400, details: { foo: "bar" } },
       "bad",
     );
 
     const errorMock = createReplyMock();
     sendRouteError(errorMock.reply, new RouteError(500, "boom"), errorMock.reply.log, "gateway", "req");
     expect(errorMock.reply.log.error).toHaveBeenCalledWith(
-      { requestId: "req", statusCode: 500, details: undefined },
+      { requestId: "req", statusClass: "5xx", statusCode: 500, details: undefined },
       "boom",
     );
     expect(errorMock.reply.log.warn).not.toHaveBeenCalled();
@@ -786,7 +786,7 @@ describe("logging severity", () => {
     const { reply } = createReplyMock();
     sendRouteError(reply, new Error("kaboom"), reply.log, "gateway", "req");
     expect(reply.log.error).toHaveBeenCalledWith(
-      { requestId: "req", error: "kaboom" },
+      { requestId: "req", statusClass: "5xx", error: "kaboom" },
       "Unhandled gateway error.",
     );
     expect(reply.log.warn).not.toHaveBeenCalled();

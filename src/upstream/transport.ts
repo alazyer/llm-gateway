@@ -394,12 +394,19 @@ export function mappedStatusOf(mappedError: Error): number {
  * raw SDK error into the gateway's error hierarchy so `recordFailure` can
  * classify the MAPPED status. Threaded as a parameter so `withCircuitBreaker`
  * stays surface-agnostic (no per-surface branching).
+ *
+ * Carries an optional `setRequestId` method so each native client can thread the
+ * current request's gateway id into the error-mapper log sites (Improvement 5 —
+ * canonical log fields) immediately before `withCircuitBreaker` brackets the
+ * call. Optional so hand-built mappers in tests need not implement it.
  */
-export type UpstreamErrorMapper = (
+export type UpstreamErrorMapper = ((
   error: unknown,
   request: { model?: string },
   stream: boolean,
-) => Error;
+) => Error) & {
+  setRequestId?: (requestId?: string) => void;
+};
 
 /**
  * Bracket an upstream SDK `.create()` call with the per-model circuit breaker.
@@ -497,6 +504,15 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
   const { surface, logger, timeoutErrorCtor, apiErrorCtor } = deps;
   const timeoutErrorName = timeoutErrorCtor.name;
 
+  // Per-request gateway request id, threaded from each native client's
+  // `createCompletion`/`createCompletionStream` (which receive `requestId`) via
+  // `setRequestId` before the breaker brackets the call. The mapper is
+  // constructed once per client (in the constructor), but `requestId` varies
+  // per call — so a mutable closure field set immediately before
+  // `withCircuitBreaker` carries the current request's id into the error-mapper
+  // log sites. (Improvement 5 — canonical log fields.)
+  let currentRequestId: string | undefined;
+
   /**
    * Single error-instrumentation point for all three surfaces (C6): increment
    * `gateway_upstream_errors_total` with the matching `error_kind` and
@@ -514,7 +530,28 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
     );
   };
 
-  return function toUpstreamError(
+  /**
+   * Assemble the canonical log-context base for an error-mapper log site.
+   * `surface` is the upstream surface label (`deps.surface`, e.g.
+   * `/v1/chat/completions`), `publicModel` is the request's `model` field (the
+   * public name the caller sent), and `outcome` is always `upstream_error`
+   * here — every branch reaching the mapper is an upstream failure. Omits
+   * undefined fields so absence stays meaningful. The caller adds the
+   * site-specific `stream` / `statusText` / `error` fields on top.
+   */
+  const logContext = (statusCode: number, model?: string): Record<string, unknown> => {
+    const ctx: Record<string, unknown> = {
+      surface,
+      statusCode,
+      outcome: "upstream_error",
+      statusClass: statusClassFromCode(statusCode),
+    };
+    if (currentRequestId !== undefined) ctx.requestId = currentRequestId;
+    if (model !== undefined) ctx.publicModel = model;
+    return ctx;
+  };
+
+  const toUpstreamError: UpstreamErrorMapper = function toUpstreamError(
     error: unknown,
     request: { model?: string },
     stream: boolean,
@@ -539,12 +576,7 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
         ? (error as { error?: { message?: string } }).error?.message ?? (error as Error).message
         : (error as Error).message;
       logger?.warn(
-        {
-          model: request.model,
-          stream,
-          statusCode: 504,
-          statusText: "Upstream Timeout",
-        },
+        { ...logContext(504, request.model), stream, statusText: "Upstream Timeout" },
         `Upstream ${surface} request timed out.`,
       );
       recordError("timeout", 504, request.model);
@@ -564,12 +596,7 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
         message: string;
       };
       logger?.warn(
-        {
-          model: request.model,
-          stream,
-          statusCode: apiError.status,
-          statusText: errorTypeName,
-        },
+        { ...logContext(apiError.status ?? 502, request.model), stream, statusText: errorTypeName },
         `Upstream ${surface} returned a non-success response.`,
       );
 
@@ -592,11 +619,7 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
     }
 
     logger?.error(
-      {
-        model: request.model,
-        stream,
-        error: toErrorMessage(error),
-      },
+      { ...logContext(502, request.model), stream, error: toErrorMessage(error) },
       `Failed to reach upstream ${surface}.`,
     );
     recordError("connection", 502, request.model);
@@ -605,4 +628,13 @@ export function createUpstreamErrorMapper(deps: UpstreamErrorMapperDeps) {
       `Failed to reach upstream ${surface} endpoint: ${toErrorMessage(error)}`,
     );
   };
+
+  // Expose the per-request `requestId` setter so the native clients can thread
+  // the current request's id into the error-mapper log sites immediately before
+  // `withCircuitBreaker` brackets the call.
+  toUpstreamError.setRequestId = (id?: string) => {
+    currentRequestId = id;
+  };
+
+  return toUpstreamError;
 }
