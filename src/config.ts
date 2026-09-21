@@ -41,7 +41,7 @@ const envSchema = z
      * Agent. Restart-only (see `UPSTREAM_KEEPALIVE_TIMEOUT_MS`). Set to `0` to
      * opt out of pooling (the module then falls back to the global `fetch`).
      */
-    UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: z.coerce.number().int().positive().default(100),
+    UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: z.coerce.number().int().min(0).default(100),
     /**
      * Upstream proxy URL; when set, a `ProxyAgent` is constructed instead of a
      * plain `Agent` so all upstream LLM traffic egresses through the proxy.
