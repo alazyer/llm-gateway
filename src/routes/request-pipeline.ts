@@ -291,6 +291,13 @@ export interface Surface<P extends ParsedRequest = ParsedRequest> {
    * `total_tokens`).
    */
   extractUsage?: (response: unknown) => UsageData | undefined;
+  /**
+   * Estimate input tokens for this surface's parsed request, or `undefined`
+   * to skip the {@link Surface} budget gate. Used by the direct-model branch
+   * to enforce `max_input_tokens` before any upstream call; returning
+   * `undefined` opts the surface out (no estimate / skip the gate).
+   */
+  estimateInputTokens?: (parsed: P) => number | undefined;
 }
 
 /** Explicit plugin state the pipeline closes over (Q2=b: accept deps, don't create them). */
@@ -841,6 +848,26 @@ export function createRequestPipeline(ctx: PipelineContext): {
 
       // Responses-only unknown-field policy (hook absent on other surfaces).
       surface.handleUnknownFields?.(selectedModel, request.body, ctx.unknownFieldCounters, log, request.id);
+
+      // §max_input_tokens: reject before any upstream call when the estimated
+      // input exceeds the model's context window. The estimate is approximate
+      // (char/whitespace heuristic via `estimateAnthropicInputTokens`), surfaced
+      // per-surface through the `estimateInputTokens` hook so the pipeline core
+      // stays free of any Anthropic-shape knowledge. No-op when the field is
+      // absent (`maxInputTokens === null`, the default for any model without it)
+      // or `0`, and when the hook is absent (a surface opts out by omitting it
+      // or returning `undefined`).
+      const budget = selectedModel.maxInputTokens;
+      if (budget !== null && budget > 0) {
+        const estimate = surface.estimateInputTokens?.(parsedRequest);
+        if (estimate !== undefined && estimate > budget) {
+          throw new RouteError(
+            400,
+            `Input length ${estimate} tokens exceeds model \`${selectedModel.name}\` max input tokens (${budget}).`,
+            { estimate, max_input_tokens: budget, model: selectedModel.name },
+          );
+        }
+      }
 
       const supportsStreaming = selectedModel.supportsStreaming;
       const supportsTools = selectedModel.supportsTools;

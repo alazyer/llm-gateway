@@ -389,6 +389,27 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     handleUnknownFields: handleResponsesUnknownFields,
     extractUsage: (response) =>
       extractUsageFromBody(response as Record<string, unknown>),
+    // §max_input_tokens: route the Responses parsed request to the Anthropic
+    // estimator via the established Responses → CC → Anthropic composition
+    // (`buildChatCompletionRequest` + `buildAnthropicRequestFromChatCompletion`).
+    // The model name is irrelevant to the estimator (it counts `system`/
+    // `messages`/`tools`); an empty model satisfies the translator's required
+    // `model` field without leaking a real upstream name. Errors from the
+    // translators surface as thrown `RouteError`s upstream — but estimation is
+    // best-effort, so a translation failure opts the surface out (returns
+    // `undefined`) rather than failing the request before the real translation.
+    estimateInputTokens: (parsed) => {
+      try {
+        const cc = buildChatCompletionRequest(
+          { ...parsed, model: parsed.model ?? "" },
+          { targetUpstreamSurface: "chat-completions", log },
+        );
+        const anthropic = buildAnthropicRequestFromChatCompletion(cc);
+        return estimateAnthropicInputTokens(anthropic);
+      } catch {
+        return undefined;
+      }
+    },
   };
 
   // Anthropic surface: `/v1/messages`. Translation matrix by upstreamSurface:
@@ -472,6 +493,13 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     },
     extractUsage: (response) =>
       extractUsageFromBody(response as Record<string, unknown>),
+    // §max_input_tokens: the Anthropic surface already speaks the estimator's
+    // input shape (`AnthropicMessagesRequest`), so call it directly. The model
+    // name is irrelevant to the estimator (it counts `system`/`messages`/
+    // `tools`); an empty model satisfies the required `model` field without
+    // leaking a real upstream name.
+    estimateInputTokens: (parsed) =>
+      estimateAnthropicInputTokens({ ...parsed, model: parsed.model ?? "" }),
   };
 
   // Chat Completions surface: `/v1/chat/completions`. Speaks the canonical
@@ -543,6 +571,21 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
     },
     extractUsage: (response) =>
       extractUsageFromBody(response as Record<string, unknown>),
+    // §max_input_tokens: route the Chat Completions parsed request to the
+    // Anthropic estimator via `buildAnthropicRequestFromChatCompletion`. The
+    // model name is irrelevant to the estimator; an empty model satisfies the
+    // translator's required `model` field. A translation failure opts the
+    // surface out (returns `undefined`).
+    estimateInputTokens: (parsed) => {
+      try {
+        const anthropic = buildAnthropicRequestFromChatCompletion(
+          { ...parsed, model: parsed.model ?? "" },
+        );
+        return estimateAnthropicInputTokens(anthropic);
+      } catch {
+        return undefined;
+      }
+    },
   };
 
   const responsesHandler = (
