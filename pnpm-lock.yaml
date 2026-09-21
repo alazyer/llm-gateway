@@ -38,6 +38,9 @@ importers:
       prom-client:
         specifier: ^15.1.3
         version: 15.1.3
+      undici:
+        specifier: ^8.9.0
+        version: 8.9.0
       yaml:
         specifier: ^2.9.0
         version: 2.9.0
