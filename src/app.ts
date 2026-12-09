@@ -10,6 +10,7 @@ import {
 } from "./config.js";
 import { constantTimeEquals } from "./auth-compare.js";
 import { extractAuthToken, isAuthSkippedPath, registerAuthHook } from "./auth.js";
+import { isAdminPath } from "./auth-utils.js";
 import { CopilotProxyTokenStore } from "./copilot-proxy/auth.js";
 import { CopilotProxyConnectionRegistry } from "./copilot-proxy/registry.js";
 import { registerCopilotProxyWebsocket } from "./copilot-proxy/server.js";
@@ -19,7 +20,7 @@ import { collectMetrics, statusClassFromCode } from "./metrics/collector.js";
 import { responsesRoutes } from "./routes/responses.js";
 import { adminRoutes } from "./routes/admin.js";
 import { adminWorkspacesRoutes } from "./routes/admin-workspaces.js";
-import { InMemoryWorkspaceStorage, DbWorkspaceStorage } from "./workspace/storage.js";
+import { InMemoryWorkspaceStorage, DbWorkspaceStorage, type WorkspaceStorage } from "./workspace/storage.js";
 import { registerWorkspaceContext } from "./workspace/context.js";
 import { registerWorkspaceAuth } from "./workspace/auth.js";
 import { registerUsageTracking } from "./workspace/usage.js";
@@ -55,13 +56,17 @@ function getCopilotProxyConfig(config: AppConfig): CopilotProxyConfig {
  * route are excluded. When `rate_limit_rpm` is set but auth is NOT configured,
  * the limiter stays inactive and a startup warning is logged.
  */
-function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
+function registerRateLimitHook(
+  app: FastifyInstance,
+  config: AppConfig,
+  workspaceStorage?: WorkspaceStorage,
+): void {
   const rpm = config.rateLimitRpm ?? 0;
   if (rpm <= 0) {
     return;
   }
 
-  if (!config.gatewayAuthToken) {
+  if (!config.gatewayAuthToken && !config.workspace.enabled) {
     app.log.warn(
       "rate_limit_rpm is configured but gateway_auth_token_env is not set; the per-IP rate limiter is inactive because auth is disabled.",
     );
@@ -84,17 +89,29 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
     if (request.method !== "POST") {
       return;
     }
-    if (isAuthSkippedPath(request.url)) {
+    if (isAuthSkippedPath(request.url) || isAdminPath(request.url)) {
       return;
     }
 
-    // Key on the auth-token identity when authenticated (a truncated SHA-256
-    // hash of the gateway token — the raw token is NEVER stored as a Map key),
-    // falling back to `request.ip` when unauthenticated. With the gateway-auth
-    // model all authenticated clients share one budget (per-credential, not
-    // per-user); per-user budgets are the ai-chat limiter's job.
+    // Key on the verified auth-token identity when authenticated (a truncated
+    // SHA-256 hash of the token — the raw token is NEVER stored as a Map key),
+    // falling back to `request.ip` when unauthenticated or when a bogus token
+    // is supplied so attackers cannot rotate invalid Bearer tokens to bypass
+    // per-IP rate limits or evict legitimate entries from the bounded Map.
     const token = extractAuthToken(request);
-    const rateLimitKey = token
+    let hasVerifiedToken = false;
+    if (token) {
+      if (config.gatewayAuthToken && constantTimeEquals(token, config.gatewayAuthToken)) {
+        hasVerifiedToken = true;
+      } else if (config.workspace.enabled && workspaceStorage && token.startsWith("wks_")) {
+        const validWorkspaceToken = await workspaceStorage.validateToken(token);
+        if (validWorkspaceToken !== undefined) {
+          request.workspaceToken = validWorkspaceToken;
+          hasVerifiedToken = true;
+        }
+      }
+    }
+    const rateLimitKey = hasVerifiedToken && token
       ? createHash("sha256").update(token).digest("hex").slice(0, 16)
       : request.ip;
 
@@ -130,7 +147,7 @@ function registerRateLimitHook(app: FastifyInstance, config: AppConfig): void {
  * Admin is the privileged, reconfigurable surface (it can change upstream URLs,
  * API keys, chain fallback order), so it is fail-closed regardless of the
  * default-open data-endpoint posture:
- *  - no gateway token configured → 401 (authenticate; none configured);
+ *  - no admin or gateway token configured → 401 (authenticate; none configured);
  *  - token configured but caller's token missing/non-matching → 403 (forbidden);
  *  - token configured and matching → allow (validated via constantTimeEquals).
  *
@@ -143,28 +160,26 @@ function registerAdminGuard(app: FastifyInstance, config: AppConfig): void {
       return;
     }
 
-    const path = request.url.split("?")[0] ?? "";
-    // Match every method under /admin/* (parameterized routes included:
-    // /admin/models/:name, /admin/chains/:name).
-    if (path !== "/admin" && !path.startsWith("/admin/")) {
+    if (!isAdminPath(request.url)) {
       return;
     }
 
-    if (!config.gatewayAuthToken) {
+    const adminToken = config.adminAuthToken ?? config.gatewayAuthToken;
+    if (!adminToken) {
       // Fail-closed: authenticate, none configured.
       return reply.code(401).send({
         error: {
-          message: "Admin authentication is required. Configure a gateway auth token.",
+          message: "Admin authentication is required. Configure an admin or gateway auth token.",
           type: "authentication_error",
         },
       });
     }
 
     const providedToken = extractAuthToken(request);
-    if (!providedToken || !constantTimeEquals(providedToken, config.gatewayAuthToken)) {
+    if (!providedToken || !constantTimeEquals(providedToken, adminToken)) {
       return reply.code(403).send({
         error: {
-          message: "Forbidden: admin access requires a valid gateway auth token.",
+          message: "Forbidden: admin access requires a valid admin token.",
           type: "authentication_error",
         },
       });
@@ -173,6 +188,13 @@ function registerAdminGuard(app: FastifyInstance, config: AppConfig): void {
 }
 
 export function createApp(options: CreateAppOptions) {
+  if (
+    options.config.adminAuthToken &&
+    options.config.gatewayAuthToken &&
+    constantTimeEquals(options.config.adminAuthToken, options.config.gatewayAuthToken)
+  ) {
+    throw new Error("ADMIN_AUTH_TOKEN must differ from the gateway auth token.");
+  }
   const maxBodySizeKb = Number.isFinite(options.config.maxBodySizeKb) && options.config.maxBodySizeKb > 0
     ? options.config.maxBodySizeKb
     : 1024;
@@ -277,17 +299,17 @@ export function createApp(options: CreateAppOptions) {
   // one continues to the standard hooks.
   registerAdminGuard(app, config);
 
-  registerRateLimitHook(app, config);
+  registerRateLimitHook(app, config, workspaceStorage);
 
   if (config.workspace.enabled) {
-    registerWorkspaceContext(app, {
-      storage: workspaceStorage,
-      enabled: true,
-    });
     registerWorkspaceAuth(app, {
       storage: workspaceStorage,
       enabled: true,
       gatewayAuthToken: config.gatewayAuthToken,
+    });
+    registerWorkspaceContext(app, {
+      storage: workspaceStorage,
+      enabled: true,
     });
     registerUsageTracking(app, {
       storage: workspaceStorage,
@@ -409,7 +431,7 @@ export function createApp(options: CreateAppOptions) {
     return healthResponse;
   });
 
-  app.post("/api/proxy-token", async (_request, reply) => {
+  app.post("/api/proxy-token", async (request, reply) => {
     if (!copilotProxyConfig.enabled) {
       return reply.code(403).send({
         error: {
@@ -424,6 +446,15 @@ export function createApp(options: CreateAppOptions) {
         error: {
           message: "Gateway auth must be enabled to issue Copilot proxy tokens.",
           type: "authentication_error",
+        },
+      });
+    }
+
+    if (request.workspaceToken) {
+      return reply.code(403).send({
+        error: {
+          message: "Workspace tokens cannot access global Copilot proxy endpoints.",
+          type: "permission_error",
         },
       });
     }
@@ -444,7 +475,7 @@ export function createApp(options: CreateAppOptions) {
     return reply.code(201).send(token);
   });
 
-  app.get("/api/channels", async (_request, reply) => {
+  app.get("/api/channels", async (request, reply) => {
     if (!copilotProxyConfig.enabled) {
       return reply.code(403).send({
         error: {
@@ -459,6 +490,15 @@ export function createApp(options: CreateAppOptions) {
         error: {
           message: "Gateway auth must be enabled to access channel information.",
           type: "authentication_error",
+        },
+      });
+    }
+
+    if (request.workspaceToken) {
+      return reply.code(403).send({
+        error: {
+          message: "Workspace tokens cannot access global Copilot proxy endpoints.",
+          type: "permission_error",
         },
       });
     }

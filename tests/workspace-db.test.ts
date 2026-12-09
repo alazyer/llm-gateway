@@ -116,12 +116,15 @@ describe("DbWorkspaceStorage — Workspace CRUD", () => {
     expect(await storage.updateWorkspace("nope", { displayName: "X" })).toBeUndefined();
   });
 
-  it("soft deletes a workspace (status -> deleted)", async () => {
+  it("soft deletes a workspace (status -> deleted) and purges its tokens", async () => {
     const storage = new DbWorkspaceStorage();
     const ws = await storage.createWorkspace({ name: "ws1", displayName: "WS1", ownerId: "u1" });
+    await storage.createToken({ workspaceId: ws.id, name: "cred-1", scopes: ["read"] });
+    expect(await storage.listTokens(ws.id)).toHaveLength(1);
 
     expect(await storage.deleteWorkspace(ws.id)).toBe(true);
     expect((await storage.getWorkspace(ws.id))?.status).toBe("deleted");
+    expect(await storage.listTokens(ws.id)).toHaveLength(0);
   });
 
   it("returns false when deleting an unknown workspace", async () => {

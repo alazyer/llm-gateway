@@ -6,7 +6,6 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 
-import type { Workspace } from "../workspace/entity.js";
 import type { WorkspaceStorage } from "../workspace/storage.js";
 import { formatZodError } from "./zod-error.js";
 
@@ -22,12 +21,21 @@ const createWorkspaceSchema = z.object({
   tags: z.record(z.string(), z.string()).optional(),
 });
 
-const updateWorkspaceSchema = z.object({
-  name: z.string().trim().min(1).optional(),
-  displayName: z.string().trim().min(1).optional(),
-  status: z.enum(["active", "suspended", "deleted"]).optional(),
-  tags: z.record(z.string(), z.string()).optional(),
-});
+const updateWorkspaceSchema = z
+  .object({
+    name: z.string().trim().min(1).optional(),
+    displayName: z.string().trim().min(1).optional(),
+    status: z.enum(["active", "suspended", "deleted"]).optional(),
+    tags: z.record(z.string(), z.string()).optional(),
+  })
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.displayName !== undefined ||
+      data.status !== undefined ||
+      data.tags !== undefined,
+    { message: "At least one field must be provided" },
+  );
 
 const modelConfigSchema = z.object({
   allowedModels: z.array(z.string().trim().min(1)),
@@ -40,9 +48,53 @@ const createTokenSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 
+const createMemberSchema = z.object({
+  userId: z.string().trim().min(1),
+  role: z.enum(["owner", "admin", "member", "viewer"]),
+});
+
 const updateMemberSchema = z.object({
   role: z.enum(["owner", "admin", "member", "viewer"]),
 });
+
+const positiveIntQuery = z
+  .string()
+  .trim()
+  .regex(/^[1-9]\d*$/, "Must be a positive integer")
+  .transform((value) => Number.parseInt(value, 10));
+
+const nonNegativeIntQuery = z
+  .string()
+  .trim()
+  .regex(/^\d+$/, "Must be a non-negative integer")
+  .transform((value) => Number.parseInt(value, 10));
+
+const paginationQuerySchema = z.object({
+  limit: positiveIntQuery.optional(),
+  offset: nonNegativeIntQuery.optional(),
+});
+
+const listWorkspacesQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(["active", "suspended", "deleted"]).optional(),
+});
+
+const isoDateQuery = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !Number.isNaN(Date.parse(value)), {
+    message: "Must be a valid ISO date or timestamp",
+  });
+
+const usagePeriodQuerySchema = z
+  .object({
+    periodStart: isoDateQuery.optional(),
+    periodEnd: isoDateQuery.optional(),
+  })
+  .refine(
+    (data) => !data.periodStart || !data.periodEnd || data.periodStart <= data.periodEnd,
+    { message: "periodStart must be less than or equal to periodEnd" },
+  );
 
 export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOptions> = async (app, options) => {
   if (!options.enabled) {
@@ -66,12 +118,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
   });
 
   app.get("/admin/workspaces", async (request: FastifyRequest<{ Querystring: { status?: string; limit?: string; offset?: string } }>, reply: FastifyReply) => {
-    const { status, limit, offset } = request.query;
-    const workspaces = await storage.listWorkspaces({
-      status: status as Workspace["status"] | undefined,
-      limit: limit ? parseInt(limit, 10) : undefined,
-      offset: offset ? parseInt(offset, 10) : undefined,
-    });
+    const parsedQuery = listWorkspacesQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const workspaces = await storage.listWorkspaces(parsedQuery.data);
     return reply.send({ data: workspaces });
   });
 
@@ -188,6 +242,11 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
         error: `Workspace \`${request.params.id}\` not found.`,
       });
     }
+    if (workspace.status !== "active") {
+      return reply.code(400).send({
+        error: `Cannot create credentials for ${workspace.status} workspace \`${request.params.id}\`.`,
+      });
+    }
 
     const parsed = createTokenSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -221,11 +280,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const { limit, offset } = request.query;
-    const tokens = await storage.listTokens(request.params.id, {
-      limit: limit ? parseInt(limit, 10) : undefined,
-      offset: offset ? parseInt(offset, 10) : undefined,
-    });
+    const parsedQuery = paginationQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const tokens = await storage.listTokens(request.params.id, parsedQuery.data);
     // Strip hashes from the response
     const safe = tokens.map((t) => ({
       id: t.id,
@@ -257,6 +319,34 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
 
   // ── RBAC ───────────────────────────────────────────────────
 
+  app.post("/admin/workspaces/:id/members", async (request: FastifyRequest<{ Params: { id: string }; Body: unknown }>, reply: FastifyReply) => {
+    const workspace = await storage.getWorkspace(request.params.id);
+    if (!workspace) {
+      return reply.code(404).send({
+        error: `Workspace \`${request.params.id}\` not found.`,
+      });
+    }
+
+    const parsed = createMemberSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsed.error),
+      });
+    }
+    if (parsed.data.userId === workspace.ownerId && parsed.data.role !== "owner") {
+      return reply.code(400).send({
+        error: `Cannot change role of workspace owner \`${workspace.ownerId}\`.`,
+      });
+    }
+
+    const member = await storage.addMember({
+      workspaceId: request.params.id,
+      userId: parsed.data.userId,
+      role: parsed.data.role,
+    });
+    return reply.code(201).send(member);
+  });
+
   app.get("/admin/workspaces/:id/members", async (request: FastifyRequest<{ Params: { id: string }; Querystring: { limit?: string; offset?: string } }>, reply: FastifyReply) => {
     const workspace = await storage.getWorkspace(request.params.id);
     if (!workspace) {
@@ -265,11 +355,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const { limit, offset } = request.query;
-    const members = await storage.listMembers(request.params.id, {
-      limit: limit ? parseInt(limit, 10) : undefined,
-      offset: offset ? parseInt(offset, 10) : undefined,
-    });
+    const parsedQuery = paginationQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const members = await storage.listMembers(request.params.id, parsedQuery.data);
     return reply.send({ data: members });
   });
 
@@ -287,6 +380,11 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
         error: formatZodError(parsed.error),
       });
     }
+    if (request.params.userId === workspace.ownerId && parsed.data.role !== "owner") {
+      return reply.code(400).send({
+        error: `Cannot change role of workspace owner \`${workspace.ownerId}\`.`,
+      });
+    }
 
     const updated = await storage.updateMemberRole(request.params.id, request.params.userId, parsed.data.role);
     if (!updated) {
@@ -302,6 +400,11 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
     if (!workspace) {
       return reply.code(404).send({
         error: `Workspace \`${request.params.id}\` not found.`,
+      });
+    }
+    if (request.params.userId === workspace.ownerId) {
+      return reply.code(400).send({
+        error: `Cannot remove workspace owner \`${workspace.ownerId}\`.`,
       });
     }
 
@@ -324,7 +427,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
+    const parsedQuery = usagePeriodQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const { periodStart, periodEnd } = resolvePeriod(parsedQuery.data.periodStart, parsedQuery.data.periodEnd);
     const summary = await storage.getUsageSummary(request.params.id, periodStart, periodEnd);
     return reply.send(summary);
   });
@@ -337,7 +447,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
+    const parsedQuery = usagePeriodQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const { periodStart, periodEnd } = resolvePeriod(parsedQuery.data.periodStart, parsedQuery.data.periodEnd);
     const daily = await storage.getDailyUsage(request.params.id, periodStart, periodEnd);
     return reply.send({ data: daily });
   });
@@ -350,7 +467,14 @@ export const adminWorkspacesRoutes: FastifyPluginAsync<AdminWorkspacesRoutesOpti
       });
     }
 
-    const { periodStart, periodEnd } = resolvePeriod(request.query.periodStart, request.query.periodEnd);
+    const parsedQuery = usagePeriodQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) {
+      return reply.code(400).send({
+        error: formatZodError(parsedQuery.error),
+      });
+    }
+
+    const { periodStart, periodEnd } = resolvePeriod(parsedQuery.data.periodStart, parsedQuery.data.periodEnd);
     const byModel = await storage.getUsageByModel(request.params.id, periodStart, periodEnd);
     return reply.send({ data: byModel });
   });

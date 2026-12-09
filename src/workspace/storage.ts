@@ -175,6 +175,8 @@ interface WorkspaceMemberRow {
 
 // ── In-Memory Implementation ───────────────────────────────────────
 
+export const MAX_IN_MEMORY_USAGE_RECORDS = 10_000;
+
 export class InMemoryWorkspaceStorage implements WorkspaceStorage {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly modelConfigs = new Map<string, WorkspaceModelConfig>();
@@ -182,6 +184,20 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
   private readonly tokenById = new Map<string, WorkspaceToken>(); // id → record (for listing/revocation)
   private readonly members = new Map<string, WorkspaceMember>(); // "wsId:userId" → member
   private readonly usageRecords: UsageRecord[] = [];
+  private readonly maxUsageRecords: number;
+
+  public constructor(options?: { maxUsageRecords?: number }) {
+    this.maxUsageRecords = options?.maxUsageRecords ?? MAX_IN_MEMORY_USAGE_RECORDS;
+  }
+
+  private purgeWorkspaceTokens(workspaceId: string): void {
+    for (const [id, record] of this.tokenById.entries()) {
+      if (record.workspaceId === workspaceId) {
+        this.tokenById.delete(id);
+        this.tokens.delete(record.tokenHash);
+      }
+    }
+  }
 
   // ── Workspace CRUD ─────────────────────────────────────────────
 
@@ -245,6 +261,9 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
     };
 
     this.workspaces.set(id, updated);
+    if (updated.status === "deleted") {
+      this.purgeWorkspaceTokens(id);
+    }
     return updated;
   }
 
@@ -254,12 +273,13 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
       return false;
     }
 
-    // Soft delete
+    // Soft delete and revoke all workspace tokens
     this.workspaces.set(id, {
       ...existing,
       status: "deleted",
       updatedAt: isoNow(),
     });
+    this.purgeWorkspaceTokens(id);
 
     return true;
   }
@@ -407,6 +427,9 @@ export class InMemoryWorkspaceStorage implements WorkspaceStorage {
   // ── Usage Tracking ─────────────────────────────────────────────
 
   public async recordUsage(record: Omit<UsageRecord, "timestamp">): Promise<void> {
+    if (this.usageRecords.length >= this.maxUsageRecords) {
+      this.usageRecords.splice(0, this.usageRecords.length - this.maxUsageRecords + 1);
+    }
     this.usageRecords.push({ ...record, timestamp: isoNow() });
   }
 
@@ -630,22 +653,34 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       updatedAt: isoNow(),
     };
 
-    await raw.run(sql`
-      UPDATE workspaces
-      SET name = ${next.name}, display_name = ${next.displayName}, status = ${next.status}, tags = ${JSON.stringify(next.tags)}, updated_at = ${next.updatedAt}
-      WHERE id = ${id}
-    `);
+    await runInTransaction(async () => {
+      const tx = this.raw();
+      await tx.run(sql`
+        UPDATE workspaces
+        SET name = ${next.name}, display_name = ${next.displayName}, status = ${next.status}, tags = ${JSON.stringify(next.tags)}, updated_at = ${next.updatedAt}
+        WHERE id = ${id}
+      `);
+      if (next.status === "deleted") {
+        await tx.run(sql`DELETE FROM workspace_tokens WHERE workspace_id = ${id}`);
+      }
+    });
 
     return next;
   }
 
   public async deleteWorkspace(id: string): Promise<boolean> {
-    const raw = this.raw();
     const now = isoNow();
-    const deleted = await raw.all(sql`
-      UPDATE workspaces SET status = ${"deleted"}, updated_at = ${now} WHERE id = ${id} RETURNING id
-    `);
-    return deleted.length > 0;
+    return runInTransaction(async () => {
+      const tx = this.raw();
+      const deleted = await tx.all(sql`
+        UPDATE workspaces SET status = ${"deleted"}, updated_at = ${now} WHERE id = ${id} RETURNING id
+      `);
+      if (deleted.length === 0) {
+        return false;
+      }
+      await tx.run(sql`DELETE FROM workspace_tokens WHERE workspace_id = ${id}`);
+      return true;
+    });
   }
 
   // ── Model Configuration ────────────────────────────────────────

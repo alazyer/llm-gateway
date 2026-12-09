@@ -8,6 +8,10 @@ import { closeDatabase, openDatabase } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { DbWorkspaceStorage } from "../src/workspace/storage.js";
+import { createApp } from "../src/app.js";
+import { loadConfigForRuntime } from "../src/config.js";
+import { applyDatabaseFallbackConfig } from "../src/runtime-config.js";
+import { updateGatewayConfig } from "../src/db/repository.js";
 
 let tempDir = "";
 let dbPath = "";
@@ -35,6 +39,105 @@ async function openAndMigrate(): Promise<void> {
 }
 
 describe("DbWorkspaceStorage — restart persistence", () => {
+  for (const backend of ["db", "memory"] as const) {
+    it(`selects the ${backend} backend through runtime startup across restarts`, async () => {
+      const env: NodeJS.ProcessEnv = {
+        LOG_LEVEL: "silent",
+        TEST_GATEWAY_TOKEN: "gateway-secret",
+        WORKSPACE_STORAGE_BACKEND: backend,
+      };
+      await openAndMigrate();
+      const initial = loadConfigForRuntime(env);
+      await applyDatabaseFallbackConfig(initial.config, initial.sourcePresence, env);
+      await updateGatewayConfig({ workspace_enabled: 1, gateway_auth_token_env: "TEST_GATEWAY_TOKEN" });
+
+      async function boot() {
+        const loaded = loadConfigForRuntime(env);
+        const config = await applyDatabaseFallbackConfig(loaded.config, loaded.sourcePresence, env);
+        return createApp({ config });
+      }
+
+      let app = await boot();
+      try {
+        const adminHeaders = { "x-api-key": "gateway-secret" };
+        const created = await app.inject({
+          method: "POST", url: "/admin/workspaces", headers: adminHeaders,
+          payload: { name: "ws", displayName: "Workspace", ownerId: "owner" },
+        });
+        expect(created.statusCode).toBe(201);
+        const workspaceId = created.json().id as string;
+        const tokenResponse = await app.inject({
+          method: "POST", url: `/admin/workspaces/${workspaceId}/tokens`, headers: adminHeaders,
+          payload: { name: "client", scopes: ["read", "write"] },
+        });
+        expect(tokenResponse.statusCode).toBe(201);
+        const { token, id: tokenId } = tokenResponse.json() as { token: string; id: string };
+        const readTokenResponse = await app.inject({
+          method: "POST", url: `/admin/workspaces/${workspaceId}/tokens`, headers: adminHeaders,
+          payload: { name: "reader", scopes: ["read"] },
+        });
+        expect(readTokenResponse.statusCode).toBe(201);
+        const readToken = readTokenResponse.json().token as string;
+
+        await app.close();
+        await closeDatabase();
+        await openAndMigrate();
+        app = await boot();
+
+        const workspace = await app.inject({
+          method: "GET", url: `/admin/workspaces/${workspaceId}`, headers: adminHeaders,
+        });
+        const sessionList = () => app.inject({
+          method: "GET", url: "/api/ai-chat/sessions",
+          headers: { "x-api-key": token, "x-user-id": "owner" },
+        });
+        expect(workspace.statusCode).toBe(backend === "db" ? 200 : 404);
+        expect((await sessionList()).statusCode).toBe(backend === "db" ? 200 : 401);
+
+        if (backend === "db") {
+          expect((await app.inject({
+            method: "POST", url: "/v1/responses", headers: { "x-api-key": readToken },
+            payload: { input: "Hello" },
+          })).statusCode).toBe(403);
+          expect((await app.inject({
+            method: "PUT",
+            url: `/admin/workspaces/${workspaceId}/models`,
+            headers: adminHeaders,
+            payload: {
+              allowedModels: ["allowed-only"],
+              aliases: { "blocked-alias": "disallowed-target" },
+            },
+          })).statusCode).toBe(200);
+          await app.close();
+          await closeDatabase();
+          await openAndMigrate();
+          app = await boot();
+          const deniedModelRes = await app.inject({
+            method: "POST",
+            url: "/v1/responses",
+            headers: { "x-api-key": token },
+            payload: { model: "blocked-alias", input: "Hello" },
+          });
+          expect(deniedModelRes.statusCode).toBe(403);
+          expect(deniedModelRes.json()).toEqual({
+            error: "Model `disallowed-target` is not allowed for this workspace.",
+            type: "permission_error",
+          });
+          expect((await app.inject({
+            method: "DELETE", url: `/admin/workspaces/${workspaceId}/tokens/${tokenId}`, headers: adminHeaders,
+          })).statusCode).toBe(204);
+          await app.close();
+          await closeDatabase();
+          await openAndMigrate();
+          app = await boot();
+          expect((await sessionList()).statusCode).toBe(401);
+        }
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
   it("workspace, tokens, and usage survive a restart", async () => {
     // Instance A: create workspace + token + usage.
     await openAndMigrate();

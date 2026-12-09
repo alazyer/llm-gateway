@@ -6,8 +6,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 
 import { constantTimeEquals } from "../auth-compare.js";
-import { extractAuthToken, sendAuthError, isAuthSkippedPath } from "../auth-utils.js";
-import type { WorkspaceToken, TokenScope } from "./entity.js";
+import { extractAuthToken, sendAuthError, isAdminPath, isAnthropicMessagesPath, isAuthSkippedPath } from "../auth-utils.js";
+import type { TokenScope } from "./entity.js";
 import type { WorkspaceStorage } from "./storage.js";
 
 export interface RegisterWorkspaceAuthOptions {
@@ -45,15 +45,16 @@ export function registerWorkspaceAuth(
       return;
     }
 
-    // Skip auth for health and OPTIONS
-    if (isAuthSkippedPath(request.url, request.method)) {
+    // Admin authentication is handled by the app's earlier admin guard.
+    if (isAdminPath(request.url) || isAuthSkippedPath(request.url, request.method)) {
       return;
     }
 
     const providedToken = extractAuthToken(request);
     if (!providedToken) {
-      // If gateway auth is configured and no token provided, reject
-      if (options.gatewayAuthToken) {
+      // If gateway auth is configured or the caller attempts to scope to a
+      // workspace via X-Workspace-Id without a token, reject with 401.
+      if (options.gatewayAuthToken || request.headers["x-workspace-id"] !== undefined) {
         return sendAuthError(reply, request);
       }
       // No auth configured, allow through
@@ -62,7 +63,7 @@ export function registerWorkspaceAuth(
 
     // If the token is a workspace token, validate it against workspace storage
     if (isWorkspaceToken(providedToken)) {
-      const tokenRecord = await options.storage.validateToken(providedToken);
+      const tokenRecord = request.workspaceToken ?? await options.storage.validateToken(providedToken);
       if (!tokenRecord) {
         return sendAuthError(reply, request);
       }
@@ -73,11 +74,20 @@ export function registerWorkspaceAuth(
         return sendAuthError(reply, request);
       }
 
+      const requiredScope = request.method === "GET" || request.method === "HEAD" ? "read" : "write";
+      if (!tokenRecord.scopes.some((scope) => scopeSatisfies(scope, requiredScope))) {
+        const error = {
+          type: "permission_error",
+          message: `Workspace token requires ${requiredScope} scope.`,
+        };
+        return reply.code(403).send(isAnthropicMessagesPath(request.url) ? { type: "error", error } : { error });
+      }
+
       request.workspace = workspace;
       request.workspaceModelConfig = (await options.storage.getModelConfig(tokenRecord.workspaceId)) ?? undefined;
 
       // Store token record for scope checks
-      (request as unknown as { workspaceToken: WorkspaceToken }).workspaceToken = tokenRecord;
+      request.workspaceToken = tokenRecord;
 
       // Augment log context
       request.log = request.log.child({
@@ -89,10 +99,8 @@ export function registerWorkspaceAuth(
     }
 
     // If not a workspace token, check against gateway auth token
-    if (options.gatewayAuthToken) {
-      if (!constantTimeEquals(providedToken, options.gatewayAuthToken)) {
-        return sendAuthError(reply, request);
-      }
+    if (!options.gatewayAuthToken || !constantTimeEquals(providedToken, options.gatewayAuthToken)) {
+      return sendAuthError(reply, request);
     }
   });
 }

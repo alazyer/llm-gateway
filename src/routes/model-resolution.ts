@@ -16,6 +16,52 @@
  */
 
 import type { AppConfig, GatewayModelConfig } from "../config.js";
+import type { WorkspaceModelConfig } from "../workspace/entity.js";
+
+/**
+ * Resolve a model name through the workspace's alias map when present.
+ * Uses `Object.hasOwn` so prototype properties (`toString`, `constructor`, etc.)
+ * never match as aliases.
+ */
+export function resolveWorkspaceModelAlias(
+  modelName: string,
+  workspaceModelConfig?: WorkspaceModelConfig,
+): string {
+  const aliases = workspaceModelConfig?.aliases;
+  if (aliases && Object.hasOwn(aliases, modelName)) {
+    return aliases[modelName]!;
+  }
+  return modelName;
+}
+
+/**
+ * Check whether a resolved model name is permitted by the workspace allow-list.
+ * An absent config or empty `allowedModels` permits all globally configured models.
+ */
+export function isWorkspaceModelAllowed(
+  modelName: string,
+  workspaceModelConfig?: WorkspaceModelConfig,
+): boolean {
+  const allowed = workspaceModelConfig?.allowedModels;
+  if (!allowed || allowed.length === 0) {
+    return true;
+  }
+  return allowed.includes(modelName);
+}
+
+/**
+ * Assert that a resolved model name is permitted by the workspace allow-list,
+ * throwing the caller-supplied error (HTTP 403) when disallowed.
+ */
+export function ensureWorkspaceModelAllowed(
+  modelName: string,
+  workspaceModelConfig: WorkspaceModelConfig | undefined,
+  errorFactory: (message: string) => Error,
+): void {
+  if (!isWorkspaceModelAllowed(modelName, workspaceModelConfig)) {
+    throw errorFactory(`Model \`${modelName}\` is not allowed for this workspace.`);
+  }
+}
 
 /**
  * Find a configured model by exact name. Returns `undefined` on a miss rather

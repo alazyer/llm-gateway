@@ -25,7 +25,7 @@ const MODEL_PRICING: Record<string, { inputPer1k: number; outputPer1k: number }>
 };
 
 export function estimateCostUsd(model: string, promptTokens: number, completionTokens: number): number {
-  const pricing = MODEL_PRICING[model];
+  const pricing = Object.hasOwn(MODEL_PRICING, model) ? MODEL_PRICING[model] : undefined;
   if (!pricing) {
     // Default: minimal estimate for unknown models
     return (promptTokens + completionTokens) * 0.000_001;
@@ -77,15 +77,19 @@ export function registerUsageTracking(
     const completionTokens = 0;
     const totalTokens = 0;
 
-    options.storage.recordUsage({
-      workspaceId: workspace.id,
-      model,
-      route: path,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      estimatedCostUsd: estimateCostUsd(model, promptTokens, completionTokens),
-    });
+    try {
+      await options.storage.recordUsage({
+        workspaceId: workspace.id,
+        model,
+        route: path,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        estimatedCostUsd: estimateCostUsd(model, promptTokens, completionTokens),
+      });
+    } catch (error) {
+      request.log.warn({ workspaceId: workspace.id, error }, "Usage recording failed.");
+    }
   });
 }
 
@@ -126,14 +130,14 @@ export function extractUsageFromBody(body: Record<string, unknown>): UsageData |
  * Record usage from a route handler where the upstream response is available.
  * This is the reliable way to capture usage data.
  */
-export function recordRequestUsage(
+export async function recordRequestUsage(
   storage: WorkspaceStorage,
   workspaceId: string,
   model: string,
   route: string,
   usage: { promptTokens: number; completionTokens: number; totalTokens: number },
-): void {
-  storage.recordUsage({
+): Promise<void> {
+  await storage.recordUsage({
     workspaceId,
     model,
     route,

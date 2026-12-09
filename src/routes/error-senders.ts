@@ -340,7 +340,12 @@ function formatAnthropicError(info: ErrorCategory): Record<string, unknown> {
       return {
         type: "error",
         error: {
-          type: info.statusCode >= 500 ? "api_error" : "invalid_request_error",
+          type:
+            info.statusCode === 403
+              ? "permission_error"
+              : info.statusCode >= 500
+                ? "api_error"
+                : "invalid_request_error",
           message: info.message,
         },
       };
@@ -370,7 +375,12 @@ function formatOpenAiError(info: ErrorCategory): Record<string, unknown> {
       return {
         error: {
           message: info.message,
-          type: info.statusCode >= 500 ? "api_error" : "invalid_request_error",
+          type:
+            info.statusCode === 403
+              ? "permission_error"
+              : info.statusCode >= 500
+                ? "api_error"
+                : "invalid_request_error",
         },
       };
     // Chain errors and circuit-open collapse to the api_error envelope (no

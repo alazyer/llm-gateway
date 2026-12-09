@@ -6,6 +6,7 @@ import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  estimateCostUsd,
   extractUsageFromBody,
   recordRequestUsage,
   registerUsageTracking,
@@ -142,7 +143,7 @@ describe("recordRequestUsage", () => {
     });
 
     const usage: UsageData = { promptTokens: 100, completionTokens: 200, totalTokens: 300 };
-    recordRequestUsage(storage, workspace.id, "test-model", "/v1/chat/completions", usage);
+    await recordRequestUsage(storage, workspace.id, "test-model", "/v1/chat/completions", usage);
 
     const summary = await storage.getUsageSummary(
       workspace.id,
@@ -153,5 +154,40 @@ describe("recordRequestUsage", () => {
     expect(summary.totalPromptTokens).toBe(100);
     expect(summary.totalCompletionTokens).toBe(200);
     expect(summary.totalTokens).toBe(300);
+  });
+
+  it("handles Object.prototype model names in estimateCostUsd without NaN", () => {
+    const cost = estimateCostUsd("toString", 500, 500);
+    expect(Number.isFinite(cost)).toBe(true);
+    expect(cost).toBeCloseTo(0.001, 6);
+  });
+
+  it("catches async storage.recordUsage rejections in registerUsageTracking onResponse hook", async () => {
+    const storage = new InMemoryWorkspaceStorage();
+    const workspace = await storage.createWorkspace({
+      name: "test",
+      displayName: "Test",
+      ownerId: "owner",
+    });
+    vi.spyOn(storage, "recordUsage").mockRejectedValueOnce(new Error("DB write failure"));
+
+    const app = Fastify({ logger: false });
+    registerUsageTracking(app, { storage, enabled: true });
+
+    app.post("/v1/chat/completions", async (request, reply) => {
+      request.workspace = workspace;
+      return reply.code(200).send({ ok: true });
+    });
+
+    try {
+      const res = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        payload: { model: "test-model", messages: [{ role: "user", content: "hi" }] },
+      });
+      expect(res.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
   });
 });
