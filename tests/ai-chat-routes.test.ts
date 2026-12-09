@@ -1122,6 +1122,118 @@ outputModalities: ["text"],
     }
   });
 
+  it("enforces workspace allowedModels and aliases on Web AI Chat with 403 FORBIDDEN and denied audit outcome", async () => {
+    const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { model: string };
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl_ws",
+          model: body.model,
+          choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop", index: 0 }],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const config = baseConfig();
+    config.workspace = { enabled: true };
+    const app = createApp({ config, fetchFn: fetchMock as typeof fetch });
+
+    try {
+      const adminHeaders = { "x-api-key": GATEWAY_AUTH_TOKEN };
+      const wsRes = await app.inject({
+        method: "POST",
+        url: "/admin/workspaces",
+        headers: adminHeaders,
+        payload: { name: "chat-ws", displayName: "Chat WS", ownerId: "user-chat-ws" },
+      });
+      expect(wsRes.statusCode).toBe(201);
+      const workspaceId = wsRes.json().id as string;
+
+      await app.inject({
+        method: "PUT",
+        url: `/admin/workspaces/${workspaceId}/models`,
+        headers: adminHeaders,
+        payload: {
+          allowedModels: ["glm-5.1-vision"],
+          aliases: { "vision-alias": "glm-5.1-vision" },
+        },
+      });
+
+      const tokenRes = await app.inject({
+        method: "POST",
+        url: `/admin/workspaces/${workspaceId}/tokens`,
+        headers: adminHeaders,
+        payload: { name: "chat-writer", scopes: ["write"] },
+      });
+      expect(tokenRes.statusCode).toBe(201);
+      const wsToken = tokenRes.json().token as string;
+      const wsHeaders = { "x-api-key": wsToken, "x-user-id": "user-chat-ws" };
+
+      // Disallowed explicit model -> 403 FORBIDDEN + outcome "denied"
+      const deniedExplicit = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+          model: "glm-5.1",
+        },
+      });
+      expect(deniedExplicit.statusCode).toBe(403);
+      const deniedBody = deniedExplicit.json() as {
+        error: { code: string; errorClass: string; retryable: boolean; message: string; requestId: string };
+      };
+      expect(deniedBody.error).toMatchObject({
+        code: "FORBIDDEN",
+        errorClass: "FORBIDDEN",
+        retryable: false,
+        message: "Model `glm-5.1` is not allowed for this workspace.",
+      });
+
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ outcome: string; error_class: string }>;
+      };
+      const auditRow = await raw.get(
+        sql`SELECT outcome, error_class FROM ai_chat_audit_events WHERE request_id = ${deniedBody.error.requestId}`,
+      );
+      expect(auditRow).toEqual({ outcome: "denied", error_class: "FORBIDDEN" });
+
+      // Omitted model when global defaultModel ("glm-5.1") is not in allowedModels -> 403 FORBIDDEN
+      const deniedOmitted = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+        },
+      });
+      expect(deniedOmitted.statusCode).toBe(403);
+      expect(deniedOmitted.json().error.code).toBe("FORBIDDEN");
+
+      // Allowed via alias -> 200 and stamps resolved model name
+      const allowedAlias = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+          model: "vision-alias",
+        },
+      });
+      expect(allowedAlias.statusCode).toBe(200);
+      expect(allowedAlias.json().model).toBe("glm-5.1-vision");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("falls back to config.defaultModel when no client model is supplied on a new session", async () => {
     const fetchMock = vi.fn(async (url: URL, init: RequestInit) => {
       const body = JSON.parse(init.body as string) as { model: string };

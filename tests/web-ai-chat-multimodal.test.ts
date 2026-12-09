@@ -228,7 +228,73 @@ describe("Web AI Chat multimodal input", () => {
         },
       });
       expect(overCountRes.statusCode).toBe(400);
+
+      // Non-data URL (SSRF / external URL) or mismatched MIME prefix.
+      const nonDataUrlRes = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: headers("user-mm"),
+        payload: {
+          prompt: "x",
+          stream: false,
+          clientMessageId: "33333333-3333-4333-8333-333333333334",
+          model: "glm-5.1-vision",
+          attachments: [{ id: "att-1", type: "image/png", dataUrl: "https://evil.example/payload.png" }],
+        },
+      });
+      expect(nonDataUrlRes.statusCode).toBe(400);
+
+      const mismatchedPrefixRes = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: headers("user-mm"),
+        payload: {
+          prompt: "x",
+          stream: false,
+          clientMessageId: "33333333-3333-4333-8333-333333333335",
+          model: "glm-5.1-vision",
+          attachments: [{ id: "att-1", type: "image/jpeg", dataUrl: VALID_PNG_DATA_URL }],
+        },
+      });
+      expect(mismatchedPrefixRes.statusCode).toBe(400);
       expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns structured 500 UPSTREAM_UNAVAILABLE and persists no session/message when model runtime credential is missing", async () => {
+    const cfg = baseConfig();
+    cfg.models = cfg.models.map((m) => {
+      const { apiKey: _removed, ...rest } = m;
+      return rest;
+    });
+    const fetchMock = vi.fn(async () => nonStreamAssistantResponse());
+    const app = createApp({ config: cfg, fetchFn: fetchMock as typeof fetch });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: headers("user-missing-cred"),
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: "55555555-5555-4555-8555-555555555555",
+          model: "glm-5.1",
+        },
+      });
+      expect(response.statusCode).toBe(500);
+      const body = response.json() as { error: { code: string; errorClass: string } };
+      expect(body.error.code).toBe("UPSTREAM_UNAVAILABLE");
+
+      const db = getDatabase();
+      const raw = db as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ n: number }>;
+      };
+      const sessions = await raw.get(sql`SELECT COUNT(*) AS n FROM ai_chat_sessions`);
+      const messages = await raw.get(sql`SELECT COUNT(*) AS n FROM ai_chat_messages`);
+      expect(sessions.n).toBe(0);
+      expect(messages.n).toBe(0);
     } finally {
       await app.close();
     }

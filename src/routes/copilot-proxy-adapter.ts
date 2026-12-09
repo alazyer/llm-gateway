@@ -26,6 +26,8 @@ import type {
 } from "../copilot-proxy/registry.js";
 import { flattenChatMessageContentToText } from "../shared.js";
 import { RouteError } from "../errors.js";
+import type { WorkspaceModelConfig } from "../workspace/entity.js";
+import { ensureWorkspaceModelAllowed } from "./model-resolution.js";
 import {
   getEffectiveRequestedModel,
   type PipelineContext,
@@ -42,11 +44,18 @@ function isAllowedCopilotProxyModel(modelName: string, ctx: PipelineContext): bo
 function getCopilotProxyModelOrThrow(
   ctx: PipelineContext,
   requestedModel?: string,
+  workspaceModelConfig?: WorkspaceModelConfig,
 ): RegisteredCopilotProxyModel | undefined {
-  const effectiveModel = getEffectiveRequestedModel(ctx.config, requestedModel);
+  const effectiveModel = getEffectiveRequestedModel(ctx.config, requestedModel, workspaceModelConfig);
   if (!effectiveModel || !isAllowedCopilotProxyModel(effectiveModel, ctx)) {
     return undefined;
   }
+
+  ensureWorkspaceModelAllowed(
+    effectiveModel,
+    workspaceModelConfig,
+    (message) => new RouteError(403, message, { type: "permission_error" }),
+  );
 
   const model = ctx.copilotProxyRegistry?.findModel(effectiveModel);
   if (!model) {
@@ -159,71 +168,79 @@ async function collectCopilotCompletion(
   let content = "";
   let usage: ChatCompletionUsage | undefined;
   const toolCallStates = new Map<number, ChatToolCallDelta>();
+  let settled = false;
 
-  for await (const message of handle.events) {
-    if (message.type === "stream_delta") {
-      if (message.content_type === "text") {
-        content += message.content;
-      } else if (message.content_type === "tool_call") {
-        const existing = toolCallStates.get(message.content.index) ?? {
-          index: message.content.index,
-        };
-        if (message.content.id !== undefined) {
-          existing.id = message.content.id;
-        }
-        if (message.content.type !== undefined) {
-          existing.type = message.content.type;
-        }
-        if (message.content.function !== undefined) {
-          existing.function = {
-            name: `${existing.function?.name ?? ""}${message.content.function.name ?? ""}`,
-            arguments: `${existing.function?.arguments ?? ""}${message.content.function.arguments ?? ""}`,
+  try {
+    for await (const message of handle.events) {
+      if (message.type === "stream_delta") {
+        if (message.content_type === "text") {
+          content += message.content;
+        } else if (message.content_type === "tool_call") {
+          const existing = toolCallStates.get(message.content.index) ?? {
+            index: message.content.index,
           };
+          if (message.content.id !== undefined) {
+            existing.id = message.content.id;
+          }
+          if (message.content.type !== undefined) {
+            existing.type = message.content.type;
+          }
+          if (message.content.function !== undefined) {
+            existing.function = {
+              name: `${existing.function?.name ?? ""}${message.content.function.name ?? ""}`,
+              arguments: `${existing.function?.arguments ?? ""}${message.content.function.arguments ?? ""}`,
+            };
+          }
+          toolCallStates.set(message.content.index, existing);
+        } else if (message.content_type === "usage") {
+          usage = translateCopilotUsage(message.content);
         }
-        toolCallStates.set(message.content.index, existing);
-      } else if (message.content_type === "usage") {
-        usage = translateCopilotUsage(message.content);
+        continue;
       }
-      continue;
-    }
 
-    if (message.type === "stream_done") {
-      usage = translateCopilotUsage(message.usage) ?? usage;
-      const toolCalls = [...toolCallStates.values()]
-        .sort((left, right) => left.index - right.index)
-        .map((toolCall, index) => ({
-          id: toolCall.id ?? `call_${index}`,
-          type: "function" as const,
-          function: {
-            name: toolCall.function?.name ?? "tool",
-            arguments: toolCall.function?.arguments ?? "{}",
-          },
-        }));
-
-      return {
-        id: `chatcmpl_${randomUUID()}`,
-        object: "chat.completion",
-        created: Math.floor(Date.now() / 1000),
-        model: modelId,
-        choices: [
-          {
-            index: 0,
-            finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
-            message: {
-              role: "assistant",
-              content: content.length > 0 ? content : null,
-              ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      settled = true;
+      if (message.type === "stream_done") {
+        usage = translateCopilotUsage(message.usage) ?? usage;
+        const toolCalls = [...toolCallStates.values()]
+          .sort((left, right) => left.index - right.index)
+          .map((toolCall, index) => ({
+            id: toolCall.id ?? `call_${index}`,
+            type: "function" as const,
+            function: {
+              name: toolCall.function?.name ?? "tool",
+              arguments: toolCall.function?.arguments ?? "{}",
             },
-          },
-        ],
-        ...(usage ? { usage } : {}),
-      };
+          }));
+
+        return {
+          id: `chatcmpl_${randomUUID()}`,
+          object: "chat.completion",
+          created: Math.floor(Date.now() / 1000),
+          model: modelId,
+          choices: [
+            {
+              index: 0,
+              finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
+              message: {
+                role: "assistant",
+                content: content.length > 0 ? content : null,
+                ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+              },
+            },
+          ],
+          ...(usage ? { usage } : {}),
+        };
+      }
+
+      throw new RouteError(getCopilotErrorStatus(message), message.error.message);
     }
 
-    throw new RouteError(getCopilotErrorStatus(message), message.error.message);
+    throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
+  } finally {
+    if (!settled) {
+      handle.cancel();
+    }
   }
-
-  throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
 }
 
 export function createCopilotChatCompletionChunk(
@@ -290,22 +307,43 @@ export async function* createCopilotChatCompletionStream(
 ): AsyncGenerator<string> {
   const streamId = `chatcmpl_${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
+  let latestUsage: import("@llm-gateway/shared").CopilotProxyUsage | undefined;
+  let settled = false;
 
-  for await (const message of handle.events) {
-    if (message.type === "stream_delta" && (message.content_type === "usage" || message.content_type === "progress")) {
-      continue;
+  try {
+    for await (const message of handle.events) {
+      if (message.type === "stream_delta") {
+        if (message.content_type === "usage") {
+          latestUsage = message.content;
+          continue;
+        }
+        if (message.content_type === "progress") {
+          continue;
+        }
+      } else {
+        settled = true;
+      }
+
+      const effectiveMessage: CopilotProxyStreamMessage =
+        message.type === "stream_done" && message.usage === undefined && latestUsage !== undefined
+          ? { ...message, usage: latestUsage }
+          : message;
+
+      const chunk = createCopilotChatCompletionChunk(modelId, effectiveMessage, streamId, created);
+      yield `data: ${JSON.stringify(chunk)}\n\n`;
+
+      if (effectiveMessage.type === "stream_done") {
+        yield "data: [DONE]\n\n";
+        return;
+      }
     }
 
-    const chunk = createCopilotChatCompletionChunk(modelId, message, streamId, created);
-    yield `data: ${JSON.stringify(chunk)}\n\n`;
-
-    if (message.type === "stream_done") {
-      yield "data: [DONE]\n\n";
-      return;
+    throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
+  } finally {
+    if (!settled) {
+      handle.cancel();
     }
   }
-
-  throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
 }
 
 function normalizeCopilotMaxTokens(value: number | undefined): number | undefined {

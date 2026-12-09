@@ -64,12 +64,15 @@ import {
 import type { UpstreamTransport } from "../upstream/transport.js";
 import { nowMillis, requestUsesTools, setStreamingHeaders, surfaceFromUrl } from "../shared.js";
 import {
+  ensureWorkspaceModelAllowed,
   findChain,
   findConfiguredModel,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+  resolveWorkspaceModelAlias,
 } from "./model-resolution.js";
 import { sendRouteError, type ErrorFormat } from "./error-senders.js";
 import { RouteError } from "../errors.js";
+import type { WorkspaceModelConfig } from "../workspace/entity.js";
 import type { UsageData } from "../workspace/usage.js";
 import { recordRequestUsage } from "../workspace/usage.js";
 import type { WorkspaceStorage } from "../workspace/storage.js";
@@ -88,14 +91,14 @@ import { createReadableStreamFromAsyncIterable } from "./stream-helpers.js";
  */
 async function* wrapWithFinally<T>(
   source: AsyncIterable<T>,
-  onFinally: () => void,
+  onFinally: () => void | Promise<void>,
 ): AsyncGenerator<T> {
   try {
     for await (const chunk of source) {
       yield chunk;
     }
   } finally {
-    onFinally();
+    await onFinally();
   }
 }
 
@@ -453,21 +456,15 @@ export function normalizeOptionalString(value: string | undefined): string | und
 export function getEffectiveRequestedModel(
   config: AppConfig,
   requestedModel?: string,
+  workspaceModelConfig?: WorkspaceModelConfig,
 ): string | undefined {
   const normalizedModel = normalizeOptionalString(requestedModel);
-  if (normalizedModel) {
-    return normalizedModel;
-  }
+  const candidate =
+    normalizedModel ??
+    config.defaultModel ??
+    (config.models.length === 1 ? config.models[0]!.name : undefined);
 
-  if (config.defaultModel) {
-    return config.defaultModel;
-  }
-
-  if (config.models.length === 1) {
-    return config.models[0]!.name;
-  }
-
-  return undefined;
+  return candidate ? resolveWorkspaceModelAlias(candidate, workspaceModelConfig) : undefined;
 }
 
 function setChainResponseHeaders(reply: FastifyReply, chain: ModelChainConfig): void {
@@ -484,52 +481,35 @@ export function isChainDescriptor(result: GatewayModelConfig | ChainDescriptor):
 export function resolveModel(
   config: AppConfig,
   requestedModel?: string,
+  workspaceModelConfig?: WorkspaceModelConfig,
 ): GatewayModelConfig | ChainDescriptor {
-  const normalizedModel = normalizeOptionalString(requestedModel);
-
-  if (normalizedModel) {
-    if (normalizedModel.startsWith("chain-")) {
-      const chainName = normalizedModel.slice("chain-".length);
-      const chain = findChain(config, chainName);
-      if (!chain) {
-        throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
-      }
-
-      return { type: "chain", chain };
-    }
-
-    const configured = findConfiguredModel(config, normalizedModel);
-    if (configured) {
-      return configured;
-    }
-
-    throw new RouteError(404, `Model \`${normalizedModel}\` is not configured.`);
+  const effectiveModel = getEffectiveRequestedModel(config, requestedModel, workspaceModelConfig);
+  if (!effectiveModel) {
+    throw new RouteError(404, "No model is configured for this request.");
   }
 
-  if (config.defaultModel) {
-    if (config.defaultModel.startsWith("chain-")) {
-      const chainName = config.defaultModel.slice("chain-".length);
-      const chain = findChain(config, chainName);
-      if (!chain) {
-        throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
-      }
+  ensureWorkspaceModelAllowed(
+    effectiveModel,
+    workspaceModelConfig,
+    (message) => new RouteError(403, message, { type: "permission_error" }),
+  );
 
-      return { type: "chain", chain };
+  if (effectiveModel.startsWith("chain-")) {
+    const chainName = effectiveModel.slice("chain-".length);
+    const chain = findChain(config, chainName);
+    if (!chain) {
+      throw new RouteError(404, `Chain \`${chainName}\` is not configured.`);
     }
 
-    const configuredDefault = findConfiguredModel(config, config.defaultModel);
-    if (configuredDefault) {
-      return configuredDefault;
-    }
-
-    throw new RouteError(404, `Model \`${config.defaultModel}\` is not configured.`);
+    return { type: "chain", chain };
   }
 
-  if (config.models.length === 1) {
-    return config.models[0]!;
+  const configured = findConfiguredModel(config, effectiveModel);
+  if (configured) {
+    return configured;
   }
 
-  throw new RouteError(404, "No model is configured for this request.");
+  throw new RouteError(404, `Model \`${effectiveModel}\` is not configured.`);
 }
 
 export function ensureModelRuntimeReady(
@@ -686,19 +666,19 @@ export function createRequestPipeline(ctx: PipelineContext): {
 } {
   const log = ctx.log;
 
-  function recordUsageFromPipeline<P extends ParsedRequest>(
+  async function recordUsageFromPipeline<P extends ParsedRequest>(
     request: FastifyRequest,
     surface: Surface<P>,
     upstreamResponse: unknown,
     model: string,
     route: string,
-  ): void {
+  ): Promise<void> {
     if (!ctx.storage || !request.workspace) return;
     const usage = surface.extractUsage?.(upstreamResponse)
       ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    request.usageRecorded = true;
     try {
-      recordRequestUsage(ctx.storage, request.workspace.id, model, route, usage);
-      request.usageRecorded = true;
+      await recordRequestUsage(ctx.storage, request.workspace.id, model, route, usage);
     } catch (error) {
       log.warn(
         {
@@ -729,14 +709,12 @@ export function createRequestPipeline(ctx: PipelineContext): {
     return (usage: ChatCompletionUsage) => {
       if (recorded) return;
       recorded = true;
-      try {
-        recordRequestUsage(ctx.storage!, request.workspace!.id, model, route, {
-          promptTokens: usage.prompt_tokens,
-          completionTokens: usage.completion_tokens,
-          totalTokens: usage.total_tokens,
-        });
-        request.usageRecorded = true;
-      } catch (error) {
+      request.usageRecorded = true;
+      void recordRequestUsage(ctx.storage!, request.workspace!.id, model, route, {
+        promptTokens: usage.prompt_tokens,
+        completionTokens: usage.completion_tokens,
+        totalTokens: usage.total_tokens,
+      }).catch((error: unknown) => {
         log.warn(
           {
             ...buildRequestLogContext({
@@ -753,25 +731,25 @@ export function createRequestPipeline(ctx: PipelineContext): {
           },
           "Usage recording failed.",
         );
-      }
+      });
     };
   }
 
-  function recordStreamingUsageFallback(
+  async function recordStreamingUsageFallback(
     request: FastifyRequest,
     model: string,
     route: string,
     recorded: () => boolean,
-  ): void {
+  ): Promise<void> {
     if (!ctx.storage || !request.workspace) return;
     if (recorded()) return;
+    request.usageRecorded = true;
     try {
-      recordRequestUsage(ctx.storage, request.workspace.id, model, route, {
+      await recordRequestUsage(ctx.storage, request.workspace.id, model, route, {
         promptTokens: 0,
         completionTokens: 0,
         totalTokens: 0,
       });
-      request.usageRecorded = true;
     } catch (error) {
       log.warn(
         {
@@ -825,7 +803,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
       );
 
       // --- Copilot-proxy branch -------------------------------------------
-      const copilotModel = getCopilotProxyModelOrThrow(ctx, requestedModel);
+      const copilotModel = getCopilotProxyModelOrThrow(ctx, requestedModel, request.workspaceModelConfig);
       if (copilotModel) {
         if (stream && !copilotModel.capabilities.supports_streaming) {
           throw new RouteError(
@@ -896,14 +874,14 @@ export function createRequestPipeline(ctx: PipelineContext): {
         }
 
         const copilotResponse = await collectCopilotCompletion(handle, copilotModel.id);
-        recordUsageFromPipeline(request, surface, copilotResponse, copilotModel.id, request.url.split("?")[0] ?? "");
+        await recordUsageFromPipeline(request, surface, copilotResponse, copilotModel.id, request.url.split("?")[0] ?? "");
         return reply.code(200).send(
           translators.responseFromCanonical(copilotResponse, copilotOpts),
         );
       }
 
       // --- Resolve target (chain or direct model) -------------------------
-      const selectedTarget = resolveModel(ctx.config, requestedModel);
+      const selectedTarget = resolveModel(ctx.config, requestedModel, request.workspaceModelConfig);
 
       if (isChainDescriptor(selectedTarget)) {
         const chain = selectedTarget.chain;
@@ -977,7 +955,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
           gatewayMaxRetries: ctx.config.maxRetries,
           logger: log,
         });
-        recordUsageFromPipeline(request, surface, upstreamResponse, chainModel, request.url.split("?")[0] ?? "");
+        await recordUsageFromPipeline(request, surface, upstreamResponse, chainModel, request.url.split("?")[0] ?? "");
         return reply.code(200).send(
           translators.responseFromCanonical(upstreamResponse, chainOpts),
         );
@@ -1213,7 +1191,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
         timeoutMs,
         maxRetries: ctx.config.maxRetries,
       });
-      recordUsageFromPipeline(request, surface, upstreamResponse, selectedModel.name, request.url.split("?")[0] ?? "");
+      await recordUsageFromPipeline(request, surface, upstreamResponse, selectedModel.name, request.url.split("?")[0] ?? "");
       // `upstreamResponse` is `unknown` (the widened cache boundary type). The
       // surface's `responseFromCanonical` accepts `unknown` and narrows to the
       // native response shape its translator pair expects — the surface strategy

@@ -1,7 +1,7 @@
 /**
  * Admin API routes for gateway lifecycle management.
  *
- * All endpoints require gateway_auth_token authentication.
+ * All endpoints require authentication by the app's admin guard.
  * These routes provide read/write status views and model/chain CRUD
  * operations that also trigger chain status recalculation.
  */
@@ -619,6 +619,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
+    const collidingChain =
+      (await getChainByName(body.name)) ??
+      (body.name.startsWith("chain-") ? await getChainByName(body.name.slice("chain-".length)) : null);
+    if (collidingChain) {
+      return reply.code(409).send({
+        error: {
+          message: `Model '${body.name}' conflicts with existing chain '${collidingChain.name}'.`,
+          type: "conflict_error",
+        },
+      });
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const row: ModelRow = {
       name: body.name,
@@ -695,6 +707,15 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       statusChanged = true;
     } else if (body.status_reason !== undefined) {
       partial.status_reason = body.status_reason;
+    }
+
+    if (Object.keys(partial).length === 0) {
+      return reply.code(400).send({
+        error: {
+          message: "No fields provided to update.",
+          type: "invalid_request_error",
+        },
+      });
     }
 
     await updateModel(name, partial);
@@ -877,7 +898,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    // Validate that all referenced models exist
+    // Validate that no chain nesting is attempted and all referenced models exist
+    for (const m of body.models) {
+      if (m.model_name.startsWith("chain-")) {
+        return reply.code(400).send({
+          error: {
+            message: `Chain nesting is not supported: model reference '${m.model_name}' in chain '${body.name}'.`,
+            type: "invalid_request_error",
+          },
+        });
+      }
+    }
+
     const requestedNames = body.models.map((m) => m.model_name);
     const modelStatusMap = await getModelStatusesByNames(requestedNames);
     for (const m of body.models) {
@@ -896,6 +928,18 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply.code(409).send({
         error: {
           message: `Chain '${body.name}' already exists.`,
+          type: "conflict_error",
+        },
+      });
+    }
+
+    const collidingModel =
+      (await getModelByName(body.name)) ??
+      (await getModelByName(`chain-${body.name}`));
+    if (collidingModel) {
+      return reply.code(409).send({
+        error: {
+          message: `Chain '${body.name}' conflicts with existing model '${collidingModel.name}'.`,
           type: "conflict_error",
         },
       });
@@ -953,9 +997,33 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
+    if (
+      body.timeout_ms === undefined &&
+      body.max_retries === undefined &&
+      body.chain_timeout_ms === undefined &&
+      body.models === undefined
+    ) {
+      return reply.code(400).send({
+        error: {
+          message: "No fields provided to update.",
+          type: "invalid_request_error",
+        },
+      });
+    }
+
     // Validate model references if models are being updated
     let modelStatusMap: Map<string, string> | null = null;
     if (body.models) {
+      for (const m of body.models) {
+        if (m.model_name.startsWith("chain-")) {
+          return reply.code(400).send({
+            error: {
+              message: `Chain nesting is not supported: model reference '${m.model_name}' in chain '${name}'.`,
+              type: "invalid_request_error",
+            },
+          });
+        }
+      }
       const requestedNames = body.models.map((m) => m.model_name);
       modelStatusMap = await getModelStatusesByNames(requestedNames);
       for (const m of body.models) {

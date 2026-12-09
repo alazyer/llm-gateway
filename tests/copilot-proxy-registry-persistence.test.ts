@@ -461,6 +461,44 @@ describe("Phase 5: Full reconnect lifecycle", () => {
     await registry.replaceRegistration("conn-2", [copilotModel]);
     expect((await getChainByName("test-chain"))!.status).toBe("active");
   });
+
+  it("deactivates removed models and recalculates chain when replaceRegistration shrinks model list", async () => {
+    const secondModel: CopilotProxyModel = {
+      ...copilotModel,
+      id: "copilot-claude-sonnet",
+      name: "Claude Sonnet",
+    };
+    const registry = new CopilotProxyConnectionRegistry({ persistenceEnabled: true });
+    registry.addConnection("conn-1");
+    await registry.replaceRegistration("conn-1", [copilotModel, secondModel]);
+
+    await insertChain(makeChain({ name: "copilot-chain", status: "active" }), [
+      makeChainModel({ chain_name: "copilot-chain", position: 0, model_name: "copilot-gpt-4o" }),
+      makeChainModel({ chain_name: "copilot-chain", position: 1, model_name: "copilot-claude-sonnet" }),
+    ]);
+
+    // Status update removes copilot-claude-sonnet from conn-1.
+    await registry.replaceRegistration("conn-1", [copilotModel]);
+
+    const removed = (await getModelByName("copilot-claude-sonnet"))!;
+    expect(removed.status).toBe("inactive");
+    expect(removed.status_reason).toBe("Copilot proxy model unregistered");
+    expect((await getChainByName("copilot-chain"))!.status).toBe("degraded");
+  });
+
+  it("keeps model active on another healthy connection when one connection closes", async () => {
+    const registry = new CopilotProxyConnectionRegistry({ persistenceEnabled: true });
+    registry.addConnection("conn-1");
+    await registry.replaceRegistration("conn-1", [copilotModel]);
+    registry.addConnection("conn-2");
+    await registry.replaceRegistration("conn-2", [copilotModel]);
+
+    // conn-2 is the latest connection_id in DB; closing conn-2 should fall back to conn-1 and stay active.
+    await registry.removeConnection("conn-2");
+    const model = (await getModelByName("copilot-gpt-4o"))!;
+    expect(model.status).toBe("active");
+    expect(model.connection_id).toBe("conn-1");
+  });
 });
 
 // ---------------------------------------------------------------------------

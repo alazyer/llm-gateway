@@ -39,10 +39,45 @@ Copy `.env.example` to `.env`, copy `gateway.config.example.yaml` to `gateway.co
 - `DB_DIALECT` - persistence dialect, `sqlite` (default) or `postgres`
 - `GATEWAY_DB_PATH` - SQLite database file path (only consulted when `DB_DIALECT=sqlite`); default `./data/gateway.db`
 - `DATABASE_URL` - PostgreSQL connection string (required when `DB_DIALECT=postgres`); ignored otherwise
+- `WORKSPACE_STORAGE_BACKEND` - `memory` (default) or `db`; restart required
+- `ADMIN_AUTH_TOKEN` - optional, separate admin bearer token; must differ from the gateway token and requires a restart to change
 - `GATEWAY_CONFIG_PATH` - optional YAML catalog path for seeding/tooling only; runtime startup ignores it
 - provider secret env vars referenced by `api_key_env` in the YAML file
 
 Provision models, chains, and gateway settings through the admin APIs or direct DB tooling after startup. Keep actual secrets in your shell or `.env`, not in tracked YAML files. The recommended `gateway.config.yaml` file is local-only and gitignored.
+
+For production, set `ADMIN_AUTH_TOKEN` to a distinct secret and configure the
+gateway token through the database's `gateway_auth_token_env`. The admin token
+alone grants `/admin/*` access; the gateway token continues to authorize data
+requests but no longer grants admin access. When `ADMIN_AUTH_TOKEN` is unset,
+the gateway token retains admin access for compatibility; if neither token is
+configured, admin access is denied. An empty `ADMIN_AUTH_TOKEN` is rejected.
+Both tokens are restart-only. On the admin console login page, enter the admin
+token and, for chat, the separate gateway token.
+
+For durable workspace state, enable `workspace_enabled` in gateway settings and
+set `WORKSPACE_STORAGE_BACKEND=db` before starting the gateway. Workspace
+records, token revocations, and usage then use the configured SQL database.
+The default `memory` backend loses workspace state on restart. Switching
+backends does not migrate existing workspace state.
+
+Workspace tokens require `read` scope for GET/HEAD and `write` scope for
+mutations and inference; `admin` includes both but does not grant `/admin/*`
+access. Per-workspace `aliases` are expanded before model lookup and non-empty
+`allowedModels` restrict inference (`/responses`, `/v1/responses`,
+`/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`) and Web AI
+Chat (`POST /api/ai-chat/messages`) with HTTP 403 (`permission_error` /
+`FORBIDDEN`); an empty `allowedModels` list permits all global models. `X-Workspace-Id`
+is evaluated only after authentication and is rejected with HTTP 403
+(`permission_error`) if it does not match an authenticated `wks_` token's
+workspace. Public discovery (`/models`, `/v1/models`) remains unauthenticated
+and global. Existing read-only tokens must be reissued with write scope to make
+inference requests. `/metrics` and the Copilot WebSocket use their own
+authentication settings.
+
+**Isolation warning:** Chat session ownership uses the caller-supplied
+`x-user-id` header and is not scoped per workspace. Do not rely on workspaces
+alone to isolate untrusted chat tenants.
 
 Each YAML entry supports:
 
@@ -151,7 +186,7 @@ tests + build. A red check blocks merge.
 
 - **Web AI Chat:** `POST /api/ai-chat/messages`, `GET /api/ai-chat/sessions`, `GET /api/ai-chat/sessions/:sessionId/messages`
 - **Admin:** `GET /admin/status`, `GET /admin/database`, `GET /admin/models`, `POST /admin/models`, `POST /admin/models/:name/activate`, `POST /admin/models/:name/deactivate`, `GET /admin/chains`, `POST /admin/chains`
-- **Workspaces:** when `workspace_enabled: true`, `GET/POST /admin/workspaces` plus per-workspace model, alias, token, member, and usage endpoints
+- **Workspaces:** when `workspace_enabled: true`, `GET/POST /admin/workspaces` plus per-workspace model, alias, token, member (`POST/GET/PUT/DELETE /admin/workspaces/:id/members*`), and usage endpoints with validated pagination/period query parameters
 - **Copilot proxy:** when `copilot_proxy_enabled: true`, `POST /api/proxy-token`, `GET /api/channels`, and `GET /ws/copilot-proxy`
 
 ## Web AI Chat validation (admin console)

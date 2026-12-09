@@ -17,12 +17,15 @@ import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
 import { createIpRateLimiter } from "../rate-limit.js";
 import { formatSseEvent, nowMillis, setSseHeaders } from "../shared.js";
 import {
+  ensureWorkspaceModelAllowed,
   filterActiveModels,
   findConfiguredModel,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+  resolveWorkspaceModelAlias,
 } from "./model-resolution.js";
 import { sendRouteError } from "./error-senders.js";
 import { recordRequestUsage } from "../workspace/usage.js";
+import type { WorkspaceModelConfig } from "../workspace/entity.js";
 import type { WorkspaceStorage } from "../workspace/storage.js";
 import { runInTransaction } from "../db/transactions.js";
 
@@ -125,6 +128,24 @@ const sendMessageBodySchema = z.object({
     return;
   }
   value.attachments.forEach((attachment, index) => {
+    const expectedPrefix = `data:${attachment.type};base64,`;
+    if (!attachment.dataUrl.startsWith(expectedPrefix)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Attachment ${index} must be a base64 data URL starting with \`${expectedPrefix}\`.`,
+        path: ["attachments", index, "dataUrl"],
+      });
+      return;
+    }
+    const base64Body = attachment.dataUrl.slice(expectedPrefix.length);
+    if (base64Body.length === 0 || !/^[A-Za-z0-9+/=\r\n]+$/.test(base64Body)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Attachment ${index} contains an invalid base64 payload.`,
+        path: ["attachments", index, "dataUrl"],
+      });
+      return;
+    }
     if (attachment.dataUrl.length > MAX_IMAGE_DATA_URL_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -418,6 +439,7 @@ function resolveModel(
   config: AppConfig,
   sessionModel: string | null,
   clientModel: string | undefined,
+  workspaceModelConfig?: WorkspaceModelConfig,
 ): { model: GatewayModelConfig; stampedModel: string } {
   if (config.models.length === 0) {
     throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", "No chat model is configured.");
@@ -433,44 +455,32 @@ function resolveModel(
 
   // Existing session: the stored model is authoritative, BUT if the client sends
   // a differing model, switch to it (mid-session switch). New session: prefer
-  // the client-supplied model, then the default.
-  const desired = (sessionModel !== null && clientModel !== undefined && clientModel !== sessionModel)
+  // the client-supplied model, then the default, else first active.
+  const candidate = (sessionModel !== null && clientModel !== undefined && clientModel !== sessionModel)
     ? clientModel
-    : (sessionModel ?? clientModel ?? config.defaultModel ?? null);
+    : (sessionModel ?? clientModel ?? config.defaultModel ?? activeModels[0]!.name);
 
   // Delegate the name→model lookup to the shared `findConfiguredModel`, then
   // reject a matched-but-INACTIVE model as unroutable — preserving the legacy
   // `activeModels.find(...)` active-set semantics (a matched inactive model MUST
   // NOT be routed to). `findConfiguredModel` searches `config.models` (the
   // unfiltered set); the active gate here is what keeps the lookup routable.
-  const findRoutable = (name: string | null): GatewayModelConfig | undefined => {
-    if (!name) {
-      return undefined;
-    }
-    const matched = findConfiguredModel(config, name);
-    if (!matched || matched.status === "inactive") {
-      return undefined;
-    }
-    return matched;
-  };
+  const effectiveModel = resolveWorkspaceModelAlias(candidate, workspaceModelConfig);
+  ensureWorkspaceModelAllowed(
+    effectiveModel,
+    workspaceModelConfig,
+    (message) => new AiChatRouteError(403, "FORBIDDEN", message),
+  );
 
-  if (desired) {
-    const matched = findRoutable(desired);
-    if (!matched) {
-      throw new AiChatRouteError(
-        400,
-        "VALIDATION_ERROR",
-        `Model \`${desired}\` is not available.`,
-      );
-    }
-    return { model: matched, stampedModel: matched.name };
+  const matched = findConfiguredModel(config, effectiveModel);
+  if (!matched || matched.status === "inactive") {
+    throw new AiChatRouteError(
+      400,
+      "VALIDATION_ERROR",
+      `Model \`${effectiveModel}\` is not available.`,
+    );
   }
-
-  // No explicit model: default, else first active.
-  const fallback = config.defaultModel
-    ? findRoutable(config.defaultModel) ?? activeModels[0]!
-    : activeModels[0]!;
-  return { model: fallback, stampedModel: fallback.name };
+  return { model: matched, stampedModel: matched.name };
 }
 
 /**
@@ -1000,7 +1010,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
 
     let routedModel: ReturnType<typeof resolveModel>;
     try {
-      routedModel = resolveModel(options.config, existingSession?.model ?? null, parsed.model);
+      routedModel = resolveModel(
+        options.config,
+        existingSession?.model ?? null,
+        parsed.model,
+        request.workspaceModelConfig,
+      );
+      ensureModelRuntimeReady(routedModel.model);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         await writeAuditEvent(request, {
@@ -1008,7 +1024,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           action: "send",
           requestId,
           sessionId,
-          outcome: "failed",
+          outcome: error.statusCode === 403 ? "denied" : "failed",
           retryCount: error.retryCount,
           errorClass: error.errorClass,
         });
@@ -1183,13 +1199,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         const assistantMessageId = randomUUID();
 
         if (request.workspace && options.storage) {
+          request.usageRecorded = true;
           try {
-            recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+            await recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
               promptTokens: inputTokens ?? 0,
               completionTokens: outputTokens ?? 0,
               totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
             });
-            request.usageRecorded = true;
           } catch (error) {
             request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
           }
@@ -1369,14 +1385,14 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       streamResult = parseUpstreamStreamPayload(upstream.body);
     }
 
-    if (request.workspace && options.storage) {
+    if (!streamResult.error && request.workspace && options.storage) {
+      request.usageRecorded = true;
       try {
-        recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+        await recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
           promptTokens: streamResult.usage?.inputTokens ?? 0,
           completionTokens: streamResult.usage?.outputTokens ?? 0,
           totalTokens: streamResult.usage?.totalTokens ?? 0,
         });
-        request.usageRecorded = true;
       } catch (error) {
         request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
       }

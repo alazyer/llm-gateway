@@ -102,6 +102,29 @@ async function* observePassthroughUsage(
 ): AsyncGenerator<Uint8Array> {
   const decoder = new TextDecoder();
   let buffer = "";
+    const parsePassthroughLine = (line: string): void => {
+      if (!onUsage) return;
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data:") && !trimmed.includes("[DONE]")) {
+        const data = trimmed.slice(5).trim();
+        if (data.length > 0) {
+          try {
+            const parsed = JSON.parse(data) as Record<string, unknown>;
+            const usage = extractUsageFromBody(parsed);
+            if (usage) {
+              onUsage({
+                prompt_tokens: usage.promptTokens,
+                completion_tokens: usage.completionTokens,
+                total_tokens: usage.totalTokens,
+              });
+            }
+          } catch {
+            // skip unparseable lines
+          }
+        }
+      }
+    };
+
   for await (const chunk of source) {
     if (onUsage) {
       buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
@@ -109,28 +132,16 @@ async function* observePassthroughUsage(
       while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newlineIdx);
         buffer = buffer.slice(newlineIdx + 1);
-        const trimmed = line.trim();
-        if (trimmed.startsWith("data:") && !trimmed.includes("[DONE]")) {
-          const data = trimmed.slice(5).trim();
-          if (data.length > 0) {
-            try {
-              const parsed = JSON.parse(data) as Record<string, unknown>;
-              const usage = extractUsageFromBody(parsed);
-              if (usage) {
-                onUsage({
-                  prompt_tokens: usage.promptTokens,
-                  completion_tokens: usage.completionTokens,
-                  total_tokens: usage.totalTokens,
-                });
-              }
-            } catch {
-              // skip unparseable lines
-            }
-          }
-        }
+        parsePassthroughLine(line);
       }
     }
     yield chunk as Uint8Array;
+  }
+  if (onUsage) {
+    buffer += decoder.decode();
+    if (buffer.trim().length > 0) {
+      parsePassthroughLine(buffer);
+    }
   }
 }
 
@@ -663,7 +674,7 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
   ) => {
     try {
       const parsedRequest = parseAnthropicMessagesRequest(request.body);
-      const selectedTarget = resolveModel(options.config, parsedRequest.model);
+      const selectedTarget = resolveModel(options.config, parsedRequest.model, request.workspaceModelConfig);
       const modelName = isChainDescriptor(selectedTarget)
         ? `chain-${selectedTarget.chain.name}`
         : selectedTarget.name;
@@ -675,13 +686,13 @@ export const responsesRoutes: FastifyPluginAsync<ResponsesRoutesOptions> = async
       const estimatedTokens = estimateAnthropicInputTokens(normalizedRequest);
 
       if (request.workspace && options.storage) {
+        request.usageRecorded = true;
         try {
-          recordRequestUsage(options.storage, request.workspace.id, modelName, "/v1/messages/count_tokens", {
+          await recordRequestUsage(options.storage, request.workspace.id, modelName, "/v1/messages/count_tokens", {
             promptTokens: estimatedTokens,
             completionTokens: 0,
             totalTokens: estimatedTokens,
           });
-          request.usageRecorded = true;
         } catch (error) {
           log.warn({ requestId: request.id, workspaceId: request.workspace.id, error }, "Usage recording failed.");
         }

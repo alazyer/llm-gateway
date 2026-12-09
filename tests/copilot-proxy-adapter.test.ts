@@ -245,9 +245,9 @@ describe("createCopilotChatCompletionStream", () => {
     expect(frames[1]).toBe("data: [DONE]\n\n");
   });
 
-  it("edge: usage/progress deltas are skipped (no chunk emitted)", async () => {
+  it("edge: usage/progress deltas are skipped (no chunk emitted) and usage delta carries into stream_done", async () => {
     const handle = makeHandle([
-      { type: "stream_delta", id: "1", content_type: "usage", content: { input_tokens: 1, output_tokens: 1 } },
+      { type: "stream_delta", id: "1", content_type: "usage", content: { input_tokens: 4, output_tokens: 6, total_tokens: 10 } },
       { type: "stream_delta", id: "1", content_type: "progress", content: { message: "thinking" } },
       { type: "stream_done", id: "1" },
     ]);
@@ -257,6 +257,53 @@ describe("createCopilotChatCompletionStream", () => {
     }
     // Only the stream_done chunk + [DONE] terminator — no frames for usage/progress.
     expect(frames).toHaveLength(2);
+    const terminalChunk = JSON.parse(frames[0]!.replace(/^data:\s*/, ""));
+    expect(terminalChunk.usage).toEqual({
+      prompt_tokens: 4,
+      completion_tokens: 6,
+      total_tokens: 10,
+    });
+  });
+
+  it("cancels handle when stream consumer breaks before stream_done", async () => {
+    let cancelled = false;
+    const base = makeHandle([
+      { type: "stream_delta", id: "1", content_type: "text", content: "Part 1" },
+      { type: "stream_delta", id: "1", content_type: "text", content: "Part 2" },
+      { type: "stream_done", id: "1" },
+    ]);
+    const handle: CopilotProxyRequestHandle = {
+      ...base,
+      cancel: () => {
+        cancelled = true;
+      },
+    };
+
+    for await (const _frame of createCopilotChatCompletionStream(handle, "glm-5.1")) {
+      break;
+    }
+
+    expect(cancelled).toBe(true);
+  });
+
+  it("does not cancel handle when stream completes normally with stream_done", async () => {
+    let cancelled = false;
+    const base = makeHandle([
+      { type: "stream_delta", id: "1", content_type: "text", content: "Done" },
+      { type: "stream_done", id: "1" },
+    ]);
+    const handle: CopilotProxyRequestHandle = {
+      ...base,
+      cancel: () => {
+        cancelled = true;
+      },
+    };
+
+    for await (const _frame of createCopilotChatCompletionStream(handle, "glm-5.1")) {
+      // consume to completion
+    }
+
+    expect(cancelled).toBe(false);
   });
 
   it("error: stream_error → throws RouteError", async () => {
@@ -311,11 +358,19 @@ describe("collectCopilotCompletion", () => {
     await expect(collectCopilotCompletion(handle, "glm-5.1")).rejects.toBeInstanceOf(RouteError);
   });
 
-  it("error: handle closes without stream_done → throws RouteError 502", async () => {
-    const handle = makeHandle([
+  it("error: handle closes without stream_done → cancels handle and throws RouteError 502", async () => {
+    let cancelled = false;
+    const base = makeHandle([
       { type: "stream_delta", id: "1", content_type: "text", content: "Hi" },
     ]);
+    const handle: CopilotProxyRequestHandle = {
+      ...base,
+      cancel: () => {
+        cancelled = true;
+      },
+    };
     await expect(collectCopilotCompletion(handle, "glm-5.1")).rejects.toBeInstanceOf(RouteError);
+    expect(cancelled).toBe(true);
   });
 });
 
@@ -436,5 +491,36 @@ describe("getCopilotProxyModelOrThrow", () => {
       copilotProxyRegistry: { findModel: () => undefined } as never,
     });
     expect(() => getCopilotProxyModelOrThrow(ctx, "copilot-missing")).toThrow(RouteError);
+  });
+
+  it("expands workspace alias to copilot model and enforces workspace allowedModels (403 before 503)", () => {
+    const model = makeCopilotModel({ id: "copilot-glm" });
+    const ctx = makeCtx({
+      allowedPrefixes: ["copilot-"],
+      copilotProxyRegistry: {
+        findModel: (id: string) => (id === "copilot-glm" ? model : undefined),
+      } as never,
+    });
+
+    expect(
+      getCopilotProxyModelOrThrow(ctx, "ide-chat", {
+        workspaceId: "ws-1",
+        allowedModels: ["copilot-glm"],
+        aliases: { "ide-chat": "copilot-glm" },
+      }),
+    ).toBe(model);
+
+    expect(() =>
+      getCopilotProxyModelOrThrow(ctx, "ide-chat", {
+        workspaceId: "ws-1",
+        allowedModels: ["other-model"],
+        aliases: { "ide-chat": "copilot-glm" },
+      }),
+    ).toThrowError(
+      expect.objectContaining({
+        statusCode: 403,
+        message: "Model `copilot-glm` is not allowed for this workspace.",
+      }),
+    );
   });
 });

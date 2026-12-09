@@ -877,6 +877,7 @@ describe("request pipeline — workspace usage tracking", () => {
       workspace,
       getClient: () => fakeTransport({ response: chatCompletionResponseWithUsage() }),
     });
+    const warnSpy = vi.spyOn(app.log, "warn");
 
     try {
       const response = await app.inject({
@@ -887,6 +888,11 @@ describe("request pipeline — workspace usage tracking", () => {
 
       expect(response.statusCode).toBe(200);
       expect(recordUsageSpy).toHaveBeenCalled();
+      expect(
+        warnSpy.mock.calls.some(
+          (call) => typeof call[1] === "string" && call[1].includes("Usage recording failed."),
+        ),
+      ).toBe(true);
     } finally {
       await app.close();
     }

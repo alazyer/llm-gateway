@@ -385,6 +385,23 @@ describe("PUT /admin/models/:name", () => {
       await app.close();
     }
   });
+
+  it("returns 400 when update payload has no fields", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: "/admin/models/glm-5",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.type).toBe("invalid_request_error");
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -690,6 +707,69 @@ describe("POST /admin/chains", () => {
       await app.close();
     }
   });
+
+  it("returns 409 when chain name collides with an existing model or model name collides with a chain", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      // Creating a chain with the same name as existing model "glm-5"
+      const chainCollision = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "glm-5",
+          models: [{ model_name: "glm-5" }],
+        },
+      });
+      expect(chainCollision.statusCode).toBe(409);
+
+      // Create a valid chain "smart-route", then attempt to create a model "chain-smart-route"
+      const createdChain = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "smart-route",
+          models: [{ model_name: "glm-5" }],
+        },
+      });
+      expect(createdChain.statusCode).toBe(201);
+
+      const modelCollision = await app.inject({
+        method: "POST",
+        url: "/admin/models",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "chain-smart-route",
+          upstream_model: "v1",
+          base_url: "https://api.example.com",
+          api_key_env: "SOME_KEY",
+        },
+      });
+      expect(modelCollision.statusCode).toBe(409);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 400 when chain references another chain (chain nesting)", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "outer-chain",
+          models: [{ model_name: "chain-inner" }],
+        },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.message).toContain("Chain nesting is not supported");
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -783,6 +863,28 @@ describe("PUT /admin/chains/:name", () => {
       });
 
       expect(response.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 400 when chain update payload has no fields", async () => {
+    await insertChain(
+      makeChain({ name: "noop-update" }),
+      [makeChainModel({ chain_name: "noop-update", position: 0, model_name: "glm-5" })],
+    );
+
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: "/admin/chains/noop-update",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.type).toBe("invalid_request_error");
     } finally {
       await app.close();
     }

@@ -11,6 +11,7 @@ import type { ModelRow } from "../db/types.js";
 import {
   reactivateOrInsertModel,
   updateModelStatus,
+  updateModelConnection,
   getModelsByConnection,
   getChainsReferencingModel,
   recalculateChainStatus,
@@ -212,6 +213,7 @@ export class CopilotProxyConnectionRegistry {
       throw new Error(`Copilot proxy connection \`${connectionId}\` is not registered.`);
     }
 
+    const previousModelIds = new Set(connection.models.keys());
     const replacement = new Map<string, CopilotProxyModel>();
     for (const model of models) {
       assertValidModel(model, this.allowedPrefixes);
@@ -221,9 +223,13 @@ export class CopilotProxyConnectionRegistry {
     connection.models = replacement;
     connection.status = "healthy";
 
-    // Persist model reactivation/insertion (Phase 5).
+    // Persist model reactivation/insertion and removed-model deactivation (Phase 5).
     if (this.persistenceEnabled) {
       await this.persistRegistration(connectionId, models);
+      const removedModelIds = [...previousModelIds].filter((id) => !replacement.has(id));
+      if (removedModelIds.length > 0) {
+        await this.persistRemovedModels(connectionId, removedModelIds);
+      }
     }
   }
 
@@ -454,6 +460,61 @@ export class CopilotProxyConnectionRegistry {
     }
   }
 
+  private findHealthyFallbackConnection(
+    excludedConnectionId: string,
+    modelId: string,
+  ): { connectionId: string; model: CopilotProxyModel } | undefined {
+    for (const connection of this.connections.values()) {
+      if (connection.id !== excludedConnectionId && connection.status === "healthy") {
+        const model = connection.models.get(modelId);
+        if (model) {
+          return { connectionId: connection.id, model };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async persistRemovedModels(connectionId: string, removedModelIds: string[]): Promise<void> {
+    try {
+      const affectedChains = new Set<string>();
+      for (const modelId of removedModelIds) {
+        const fallback = this.findHealthyFallbackConnection(connectionId, modelId);
+        if (fallback) {
+          await updateModelConnection(
+            modelId,
+            fallback.connectionId,
+            JSON.stringify(fallback.model.capabilities),
+          );
+          continue;
+        }
+
+        await updateModelStatus(modelId, "inactive", "Copilot proxy model unregistered");
+        const chainNames = await getChainsReferencingModel(modelId);
+        for (const chainName of chainNames) {
+          affectedChains.add(chainName);
+        }
+      }
+
+      for (const chainName of affectedChains) {
+        await recalculateChainStatus(chainName);
+      }
+    } catch (error) {
+      if (this.logger) {
+        this.logger.error(
+          { connectionId, error: error instanceof Error ? error.message : String(error) },
+          "Failed to persist unregistered models",
+        );
+      } else {
+        console.error(
+          `[registry] Failed to persist unregistered models for connection ${connectionId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+  }
+
   /**
    * Mark all models belonging to a connection as inactive and
    * recalculate affected chain statuses.
@@ -467,6 +528,16 @@ export class CopilotProxyConnectionRegistry {
       for (const model of models) {
         // Only mark copilot-proxy models as inactive (not static models).
         if (model.source !== "copilot-proxy") {
+          continue;
+        }
+
+        const fallback = this.findHealthyFallbackConnection(connectionId, model.name);
+        if (fallback) {
+          await updateModelConnection(
+            model.name,
+            fallback.connectionId,
+            JSON.stringify(fallback.model.capabilities),
+          );
           continue;
         }
 
