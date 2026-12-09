@@ -11,6 +11,8 @@ coverage/
 *.tsbuildinfo
 
 .worktree/
+.worktrees/
+.cronus-evidence/
 graphify-out/
 data/*.db
 data/*.db-*
