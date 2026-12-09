@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useGatewayApi } from "../composables/useGatewayApi";
+import { clearGatewayAuthToken, setDataAuthToken, setGatewayAuthToken } from "../utils/authToken";
 
 describe("session lifecycle client functions", () => {
   beforeEach(() => {
@@ -12,6 +13,7 @@ describe("session lifecycle client functions", () => {
   });
 
   afterEach(() => {
+    clearGatewayAuthToken();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -22,6 +24,22 @@ describe("session lifecycle client functions", () => {
       headers: { "content-type": "application/json" },
     });
   }
+
+  it("sends separate credentials to admin and chat endpoints", async () => {
+    const fetchMock = vi.fn(async () => mockJson({}));
+    vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
+    setGatewayAuthToken("admin-secret");
+    setDataAuthToken("data-secret");
+    const api = useGatewayApi();
+
+    await api.getStatus();
+    await api.listSessions();
+    fetchMock.mockImplementationOnce(async () => mockJson({ data: [] }));
+    await api.listChatModels();
+    expect((callInit(fetchMock, 0).headers as Record<string, string>).Authorization).toBe("Bearer admin-secret");
+    expect((callInit(fetchMock, 1).headers as Record<string, string>).Authorization).toBe("Bearer data-secret");
+    expect((callInit(fetchMock, 2).headers as Record<string, string>).Authorization).toBe("Bearer data-secret");
+  });
 
   /** The fetch argument at the given call index, stringified. `listSessions`
    * passes a string; the lifecycle helpers pass a `URL` object. */

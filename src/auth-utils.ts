@@ -13,6 +13,11 @@ const SKIP_AUTH_URLS = new Set([
   "/metrics",
 ]);
 
+export function isAdminPath(url: string): boolean {
+  const path = url.split("?")[0] ?? "";
+  return path === "/admin" || path.startsWith("/admin/");
+}
+
 /** Single source of truth for the discovery paths that skip auth. */
 export function isAuthSkippedPath(url: string, method?: string): boolean {
   if (method !== undefined && method === "OPTIONS") {
@@ -73,7 +78,7 @@ export function extractAuthToken(request: FastifyRequest): string | undefined {
   return undefined;
 }
 
-function isAnthropicMessagesPath(url: string): boolean {
+export function isAnthropicMessagesPath(url: string): boolean {
   const path = url.split("?")[0] ?? "";
   return path === "/v1/messages" || path === "/v1/messages/count_tokens";
 }

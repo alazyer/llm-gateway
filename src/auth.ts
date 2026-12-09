@@ -1,13 +1,14 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 
 import { constantTimeEquals } from "./auth-compare.js";
-import { extractAuthToken, sendAuthError, isAuthSkippedPath } from "./auth-utils.js";
+import { extractAuthToken, sendAuthError, isAdminPath, isAuthSkippedPath } from "./auth-utils.js";
 
 export { extractAuthToken, isAuthSkippedPath } from "./auth-utils.js";
 
 export function registerAuthHook(app: FastifyInstance, gatewayAuthToken: string): void {
   app.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-    if (isAuthSkippedPath(request.url)) {
+    // The app's admin guard authenticates this path before this hook.
+    if (isAdminPath(request.url) || isAuthSkippedPath(request.url)) {
       return;
     }
 

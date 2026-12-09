@@ -30,6 +30,8 @@ const envSchema = z
      * ignored otherwise. Enforced by the `superRefine` below.
      */
     DATABASE_URL: z.string().trim().min(1).optional(),
+    ADMIN_AUTH_TOKEN: z.string().trim().min(1).optional(),
+    WORKSPACE_STORAGE_BACKEND: z.enum(["memory", "db"]).optional(),
     /**
      * Idle-socket keep-alive timeout for the shared upstream undici Agent (ms).
      * Restart-only — the agent lifecycle is process-scoped, so rebuilding it
@@ -348,6 +350,7 @@ export interface AppConfig {
   maxBodySizeKb: number;
   gatewayAuthToken?: string;
   gatewayAuthTokenEnv?: string;
+  adminAuthToken?: string;
   healthProbeEnabled: boolean;
   metricsEnabled?: boolean;
   metricsAuthRequired?: boolean;
@@ -712,7 +715,7 @@ export function loadConfigForRuntime(
     healthProbeEnabled: false,
     metricsEnabled: true,
     metricsAuthRequired: false,
-    workspace: { enabled: false, storageBackend: "memory" },
+    workspace: { enabled: false, storageBackend: parsed.WORKSPACE_STORAGE_BACKEND ?? "memory" },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
     rateLimitRpm: 60,
     circuitBreakerFailureThreshold: 5,
@@ -724,6 +727,7 @@ export function loadConfigForRuntime(
     modelChains: [],
     upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
     upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.ADMIN_AUTH_TOKEN ? { adminAuthToken: parsed.ADMIN_AUTH_TOKEN } : {}),
     ...(parsed.UPSTREAM_PROXY_URL ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL } : {}),
   };
 
@@ -769,7 +773,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     healthProbeEnabled: configSource.healthProbeEnabled,
     metricsEnabled: configSource.metricsEnabled,
     metricsAuthRequired: configSource.metricsAuthRequired,
-    workspace: configSource.workspace,
+    workspace: {
+      ...configSource.workspace,
+      storageBackend: parsed.WORKSPACE_STORAGE_BACKEND ?? configSource.workspace.storageBackend ?? "memory",
+    },
     copilotProxy: configSource.copilotProxy,
     rateLimitRpm: configSource.rateLimitRpm,
     circuitBreakerFailureThreshold: configSource.circuitBreakerFailureThreshold,
@@ -781,6 +788,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     modelChains: configSource.modelChains,
     upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
     upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.ADMIN_AUTH_TOKEN ? { adminAuthToken: parsed.ADMIN_AUTH_TOKEN } : {}),
     ...(parsed.UPSTREAM_PROXY_URL
       ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL }
       : {}),

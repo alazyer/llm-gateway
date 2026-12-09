@@ -67,14 +67,16 @@ export function createIpRateLimiter(options: RateLimitOptions): IpRateLimiter {
     if (maxEntries === undefined || windows.size < maxEntries) {
       return;
     }
-    // Sweep idle keys (empty arrays — stale, no in-window activity).
+    const windowStart = now - windowMs;
+    // Sweep idle/expired keys (empty arrays or all timestamps older than windowStart).
     for (const [key, timestamps] of windows) {
-      if (timestamps.length === 0) {
+      const latest = timestamps[timestamps.length - 1];
+      if (latest === undefined || latest < windowStart) {
         windows.delete(key);
       }
-      if (windows.size < maxEntries) {
-        return;
-      }
+    }
+    if (windows.size < maxEntries) {
+      return;
     }
     // Still at capacity (all keys active): evict the oldest by first timestamp.
     let oldestKey: string | undefined;

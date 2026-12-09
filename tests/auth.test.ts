@@ -827,5 +827,56 @@ describe("Per-IP rate limiting", () => {
       // All keys retained (well under the cap); none evicted.
       expect(limiter.windows.size).toBe(50);
     });
+
+    it("sweeps expired keys with non-empty timestamp arrays on overflow instead of evicting active keys", () => {
+      const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 5, maxEntries: 3 });
+      const t0 = 1_000_000;
+      limiter.check("expired-1", t0);
+      limiter.check("expired-2", t0 + 1_000);
+      limiter.check("active-key", t0 + 50_000);
+      expect(limiter.windows.size).toBe(3);
+
+      // At t0 + 70_000, expired-1 and expired-2 are outside the 60s window, while active-key is still inside.
+      limiter.check("new-key", t0 + 70_000);
+      expect(limiter.windows.has("expired-1")).toBe(false);
+      expect(limiter.windows.has("expired-2")).toBe(false);
+      expect(limiter.windows.has("active-key")).toBe(true);
+      expect(limiter.windows.has("new-key")).toBe(true);
+    });
+  });
+
+  it("prevents unauthenticated callers from bypassing rate limits by rotating bogus Bearer credentials", async () => {
+    const fetchMock = successfulUpstream();
+    const app = createApp({ config: rateLimitConfig, fetchFn: fetchMock as typeof fetch });
+
+    try {
+      // Send 3 requests from the same IP with 3 distinct invalid Bearer headers (limit is 2/min).
+      const r1 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-1" },
+      });
+      const r2 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-2" },
+      });
+      const r3 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-3" },
+      });
+
+      expect(r1.statusCode).toBe(401);
+      expect(r2.statusCode).toBe(401);
+      // Third bogus-credential request is caught by the per-IP rate limiter (429).
+      expect(r3.statusCode).toBe(429);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
   });
 });

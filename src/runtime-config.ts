@@ -518,6 +518,7 @@ export async function applyDatabaseFallbackConfig(
     },
     workspace: {
       enabled: gatewayConfig.workspaceEnabled,
+      storageBackend: baseConfig.workspace.storageBackend ?? "memory",
     },
     rateLimitRpm: gatewayConfig.rateLimitRpm,
     circuitBreakerFailureThreshold: gatewayConfig.circuitBreakerFailureThreshold,

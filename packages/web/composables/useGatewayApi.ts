@@ -4,12 +4,13 @@
  * - Reads the auth token from in-memory browser state
  * - Sets Authorization: Bearer <token> on every request
  * - Attaches x-user-id: llm-gateway on every /api/ai-chat/* request
- *   (interim identity — see openspec change web-ai-chat-frontend-production)
+ *   (interim browser-session identity)
  * - Throws on non-2xx responses with a structured error
  */
 
 import {
   clearGatewayAuthToken,
+  getDataAuthToken,
   getGatewayAuthToken,
   setGatewayAuthToken,
 } from "../utils/authToken";
@@ -483,11 +484,10 @@ export function useGatewayApi() {
    * credential blocks chat").
    */
   function hasGatewayCredential(): boolean {
-    return getGatewayAuthToken() !== null;
+    return getDataAuthToken() !== null;
   }
 
-  function getAuthHeaders(): Record<string, string> {
-    const token = getToken();
+  function getAuthHeaders(token: string | null = getToken()): Record<string, string> {
     if (!token) {
       return {};
     }
@@ -502,7 +502,7 @@ export function useGatewayApi() {
    */
   function getAiChatHeaders(): Record<string, string> {
     return {
-      ...getAuthHeaders(),
+      ...getAuthHeaders(getDataAuthToken()),
       "x-user-id": WEB_AI_CHAT_USER_ID,
     };
   }
@@ -536,7 +536,7 @@ export function useGatewayApi() {
     } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {
-      ...getAuthHeaders(),
+      ...getAuthHeaders(path === "/admin" || path.startsWith("/admin/") ? getToken() : getDataAuthToken()),
     };
 
     const url = new URL(path, baseUrl);

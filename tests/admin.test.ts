@@ -2,15 +2,16 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
-import type { AppConfig } from "../src/config.js";
+import { loadConfigForRuntime, type AppConfig } from "../src/config.js";
 import { openDatabase, closeDatabase } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import type { ModelRow, GatewayConfigRow } from "../src/db/types.js";
 import { insertModel, insertGatewayConfig } from "../src/db/repository.js";
+import { applyDatabaseFallbackConfig } from "../src/runtime-config.js";
 
 // ---------------------------------------------------------------------------
 // Fail-closed admin guard + Zod body validation (auth-hardening)
@@ -234,6 +235,7 @@ describe("Admin fail-closed guard — valid token reaches the handler", () => {
         url: "/admin/models",
         headers: { "x-api-key": GATEWAY_AUTH_TOKEN },
       });
+
       expect(response.statusCode).toBe(200);
     } finally {
       await app.close();
@@ -272,6 +274,98 @@ describe("Admin fail-closed guard — valid token reaches the handler", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("separate admin credential", () => {
+  for (const workspaceEnabled of [false, true]) {
+    it(`separates admin and inference access with workspace ${workspaceEnabled ? "enabled" : "disabled"}`, async () => {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+        id: "completion", object: "chat.completion", created: 1, model: "glm-5",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      }), { status: 200, headers: { "content-type": "application/json" } }));
+      const app = createApp({
+        config: {
+          ...baseConfig("data-secret"),
+          adminAuthToken: "admin-secret",
+          workspace: { enabled: workspaceEnabled },
+        },
+        fetchFn: fetchMock as typeof fetch,
+      });
+      try {
+        for (const method of ["GET", "POST"] as const) {
+          const denied = await app.inject({
+            method, url: "/admin/models",
+            headers: { authorization: "Bearer data-secret" },
+          });
+          expect(denied.statusCode).toBe(403);
+        }
+        expect((await app.inject({
+          method: "GET", url: "/admin/models",
+          headers: { authorization: "Bearer admin-secret" },
+        })).statusCode).toBe(200);
+        expect((await app.inject({
+          method: "POST", url: "/admin/models", payload: {},
+          headers: { authorization: "Bearer admin-secret" },
+        })).statusCode).toBe(400);
+        if (workspaceEnabled) {
+          expect((await app.inject({
+            method: "GET", url: "/admin/workspaces",
+            headers: { authorization: "Bearer admin-secret" },
+          })).statusCode).toBe(200);
+        }
+        expect((await app.inject({
+          method: "POST", url: "/v1/responses", payload: { input: "hi" },
+          headers: { "x-api-key": "admin-secret" },
+        })).statusCode).toBe(401);
+        expect((await app.inject({
+          method: "POST", url: "/v1/responses", payload: { input: "hi" },
+          headers: { "x-api-key": "data-secret" },
+        })).statusCode).toBe(200);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
+  it("supports an admin token without opening admin access to anonymous callers", async () => {
+    const app = createApp({ config: { ...baseConfig(undefined), adminAuthToken: "admin-secret" } });
+    try {
+      expect((await app.inject({ method: "GET", url: "/admin/models" })).statusCode).toBe(403);
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "admin-secret" },
+      })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("preserves the separate credential through the database-backed startup path", async () => {
+    const env = Object.fromEntries([
+      ["ADMIN_AUTH_TOKEN", "admin-secret"],
+      ["GW_AUTH_TOKEN", "data-secret"],
+      ["API_KEY", "upstream-secret"],
+    ]);
+    const loaded = loadConfigForRuntime(env);
+    const config = await applyDatabaseFallbackConfig(loaded.config, loaded.sourcePresence, env);
+    const app = createApp({ config });
+    try {
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "admin-secret" },
+      })).statusCode).toBe(200);
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "data-secret" },
+      })).statusCode).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects identical configured admin and gateway credentials", () => {
+    expect(() => createApp({
+      config: { ...baseConfig("same-secret"), adminAuthToken: "same-secret" },
+    })).toThrow("ADMIN_AUTH_TOKEN must differ");
   });
 });
 
