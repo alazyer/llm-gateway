@@ -1,0 +1,44 @@
+{
+  "requirements": "REQUIREMENTS.md",
+  "scope": [
+    "src",
+    "tests",
+    "packages"
+  ],
+  "checkInputs": [
+    "package.json",
+    "pnpm-lock.yaml",
+    "tsconfig.json",
+    "src",
+    "tests",
+    "packages"
+  ],
+  "checks": [
+    {
+      "id": "typecheck",
+      "description": "TypeScript compiler check",
+      "command": "pnpm typecheck"
+    },
+    {
+      "id": "test-unit",
+      "description": "Run unit test suite",
+      "command": "pnpm test:unit"
+    }
+  ],
+  "criteria": [
+    {
+      "id": "typecheck-pass",
+      "description": "TypeScript compiles cleanly with no errors",
+      "checkIds": [
+        "typecheck"
+      ]
+    },
+    {
+      "id": "unit-test-pass",
+      "description": "All unit tests pass",
+      "checkIds": [
+        "test-unit"
+      ]
+    }
+  ]
+}
