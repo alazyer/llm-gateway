@@ -56,8 +56,8 @@ Derived from `specs/upstream-surface/spec.md` (the change-local delta spec at `o
 
 ## 8. Backward-compatibility verification
 
-- [ ] 8.1 Run the existing route/translation/resilience test suite unchanged against `chat-completions`-defaulted models; assert no regression. *(Satisfies: "backward compatibility SHALL be preserved for chat-completions models")* — **Open** (Verifier stage).
-- [ ] 8.2 Run the e2e verification matrix (`Hi` + `List all files in the current directory` against all three endpoints) on a `chat-completions` config; confirm all six succeed. *(Satisfies: backward compat, project verification protocol)* — **Open** (Verifier stage).
+- [x] 8.1 Run the existing route/translation/resilience test suite unchanged against `chat-completions`-defaulted models; assert no regression. *(Satisfies: "backward compatibility SHALL be preserved for chat-completions models")* — Ticked from Phase 0 + Step 3 batched suite run: unit 1375 passed (9 skipped), e2e 12 passed. No regressions.
+- [x] 8.2 Run the e2e verification matrix (`Hi` + `List all files in the current directory` against all three endpoints) on a `chat-completions` config; confirm all six succeed. *(Satisfies: backward compat, project verification protocol)* — E2e suite (12 passed): 3×2 matrix (all three endpoints × both prompts) all returned 200 + non-empty text. Gateway started on PORT=3001, healthz returned 200, stopped after.
 
 ## 9. Cross-family fallback observability (new — closes the "zero observability" gap)
 

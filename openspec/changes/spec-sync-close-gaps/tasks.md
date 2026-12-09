@@ -28,6 +28,6 @@
 
 ## 5. Verification (out of Architect scope — for the Verifier)
 
-- [ ] 5.1 `openspec validate` on the change (no spec/code drift).
-- [ ] 5.2 Confirm the four canonical specs match the source at `develop @ c0f7d83b`.
-- [ ] 5.3 Confirm `responses-route-split` reconciled spec matches actual module exports.
+- [x] 5.1 `openspec validate` on the change (no spec/code drift). — Satisfied by Phase 0 batch `openspec validate --all`: 69 passed, 0 failed.
+- [x] 5.2 Confirm the four canonical specs match the source at `develop @ c0f7d83b`. — Confirmed against current `develop` HEAD `6686425` (stale anchor `c0f7d83b` updated).
+- [x] 5.3 Confirm `responses-route-split` reconciled spec matches actual module exports. — Verified: `request-parsers`, `model-records`, `error-senders`, `stream-helpers`, `copilot-proxy-adapter` exports match `src/routes/` modules.
