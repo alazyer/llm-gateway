@@ -129,7 +129,7 @@ export function filterActiveModels(models: ChainModelEntry[]): {
   activeCount: number;
   totalCount: number;
 } {
-  const activeModels = models.filter((entry) => entry.modelConfig.status === "active");
+  const activeModels = models.filter((entry) => entry.modelConfig.status !== "inactive");
   return {
     activeModels,
     activeCount: activeModels.length,
@@ -342,6 +342,13 @@ export interface ExecuteChainStreamParams {
    * next model.
    */
   disconnectSignal?: AbortSignal;
+  /**
+   * Optional hook invoked once a model attempt's `createCompletionStream` call
+   * resolves, allowing callers to defer `request.raw` / `reply.raw` close
+   * listeners until after Fastify's request-body consumption close event has
+   * already fired.
+   */
+  onStreamEstablished?: () => void;
   logger: LoggerLike;
 }
 
@@ -359,7 +366,16 @@ export interface ExecuteChainStreamParams {
 export async function* executeChainStream(
   params: ExecuteChainStreamParams,
 ): AsyncGenerator<string> {
-  const { descriptor, upstreamRequest, transportFactory, gatewayTimeoutMs, gatewayMaxRetries, disconnectSignal, logger } = params;
+  const {
+    descriptor,
+    upstreamRequest,
+    transportFactory,
+    gatewayTimeoutMs,
+    gatewayMaxRetries,
+    disconnectSignal,
+    onStreamEstablished,
+    logger,
+  } = params;
   const chain = descriptor.chain;
 
   // Filter inactive models before execution
@@ -431,6 +447,7 @@ export async function* executeChainStream(
     let upstreamStream: ReadableStream<Uint8Array>;
     try {
       upstreamStream = await client.createCompletionStream(requestForModel, undefined, attemptOptions);
+      onStreamEstablished?.();
     } catch (error) {
       const retryable = isRetryableForChain(error);
 

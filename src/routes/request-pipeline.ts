@@ -427,7 +427,10 @@ export interface PipelineContext {
  * abort via the same controller. This mirrors the per-attempt controller
  * pattern already used by `executeChainStream`.
  */
-function createUpstreamDisconnectController(request: FastifyRequest): {
+function createUpstreamDisconnectController(
+  request: FastifyRequest,
+  reply?: FastifyReply,
+): {
   controller: AbortController;
   arm: () => void;
 } {
@@ -440,10 +443,19 @@ function createUpstreamDisconnectController(request: FastifyRequest): {
         return;
       }
       armed = true;
+      if (reply?.raw.destroyed && !reply.raw.writableEnded) {
+        controller.abort();
+        return;
+      }
       // Idempotent: `once` fires at most once, and `abort()` is a no-op after
       // the first call. On normal stream completion the controller is untouched
       // (close fires after the stream is already drained).
       request.raw.once("close", () => controller.abort());
+      reply?.raw.once("close", () => {
+        if (!reply.raw.writableEnded) {
+          controller.abort();
+        }
+      });
     },
   };
 }
@@ -467,9 +479,23 @@ export function getEffectiveRequestedModel(
   return candidate ? resolveWorkspaceModelAlias(candidate, workspaceModelConfig) : undefined;
 }
 
+async function* prependFirstIteratorResult<T>(
+  first: IteratorResult<T>,
+  rest: AsyncGenerator<T>,
+): AsyncGenerator<T> {
+  try {
+    if (!first.done) {
+      yield first.value;
+      yield* rest;
+    }
+  } finally {
+    await rest.return(undefined);
+  }
+}
+
 function setChainResponseHeaders(reply: FastifyReply, chain: ModelChainConfig): void {
   reply.header("x-chain-model", `chain-${chain.name}`);
-  if (chain.status !== "active") {
+  if (chain.status && chain.status !== "active") {
     reply.header("x-chain-status", chain.status);
   }
 }
@@ -541,7 +567,7 @@ function ensureChainRequestCompatibility(
   stream: boolean,
   usesTools: boolean,
 ): void {
-  const activeModels = chain.models.filter((entry) => entry.modelConfig.status === "active");
+  const activeModels = chain.models.filter((entry) => entry.modelConfig.status !== "inactive");
 
   if (stream) {
     const unsupported = activeModels.find((entry) => !entry.modelConfig.supportsStreaming);
@@ -705,11 +731,11 @@ export function createRequestPipeline(ctx: PipelineContext): {
     route: string,
   ): ((usage: ChatCompletionUsage) => void) | undefined {
     if (!ctx.storage || !request.workspace) return undefined;
+    request.usageRecorded = true;
     let recorded = false;
     return (usage: ChatCompletionUsage) => {
       if (recorded) return;
       recorded = true;
-      request.usageRecorded = true;
       void recordRequestUsage(ctx.storage!, request.workspace!.id, model, route, {
         promptTokens: usage.prompt_tokens,
         completionTokens: usage.completion_tokens,
@@ -828,6 +854,11 @@ export function createRequestPipeline(ctx: PipelineContext): {
           copilotModel.native_id,
         ) as ChatCompletionRequest;
         const handle = dispatchCopilotProxyRequest(ctx, copilotModel, upstreamRequest);
+        reply.raw.once("close", () => {
+          if (!reply.raw.writableEnded) {
+            handle.cancel();
+          }
+        });
         const copilotOpts = surface.buildTranslationOptions?.(parsedRequest, copilotModel.id) ?? { model: copilotModel.id };
 
         if (stream) {
@@ -903,7 +934,6 @@ export function createRequestPipeline(ctx: PipelineContext): {
         setChainResponseHeaders(reply, chain);
 
         if (stream) {
-          setStreamingHeaders(reply);
           const route = request.url.split("?")[0] ?? "";
           const onUsage = createStreamingUsageRecorder(request, chainModel, route);
           let recorded = onUsage !== undefined ? false : true;
@@ -912,30 +942,35 @@ export function createRequestPipeline(ctx: PipelineContext): {
             ? (usage: ChatCompletionUsage) => { recorded = true; onUsage(usage); }
             : undefined;
 
-          const disconnectController = new AbortController();
-          request.raw.once("close", () => disconnectController.abort());
+          const { controller: disconnectController, arm: armDisconnect } =
+            createUpstreamDisconnectController(request, reply);
+          const chainGenerator = executeChainStream({
+            descriptor: selectedTarget,
+            upstreamRequest,
+            // Chains speak the Chat-Completions pivot internally in v1
+            // (the inter-member handoff is CC-shaped), so the chain
+            // executor's `transportFactory` is typed
+            // `=> ChatCompletionsTransport`. `ctx.getClient` is widened to
+            // `UpstreamTransport`; a chain member's direct upstream call
+            // uses the member's own surface, but for v1 a chain member
+            // resolves to a `ChatCompletionsClient` (default surface).
+            transportFactory: (model, settings) =>
+              ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
+            gatewayTimeoutMs: ctx.config.requestTimeoutMs,
+            gatewayMaxRetries: ctx.config.maxRetries,
+            disconnectSignal: disconnectController.signal,
+            onStreamEstablished: armDisconnect,
+            logger: log,
+          });
+          const firstChunk = await chainGenerator.next();
+
+          setStreamingHeaders(reply);
           return reply.send(
             Readable.from(
               wrapWithFinally(
                 translators.streamFromCanonical(
                   createReadableStreamFromAsyncIterable(
-                    executeChainStream({
-                      descriptor: selectedTarget,
-                      upstreamRequest,
-                      // Chains speak the Chat-Completions pivot internally in v1
-                      // (the inter-member handoff is CC-shaped), so the chain
-                      // executor's `transportFactory` is typed
-                      // `=> ChatCompletionsTransport`. `ctx.getClient` is widened to
-                      // `UpstreamTransport`; a chain member's direct upstream call
-                      // uses the member's own surface, but for v1 a chain member
-                      // resolves to a `ChatCompletionsClient` (default surface).
-                      transportFactory: (model, settings) =>
-                        ctx.getClient(model.modelConfig, settings) as ChatCompletionsTransport,
-                      gatewayTimeoutMs: ctx.config.requestTimeoutMs,
-                      gatewayMaxRetries: ctx.config.maxRetries,
-                      disconnectSignal: disconnectController.signal,
-                      logger: log,
-                    }),
+                    prependFirstIteratorResult(firstChunk, chainGenerator),
                   ),
                   chainOpts,
                   wrappedOnUsage,
@@ -1090,7 +1125,7 @@ export function createRequestPipeline(ctx: PipelineContext): {
           `Proxying streaming ${surface.format} request upstream.`,
         );
         const { controller: disconnectController, arm: armDisconnect } =
-          createUpstreamDisconnectController(request);
+          createUpstreamDisconnectController(request, reply);
 
         try {
           const upstreamStream = await client.createCompletionStream(

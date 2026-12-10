@@ -338,6 +338,11 @@ export async function* createCopilotChatCompletionStream(
       }
     }
 
+    if (handle.cancelled) {
+      settled = true;
+      return;
+    }
+
     throw new RouteError(502, "Copilot proxy extension closed the request without a response.");
   } finally {
     if (!settled) {

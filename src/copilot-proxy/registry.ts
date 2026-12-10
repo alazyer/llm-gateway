@@ -45,6 +45,7 @@ export type CopilotProxyStreamMessage =
 export interface CopilotProxyRequestHandle {
   connectionId: string;
   events: AsyncIterable<CopilotProxyStreamMessage>;
+  readonly cancelled?: boolean;
   cancel(): void;
 }
 
@@ -314,10 +315,21 @@ export class CopilotProxyConnectionRegistry {
     this.incrementInFlight(connectionId);
     connection.sendMessage(request);
 
+    let cancelled = false;
     return {
       connectionId,
       events: queue,
+      get cancelled() {
+        return cancelled;
+      },
       cancel: () => {
+        if (cancelled) {
+          return;
+        }
+        cancelled = true;
+        if (!this.pendingRequests.has(request.id)) {
+          return;
+        }
         connection.sendMessage?.({
           type: "cancel",
           id: request.id,

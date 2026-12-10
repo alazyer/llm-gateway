@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { Buffer } from "node:buffer";
 
-import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AppConfig, GatewayModelConfig } from "../config.js";
 import {
@@ -625,6 +625,7 @@ async function performUpstreamCall(
   client: ChatCompletionsTransport,
   requestTimeoutMs: number,
   request: FastifyRequest,
+  reply: FastifyReply,
 ): Promise<UpstreamCallResult> {
   const upstreamRequest = {
     model: model.upstreamModel,
@@ -650,8 +651,10 @@ async function performUpstreamCall(
   // Fix: defer `arm()` until AFTER the SDK call resolves (the upstream
   // fetch/stream is established). A close that fired before that point is a
   // normal body-consumed close and must NOT abort; only a close that fires
-  // while we are genuinely mid-flight aborts. This mirrors the deferred-`arm`
-  // pattern used by the direct-model branch and `executeChainStream`.
+  // while we are genuinely mid-flight aborts. Over real HTTP (`app.listen`),
+  // `request.raw` has already emitted its single `'close'` event when the
+  // request body was consumed, so a mid-stream client disconnect emits `'close'`
+  // on `reply.raw` (with `reply.raw.writableEnded === false`).
   let armed = false;
   const disconnectController = new AbortController();
   const armDisconnect = (): void => {
@@ -660,6 +663,11 @@ async function performUpstreamCall(
     }
     armed = true;
     request.raw.once("close", () => disconnectController.abort());
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableEnded) {
+        disconnectController.abort();
+      }
+    });
   };
 
   // Per-call options: the gateway timeout always applies; the surface-owned
@@ -770,7 +778,7 @@ async function drainSseStream(stream: ReadableStream<Uint8Array>): Promise<strin
   return body;
 }
 
-async function ensureOwnedSession(sessionId: string, userId: string): Promise<void> {
+async function ensureOwnedSession(sessionId: string, userId: string): Promise<Awaited<ReturnType<typeof getAiChatSessionById>> & object> {
   const session = await getAiChatSessionById(sessionId);
   if (!session) {
     throw new AiChatRouteError(404, "VALIDATION_ERROR", `Session \`${sessionId}\` not found.`);
@@ -778,6 +786,7 @@ async function ensureOwnedSession(sessionId: string, userId: string): Promise<vo
   if (session.user_id !== userId) {
     throw new AiChatRouteError(403, "FORBIDDEN", localizedMessage("FORBIDDEN"));
   }
+  return session;
 }
 
 /**
@@ -1039,7 +1048,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     // unroutable-model VALIDATION_ERROR. The modalities are read directly off
     // the resolved GatewayModelConfig (no extra DB lookup).
     const hasAttachments = parsed.attachments !== undefined && parsed.attachments.length > 0;
-    if (hasAttachments && !routedModel.model.inputModalities.includes("image")) {
+    if (hasAttachments && !(routedModel.model.inputModalities ?? ["text"]).includes("image")) {
       const error = new AiChatRouteError(
         400,
         "VALIDATION_ERROR",
@@ -1110,7 +1119,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         upstream = await performUpstreamCall({
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request);
+        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request, reply);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
           await writeAuditEvent(request, {
@@ -1343,7 +1352,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       upstream = await performUpstreamCall({
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request);
+      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request, reply);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         upstream = {
@@ -1652,8 +1661,9 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
+    let ownedSession;
     try {
-      await ensureOwnedSession(sessionId, userId);
+      ownedSession = await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         await writeAuditEvent(request, {
@@ -1670,7 +1680,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       throw error;
     }
 
-    const updatedAt = nowMillis();
+    const updatedAt = Math.max(nowMillis(), ownedSession.updated_at + 1);
     const archivedFlag = bodyResult.data.archived;
     const titleValue = bodyResult.data.title;
     const archiveAction: "archive" | "unarchive" | null =
@@ -1837,8 +1847,9 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
+    let ownedSession;
     try {
-      await ensureOwnedSession(sessionId, userId);
+      ownedSession = await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         await writeAuditEvent(request, {
@@ -1855,7 +1866,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       throw error;
     }
 
-    const updatedAt = nowMillis();
+    const updatedAt = Math.max(nowMillis(), ownedSession.updated_at + 1);
     try {
       // Remove all messages and touch `updated_at` atomically so the cleared
       // session reorders to the top of the recency-ordered list. The session

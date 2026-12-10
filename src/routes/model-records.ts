@@ -111,8 +111,8 @@ function createModelRecord(model: GatewayModelConfig): ModelRecord {
     root: model.name,
     parent: null,
     capabilities: {
-      input_modalities: [...model.inputModalities],
-      output_modalities: [...model.outputModalities],
+      input_modalities: [...(model.inputModalities ?? ["text"])],
+      output_modalities: [...(model.outputModalities ?? ["text"])],
       supports_responses_api: true,
       supports_streaming: model.supportsStreaming,
       supports_system_messages: true,
@@ -195,8 +195,8 @@ function createChainModelRecord(chain: ModelChainConfig): ModelRecord {
       // blind fallback would silently drop the content mid-request at whichever
       // member can't handle it. Stricter than the `some()` derivation used for
       // streaming/tools on purpose. `text` is always present (every model does).
-      input_modalities: intersectChainModalities(chain.models.map((entry) => entry.modelConfig.inputModalities)),
-      output_modalities: intersectChainModalities(chain.models.map((entry) => entry.modelConfig.outputModalities)),
+      input_modalities: intersectChainModalities(chain.models.map((entry) => entry.modelConfig.inputModalities ?? ["text"])),
+      output_modalities: intersectChainModalities(chain.models.map((entry) => entry.modelConfig.outputModalities ?? ["text"])),
       supports_responses_api: true,
       supports_streaming: chain.models.some((entry) => entry.modelConfig.supportsStreaming),
       supports_system_messages: true,

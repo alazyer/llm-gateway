@@ -38,6 +38,7 @@ export interface CreateAppOptions {
   config: AppConfig;
   client?: ChatCompletionsTransport;
   fetchFn?: typeof fetch;
+  copilotProxyRegistry?: CopilotProxyConnectionRegistry;
 }
 
 function getCopilotProxyConfig(config: AppConfig): CopilotProxyConfig {
@@ -252,11 +253,13 @@ export function createApp(options: CreateAppOptions) {
     },
   });
 
-  const copilotProxyRegistry = new CopilotProxyConnectionRegistry({
-    allowedPrefixes: copilotProxyConfig.allowedPrefixes,
-    maxInflightPerConnection: copilotProxyConfig.maxInflightPerConnection,
-    logger: app.log,
-  });
+  const copilotProxyRegistry =
+    options.copilotProxyRegistry ??
+    new CopilotProxyConnectionRegistry({
+      allowedPrefixes: copilotProxyConfig.allowedPrefixes,
+      maxInflightPerConnection: copilotProxyConfig.maxInflightPerConnection,
+      logger: app.log,
+    });
 
   if (config.corsOrigin) {
     registerCorsHook(app, config.corsOrigin);

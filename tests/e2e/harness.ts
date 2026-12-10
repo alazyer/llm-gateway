@@ -18,7 +18,7 @@ import type { AppConfig } from "../../src/config.js";
 import { stubFetch } from "./stub-upstream.js";
 
 /** A single-model config pointed at a stub-only upstream. */
-const e2eConfig: AppConfig = {
+export const e2eConfig: AppConfig = {
   host: "127.0.0.1",
   port: 0,
   logLevel: "silent",
@@ -59,10 +59,11 @@ export interface E2eApp {
  * helper or `afterAll(() => teardownApp(handle))`.
  */
 export async function bootE2eApp(
-  overrides: Pick<CreateAppOptions, "fetchFn"> = {},
+  overrides: Partial<CreateAppOptions> = {},
 ): Promise<E2eApp> {
   const fetchFn = overrides.fetchFn ?? stubFetch;
-  const app = createApp({ config: e2eConfig, fetchFn });
+  const config = overrides.config ?? e2eConfig;
+  const app = createApp({ ...overrides, config, fetchFn });
 
   await app.listen({ host: "127.0.0.1", port: 0 });
 
