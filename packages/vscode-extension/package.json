@@ -1,7 +1,7 @@
 {
   "name": "llm-gateway-copilot-proxy",
   "displayName": "LLM Gateway Copilot Proxy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "VS Code extension that connects GitHub Copilot language models to llm-gateway.",
   "type": "module",
   "private": true,
@@ -134,7 +134,7 @@
   "scripts": {
     "build": "rm -rf dist tsconfig.tsbuildinfo && tsc -p tsconfig.json",
     "test": "vitest run",
-    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --out dist/llm-gateway-copilot-proxy-0.1.0.vsix"
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --out dist/llm-gateway-copilot-proxy-0.2.0.vsix"
   },
   "dependencies": {
     "@llm-gateway/shared": "file:../shared"

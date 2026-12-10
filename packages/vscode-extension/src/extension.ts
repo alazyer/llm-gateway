@@ -162,7 +162,7 @@ function startProxy(logger: ExtensionLogger, statusBar: StatusBarController): vo
 
     const registration: CopilotProxyRegisterMessage = {
       type: "register",
-      extension_version: "0.1.0",
+      extension_version: "0.2.0",
       copilot_status: copilotStatus,
       models,
     };
