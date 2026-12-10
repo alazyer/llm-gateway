@@ -130,12 +130,12 @@ export const migration013PostgresBaseline: Migration = {
       CREATE TABLE IF NOT EXISTS ai_chat_sessions (
         id            TEXT    PRIMARY KEY,
         user_id       TEXT    NOT NULL,
-        created_at    INTEGER NOT NULL,
-        updated_at    INTEGER NOT NULL,
+        created_at    BIGINT  NOT NULL,
+        updated_at    BIGINT  NOT NULL,
         model         TEXT,
         title         TEXT,
-        archived      BOOLEAN NOT NULL DEFAULT FALSE,
-        archived_at   INTEGER
+        archived      INTEGER NOT NULL DEFAULT 0,
+        archived_at   BIGINT
       )
     `);
     await client.run(sql`
@@ -158,7 +158,7 @@ export const migration013PostgresBaseline: Migration = {
         output_tokens       INTEGER,
         total_tokens        INTEGER,
         client_message_id   TEXT,
-        created_at          INTEGER NOT NULL,
+        created_at          BIGINT  NOT NULL,
         FOREIGN KEY (session_id) REFERENCES ai_chat_sessions(id) ON DELETE CASCADE
       )
     `);
@@ -176,11 +176,11 @@ export const migration013PostgresBaseline: Migration = {
         request_id          TEXT    NOT NULL,
         session_id          TEXT    NOT NULL,
         outcome             TEXT    NOT NULL,
-        timestamp           INTEGER NOT NULL,
+        timestamp           BIGINT  NOT NULL,
         retry_count         INTEGER NOT NULL,
         error_class         TEXT,
-        prompt_redacted     BOOLEAN NOT NULL,
-        response_redacted   BOOLEAN NOT NULL
+        prompt_redacted     INTEGER NOT NULL,
+        response_redacted   INTEGER NOT NULL
       )
     `);
     await client.run(sql`

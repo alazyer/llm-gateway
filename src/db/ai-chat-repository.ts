@@ -29,12 +29,32 @@ export interface AiChatMessageRow {
   created_at: number;
 }
 
+function normalizeSessionRow(row: AiChatSessionRow): AiChatSessionRow {
+  return {
+    ...row,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+    archived: Number(row.archived),
+    archived_at:
+      row.archived_at !== null && row.archived_at !== undefined
+        ? Number(row.archived_at)
+        : null,
+  };
+}
+
+function normalizeMessageRow(row: AiChatMessageRow): AiChatMessageRow {
+  return {
+    ...row,
+    created_at: Number(row.created_at),
+  };
+}
+
 export async function getAiChatSessionById(sessionId: string): Promise<AiChatSessionRow | null> {
   const raw = getRawSqlClient();
   const row = (await raw.get(sql`SELECT * FROM ai_chat_sessions WHERE id = ${sessionId}`)) as
     | AiChatSessionRow
     | undefined;
-  return row ?? null;
+  return row ? normalizeSessionRow(row) : null;
 }
 
 export async function insertAiChatSession(session: AiChatSessionRow): Promise<void> {
@@ -165,7 +185,7 @@ export async function listAiChatSessionsByUser(
        ORDER BY updated_at DESC, id DESC
        LIMIT ${limit}
     `);
-    return rows as unknown as AiChatSessionRow[];
+    return (rows as unknown as AiChatSessionRow[]).map(normalizeSessionRow);
   }
 
   const rows = await raw.all(sql`
@@ -175,7 +195,7 @@ export async function listAiChatSessionsByUser(
      ORDER BY updated_at DESC, id DESC
      LIMIT ${limit}
   `);
-  return rows as unknown as AiChatSessionRow[];
+  return (rows as unknown as AiChatSessionRow[]).map(normalizeSessionRow);
 }
 
 export async function listAiChatMessagesBySession(
@@ -195,7 +215,7 @@ export async function listAiChatMessagesBySession(
        ORDER BY created_at ASC, id ASC
        LIMIT ${limit}
     `);
-    return rows as unknown as AiChatMessageRow[];
+    return (rows as unknown as AiChatMessageRow[]).map(normalizeMessageRow);
   }
 
   const rows = await raw.all(sql`
@@ -205,5 +225,5 @@ export async function listAiChatMessagesBySession(
      ORDER BY created_at ASC, id ASC
      LIMIT ${limit}
   `);
-  return rows as unknown as AiChatMessageRow[];
+  return (rows as unknown as AiChatMessageRow[]).map(normalizeMessageRow);
 }

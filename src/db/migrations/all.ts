@@ -14,6 +14,7 @@ import { migration011GatewayConfigResilience } from "./011-gateway-config-resili
 import { migration012WorkspacePersistence } from "./012-workspace-persistence.js";
 import { migration013PostgresBaseline } from "./013-postgres-baseline.js";
 import { migration014CopilotProxyMaxPayload } from "./014-copilot-proxy-max-payload.js";
+import { migration015AiChatBigintTimestamps } from "./015-ai-chat-bigint-timestamps.js";
 
 /**
  * Ordered list of all known migrations.
@@ -38,4 +39,5 @@ export const allMigrations: Migration[] = [
   migration012WorkspacePersistence,
   migration013PostgresBaseline,
   migration014CopilotProxyMaxPayload,
+  migration015AiChatBigintTimestamps,
 ];

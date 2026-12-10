@@ -35,6 +35,9 @@ export default defineConfig({
           name: "unit",
           include: ["tests/**/*.test.ts"],
           exclude: ["tests/e2e/**"],
+          env: {
+            DB_DIALECT: "sqlite",
+          },
         },
       },
       {
@@ -42,6 +45,9 @@ export default defineConfig({
           name: "e2e",
           include: ["tests/e2e/**/*.test.ts"],
           exclude: ["tests/e2e/live/**"],
+          env: {
+            DB_DIALECT: "sqlite",
+          },
           // Real `app.listen` per suite: run one file at a time so bound ports
           // never collide and a streaming regression is not masked by
           // parallel teardown noise.

@@ -30,5 +30,10 @@ export async function insertAiChatAuditEvent(row: AiChatAuditEventRow): Promise<
 /** Read a single audit-event row by id (raw SQL helper for tests/admin). */
 export async function findAuditEventById(client: RawSqlClient, id: string): Promise<AiChatAuditEventRow | null> {
   const rows = await client.all<AiChatAuditEventRow>(sql`SELECT * FROM ai_chat_audit_events WHERE id = ${id}`);
-  return rows[0] ?? null;
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    ...row,
+    timestamp: Number(row.timestamp),
+  };
 }

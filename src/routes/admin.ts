@@ -33,6 +33,7 @@ import {
   getModelStatusesByNames,
 } from "../db/repository.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow } from "../db/types.js";
+import { getDialect, type Dialect } from "../db/dialect.js";
 import {
   type AppConfig,
   coerceInputModalities,
@@ -148,7 +149,7 @@ interface GatewayConfigInfo {
 }
 
 interface AdminDatabaseInfo {
-  type: "sqlite";
+  type: Dialect;
   gateway_config: GatewayConfigInfo;
   model_count: number;
   chain_count: number;
@@ -1156,7 +1157,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     const info: AdminDatabaseInfo = {
-      type: "sqlite",
+      type: getDialect(),
       gateway_config: buildGatewayConfigInfo(gatewayConfig),
       model_count: models.length,
       chain_count: chains.length,
@@ -1311,7 +1312,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
     const updated = (await getGatewayConfig()) as GatewayConfigRead;
     const info: AdminDatabaseInfo = {
-      type: "sqlite",
+      type: getDialect(),
       gateway_config: buildGatewayConfigInfo(updated),
       model_count: ((await getAllModels()) as ModelRead[]).length,
       chain_count: ((await getAllChains()) as ChainRead[]).length,

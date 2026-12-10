@@ -14,7 +14,7 @@
  * SQLite schema.
  */
 
-import { pgTable, text, integer, boolean, jsonb, serial, real, primaryKey, check } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, bigint, boolean, jsonb, serial, real, primaryKey, check } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 // ---------------------------------------------------------------------------
@@ -111,6 +111,7 @@ export const gatewayConfig = pgTable(
     copilotProxyHeartbeatTimeoutMs: integer("copilot_proxy_heartbeat_timeout_ms").notNull().default(10000),
     copilotProxyMaxInflightPerConnection: integer("copilot_proxy_max_inflight_per_connection").notNull().default(4),
     copilotProxyAllowedPrefixes: jsonb("copilot_proxy_allowed_prefixes").notNull().default(["copilot-"]),
+    copilotProxyMaxPayloadBytes: integer("copilot_proxy_max_payload_bytes").notNull().default(1048576),
     workspaceEnabled: boolean("workspace_enabled").notNull().default(false),
     rateLimitRpm: integer("rate_limit_rpm").notNull().default(0),
     copilotImportEnabled: boolean("copilot_import_enabled").notNull().default(false),
@@ -130,12 +131,12 @@ export const gatewayConfig = pgTable(
 export const aiChatSessions = pgTable("ai_chat_sessions", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull(),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
+  createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
   model: text("model"),
   title: text("title"),
   archived: boolean("archived").notNull().default(false),
-  archivedAt: integer("archived_at"),
+  archivedAt: bigint("archived_at", { mode: "number" }),
 });
 
 // ---------------------------------------------------------------------------
@@ -155,7 +156,7 @@ export const aiChatMessages = pgTable("ai_chat_messages", {
   outputTokens: integer("output_tokens"),
   totalTokens: integer("total_tokens"),
   clientMessageId: text("client_message_id"),
-  createdAt: integer("created_at").notNull(),
+  createdAt: bigint("created_at", { mode: "number" }).notNull(),
 });
 
 // ---------------------------------------------------------------------------
@@ -169,7 +170,7 @@ export const aiChatAuditEvents = pgTable("ai_chat_audit_events", {
   requestId: text("request_id").notNull(),
   sessionId: text("session_id").notNull(),
   outcome: text("outcome").notNull(),
-  timestamp: integer("timestamp").notNull(),
+  timestamp: bigint("timestamp", { mode: "number" }).notNull(),
   retryCount: integer("retry_count").notNull(),
   errorClass: text("error_class"),
   promptRedacted: boolean("prompt_redacted").notNull(),

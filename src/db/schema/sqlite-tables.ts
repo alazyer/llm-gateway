@@ -113,6 +113,7 @@ export const gatewayConfig = sqliteTable("gateway_config", {
   copilotProxyHeartbeatTimeoutMs: integer("copilot_proxy_heartbeat_timeout_ms").notNull().default(10000),
   copilotProxyMaxInflightPerConnection: integer("copilot_proxy_max_inflight_per_connection").notNull().default(4),
   copilotProxyAllowedPrefixes: text("copilot_proxy_allowed_prefixes", { mode: "json" }).notNull().default(["copilot-"]),
+  copilotProxyMaxPayloadBytes: integer("copilot_proxy_max_payload_bytes").notNull().default(1048576),
   workspaceEnabled: integer("workspace_enabled", { mode: "boolean" }).notNull().default(false),
   rateLimitRpm: integer("rate_limit_rpm").notNull().default(0),
   copilotImportEnabled: integer("copilot_import_enabled", { mode: "boolean" }).notNull().default(false),

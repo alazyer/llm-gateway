@@ -7,6 +7,7 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { openDatabase, closeDatabase } from "../src/db/index.js";
+import { getDialect } from "../src/db/dialect.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow } from "../src/db/types.js";
@@ -821,7 +822,7 @@ describe("GET /admin/database", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json();
 
-      expect(body.type).toBe("sqlite");
+      expect(body.type).toBe(getDialect());
       expect(body.model_count).toBe(3);
       expect(body.chain_count).toBe(1);
       expect(body.gateway_config).toBeDefined();

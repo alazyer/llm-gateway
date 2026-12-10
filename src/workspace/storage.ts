@@ -875,11 +875,11 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
 
     return {
       workspaceId,
-      totalRequests: row.total_requests,
-      totalPromptTokens: row.total_prompt_tokens,
-      totalCompletionTokens: row.total_completion_tokens,
-      totalTokens: row.total_tokens,
-      estimatedCostUsd: row.estimated_cost_usd,
+      totalRequests: Number(row.total_requests),
+      totalPromptTokens: Number(row.total_prompt_tokens),
+      totalCompletionTokens: Number(row.total_completion_tokens),
+      totalTokens: Number(row.total_tokens),
+      estimatedCostUsd: Number(row.estimated_cost_usd),
       periodStart,
       periodEnd,
     };
@@ -901,20 +901,20 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       ORDER BY requests DESC
     `) as Array<{
       model: string;
-      requests: number;
-      prompt_tokens: number;
-      completion_tokens: number;
-      total_tokens: number;
-      estimated_cost_usd: number;
+      requests: number | string;
+      prompt_tokens: number | string;
+      completion_tokens: number | string;
+      total_tokens: number | string;
+      estimated_cost_usd: number | string;
     }>;
 
     return rows.map((r) => ({
       model: r.model,
-      requests: r.requests,
-      promptTokens: r.prompt_tokens,
-      completionTokens: r.completion_tokens,
-      totalTokens: r.total_tokens,
-      estimatedCostUsd: r.estimated_cost_usd,
+      requests: Number(r.requests),
+      promptTokens: Number(r.prompt_tokens),
+      completionTokens: Number(r.completion_tokens),
+      totalTokens: Number(r.total_tokens),
+      estimatedCostUsd: Number(r.estimated_cost_usd),
     }));
   }
 
@@ -934,20 +934,20 @@ export class DbWorkspaceStorage implements WorkspaceStorage {
       ORDER BY date ASC
     `) as Array<{
       date: string;
-      requests: number;
-      prompt_tokens: number;
-      completion_tokens: number;
-      total_tokens: number;
-      estimated_cost_usd: number;
+      requests: number | string;
+      prompt_tokens: number | string;
+      completion_tokens: number | string;
+      total_tokens: number | string;
+      estimated_cost_usd: number | string;
     }>;
 
     return rows.map((r) => ({
       date: r.date,
-      requests: r.requests,
-      promptTokens: r.prompt_tokens,
-      completionTokens: r.completion_tokens,
-      totalTokens: r.total_tokens,
-      estimatedCostUsd: r.estimated_cost_usd,
+      requests: Number(r.requests),
+      promptTokens: Number(r.prompt_tokens),
+      completionTokens: Number(r.completion_tokens),
+      totalTokens: Number(r.total_tokens),
+      estimatedCostUsd: Number(r.estimated_cost_usd),
     }));
   }
 }
