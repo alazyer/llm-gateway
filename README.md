@@ -79,6 +79,18 @@ authentication settings.
 `x-user-id` header and is not scoped per workspace. Do not rely on workspaces
 alone to isolate untrusted chat tenants.
 
+For a statically generated web app behind a same-origin reverse proxy, set
+`GATEWAY_BASE_URL=/` when running `pnpm --filter llm-gateway-web generate`.
+Proxy `/admin/`, `/api/ai-chat/`, and `/v1/` to the gateway and disable
+response buffering for chat streams. Configure HTTPS at the proxy.
+`packages/web/nginx.conf.template` provides an HTTP configuration for the
+official Nginx image: mount the generated `.output/public` at
+`/usr/share/nginx/html`, mount the template at
+`/etc/nginx/templates/default.conf.template`, and set `GATEWAY_UPSTREAM` to
+the gateway's container-reachable origin (for example `http://gateway:3000`).
+Set `NGINX_ENVSUBST_FILTER=^GATEWAY_UPSTREAM$` to preserve Nginx variables.
+Terminate HTTPS at a trusted ingress; this template does not configure TLS.
+
 Each YAML entry supports:
 
 - `name` - public model name exposed by `/v1/models`
