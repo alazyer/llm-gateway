@@ -7,6 +7,7 @@ import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { openDatabase, closeDatabase } from "../src/db/index.js";
+import { getDialect } from "../src/db/dialect.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow } from "../src/db/types.js";
@@ -47,6 +48,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     status_reason: overrides.status_reason ?? "Seeded",
     status_changed_at: overrides.status_changed_at ?? Math.floor(Date.now() / 1000),
     capabilities_json: overrides.capabilities_json ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     updated_at: overrides.updated_at ?? Math.floor(Date.now() / 1000),
     ...overrides,
   };
@@ -93,6 +95,15 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     copilot_proxy_heartbeat_timeout_ms: overrides?.copilot_proxy_heartbeat_timeout_ms ?? 10000,
     copilot_proxy_max_inflight_per_connection: overrides?.copilot_proxy_max_inflight_per_connection ?? 4,
     copilot_proxy_allowed_prefixes: overrides?.copilot_proxy_allowed_prefixes ?? '["copilot-"]',
+    copilot_proxy_max_payload_bytes: overrides?.copilot_proxy_max_payload_bytes ?? 1048576,
+    workspace_enabled: overrides?.workspace_enabled ?? 0,
+    rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
+    copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
+    copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
+    circuit_breaker_failure_threshold: overrides?.circuit_breaker_failure_threshold ?? 5,
+    circuit_breaker_cooldown_ms: overrides?.circuit_breaker_cooldown_ms ?? 30000,
+    rate_limit_map_max_entries: overrides?.rate_limit_map_max_entries ?? 10000,
+    health_probe_quorum: overrides?.health_probe_quorum ?? "all",
   };
 }
 
@@ -133,14 +144,14 @@ outputModalities: ["text"],
 }
 
 /** Seed the temp database with sample data. */
-function seedTestData(): void {
+async function seedTestData(): Promise<void> {
   // Models
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
-  insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance" }));
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
+  await insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance" }));
 
   // Chain with mixed model statuses
-  insertChain(
+  await insertChain(
     makeChain({ name: "fallback", status: "degraded", status_reason: "1 of 2 models inactive: offline-model" }),
     [
       makeChainModel({ chain_name: "fallback", position: 0, model_name: "deepseek-v4" }),
@@ -149,19 +160,19 @@ function seedTestData(): void {
   );
 
   // Gateway config
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-admin-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  seedTestData();
+  await runMigrations(db, allMigrations);
+  await seedTestData();
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -334,11 +345,11 @@ describe("GET /admin/models", () => {
   });
 
   it("returns empty array when no models exist", async () => {
-    closeDatabase();
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-admin-empty-${Date.now()}`);
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-    runMigrations(db, allMigrations);
-    insertGatewayConfig(makeGatewayConfig());
+    await runMigrations(db, allMigrations);
+    await insertGatewayConfig(makeGatewayConfig());
 
     const app = createApp({ config: { ...baseConfig(), models: [] } });
     try {
@@ -416,7 +427,7 @@ describe("POST /admin/models/:name/activate", () => {
     const app = createApp({ config: baseConfig() });
     try {
       // Verify it's inactive before
-      const modelBefore = getModelByName("offline-model");
+      const modelBefore = await getModelByName("offline-model");
       expect(modelBefore!.status).toBe("inactive");
 
       const response = await app.inject({
@@ -432,7 +443,7 @@ describe("POST /admin/models/:name/activate", () => {
       expect(body.message).toContain("activated successfully");
 
       // Verify in database
-      const modelAfter = getModelByName("offline-model");
+      const modelAfter = await getModelByName("offline-model");
       expect(modelAfter!.status).toBe("active");
       expect(modelAfter!.status_reason).toBe("Activated via admin API");
     } finally {
@@ -455,7 +466,7 @@ describe("POST /admin/models/:name/activate", () => {
       expect(body.message).toContain("already active");
 
       // Verify status unchanged in database
-      const model = getModelByName("glm-5");
+      const model = await getModelByName("glm-5");
       expect(model!.status).toBe("active");
     } finally {
       await app.close();
@@ -482,7 +493,7 @@ describe("POST /admin/models/:name/activate", () => {
     const app = createApp({ config: baseConfig() });
     try {
       // The 'fallback' chain is degraded because offline-model is inactive
-      const chainBefore = getChainByName("fallback");
+      const chainBefore = await getChainByName("fallback");
       expect(chainBefore!.status).toBe("degraded");
 
       await app.inject({
@@ -492,7 +503,7 @@ describe("POST /admin/models/:name/activate", () => {
       });
 
       // Chain should now be active since all its models are active
-      const chainAfter = getChainByName("fallback");
+      const chainAfter = await getChainByName("fallback");
       expect(chainAfter!.status).toBe("active");
       expect(chainAfter!.status_reason).toBe("All models active");
     } finally {
@@ -509,7 +520,7 @@ describe("POST /admin/models/:name/deactivate", () => {
   it("deactivates an active model", async () => {
     const app = createApp({ config: baseConfig() });
     try {
-      const modelBefore = getModelByName("glm-5");
+      const modelBefore = await getModelByName("glm-5");
       expect(modelBefore!.status).toBe("active");
 
       const response = await app.inject({
@@ -524,7 +535,7 @@ describe("POST /admin/models/:name/deactivate", () => {
       expect(body.model.status).toBe("inactive");
       expect(body.message).toContain("deactivated successfully");
 
-      const modelAfter = getModelByName("glm-5");
+      const modelAfter = await getModelByName("glm-5");
       expect(modelAfter!.status).toBe("inactive");
       expect(modelAfter!.status_reason).toBe("Deactivated via admin API");
     } finally {
@@ -576,7 +587,7 @@ describe("POST /admin/models/:name/deactivate", () => {
       });
 
       // Now both models in 'fallback' chain are inactive
-      const chain = getChainByName("fallback");
+      const chain = await getChainByName("fallback");
       expect(chain!.status).toBe("inactive");
       expect(chain!.status_reason).toBe("All models inactive");
     } finally {
@@ -602,7 +613,7 @@ describe("POST /admin/models/:name/deactivate", () => {
       });
 
       // Chain should be degraded (1 active, 1 inactive)
-      const chain = getChainByName("fallback");
+      const chain = await getChainByName("fallback");
       expect(chain!.status).toBe("degraded");
     } finally {
       await app.close();
@@ -641,12 +652,12 @@ describe("GET /admin/chains", () => {
   });
 
   it("returns empty array when no chains exist", async () => {
-    closeDatabase();
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-admin-nochain-${Date.now()}`);
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-    runMigrations(db, allMigrations);
-    insertModel(makeModel({ name: "solo-model" }));
-    insertGatewayConfig(makeGatewayConfig());
+    await runMigrations(db, allMigrations);
+    await insertModel(makeModel({ name: "solo-model" }));
+    await insertGatewayConfig(makeGatewayConfig());
 
     const config = baseConfig();
     config.models = [{
@@ -811,7 +822,7 @@ describe("GET /admin/database", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json();
 
-      expect(body.type).toBe("sqlite");
+      expect(body.type).toBe(getDialect());
       expect(body.model_count).toBe(3);
       expect(body.chain_count).toBe(1);
       expect(body.gateway_config).toBeDefined();
@@ -826,10 +837,10 @@ describe("GET /admin/database", () => {
   });
 
   it("returns 503 when gateway config is missing", async () => {
-    closeDatabase();
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-admin-noconfig-${Date.now()}`);
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
     // Don't insert a gateway config row
 
     const app = createApp({ config: baseConfig() });

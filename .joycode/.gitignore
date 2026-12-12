@@ -1,0 +1,10 @@
+# joycode-managed: local runtime state; baseline/ and code-knowledge/ are team-shareable by choice
+runtime.json
+run-log.jsonl
+run-log.lock
+runs/
+qa/runs/
+cache/
+local/
+telemetry-*
+KILL

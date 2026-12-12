@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
-import { closeDatabase, getDatabase, openDatabase } from "../src/db/index.js";
+import { closeDatabase, getDatabase, getRawSqlClient, openDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 
@@ -83,28 +84,29 @@ interface AuditRow {
   response_redacted: number;
 }
 
-function auditEventsFor(sessionId: string, action?: string): AuditRow[] {
-  const rows = action
-    ? getDatabase().prepare(
-      `SELECT actor, action, outcome, session_id, prompt_redacted, response_redacted
-       FROM ai_chat_audit_events WHERE session_id = ? AND action = ? ORDER BY timestamp ASC`,
-    ).all(sessionId, action) as AuditRow[]
-    : getDatabase().prepare(
-      `SELECT actor, action, outcome, session_id, prompt_redacted, response_redacted
-       FROM ai_chat_audit_events WHERE session_id = ? ORDER BY timestamp ASC`,
-    ).all(sessionId) as AuditRow[];
-  return rows;
+function rawDb() {
+  return getRawSqlClient();
 }
 
-beforeEach(() => {
-  closeDatabase();
+async function auditEventsFor(sessionId: string, action?: string): Promise<AuditRow[]> {
+  const raw = rawDb();
+  const rows = action
+    ? await raw.all(sql`SELECT actor, action, outcome, session_id, prompt_redacted, response_redacted
+       FROM ai_chat_audit_events WHERE session_id = ${sessionId} AND action = ${action} ORDER BY timestamp ASC`)
+    : await raw.all(sql`SELECT actor, action, outcome, session_id, prompt_redacted, response_redacted
+       FROM ai_chat_audit_events WHERE session_id = ${sessionId} ORDER BY timestamp ASC`);
+  return rows as AuditRow[];
+}
+
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-lifecycle-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -155,7 +157,7 @@ describe("Chat session lifecycle — archive / unarchive", () => {
       expect(found?.archived).toBe(true);
       expect(found?.archivedAt).toBeGreaterThan(0);
 
-      const audit = auditEventsFor(sessionId, "archive");
+      const audit = await auditEventsFor(sessionId, "archive");
       expect(audit).toHaveLength(1);
       expect(audit[0]?.outcome).toBe("completed");
       expect(audit[0]?.prompt_redacted).toBe(1);
@@ -199,7 +201,7 @@ describe("Chat session lifecycle — archive / unarchive", () => {
       expect(found?.archived).toBe(false);
       expect(found?.archivedAt).toBeNull();
 
-      const audit = auditEventsFor(sessionId, "unarchive");
+      const audit = await auditEventsFor(sessionId, "unarchive");
       expect(audit).toHaveLength(1);
       expect(audit[0]?.outcome).toBe("completed");
     } finally {
@@ -231,7 +233,7 @@ describe("Chat session lifecycle — archive / unarchive", () => {
       expect(secondBody.archived).toBe(true);
       expect(secondBody.archivedAt).toBeGreaterThanOrEqual(firstBody.archivedAt);
 
-      const audit = auditEventsFor(sessionId, "archive");
+      const audit = await auditEventsFor(sessionId, "archive");
       expect(audit).toHaveLength(2);
     } finally {
       await app.close();
@@ -263,8 +265,8 @@ describe("Chat session lifecycle — archive + rename atomicity (6.2)", () => {
       expect(body.archivedAt).toBeGreaterThan(0);
 
       // The single PATCH recorded BOTH an archive and a rename event.
-      const archiveAudit = auditEventsFor(sessionId, "archive");
-      const renameAudit = auditEventsFor(sessionId, "rename");
+      const archiveAudit = await auditEventsFor(sessionId, "archive");
+      const renameAudit = await auditEventsFor(sessionId, "rename");
       expect(archiveAudit).toHaveLength(1);
       expect(archiveAudit[0]?.outcome).toBe("completed");
       expect(renameAudit).toHaveLength(1);
@@ -310,7 +312,7 @@ describe("Chat session lifecycle — delete (6.3)", () => {
       const sessionId = await createSession(app, "llm-gateway");
 
       // Seed a `send` audit event so we can assert prior audit history survives.
-      const priorAuditCount = auditEventsFor(sessionId).length;
+      const priorAuditCount = (await auditEventsFor(sessionId)).length;
       expect(priorAuditCount).toBeGreaterThan(0);
 
       const response = await app.inject({
@@ -342,10 +344,10 @@ describe("Chat session lifecycle — delete (6.3)", () => {
 
       // The delete audit event was recorded, and prior audit events survived
       // (the audit table is not FK-cascaded).
-      const deleteAudit = auditEventsFor(sessionId, "delete");
+      const deleteAudit = await auditEventsFor(sessionId, "delete");
       expect(deleteAudit).toHaveLength(1);
       expect(deleteAudit[0]?.outcome).toBe("completed");
-      expect(auditEventsFor(sessionId).length).toBe(priorAuditCount + 1);
+      expect((await auditEventsFor(sessionId)).length).toBe(priorAuditCount + 1);
     } finally {
       await app.close();
     }
@@ -408,7 +410,7 @@ describe("Chat session lifecycle — clear (6.4)", () => {
       const messagesAfterBody = messagesAfter.json() as { data: unknown[] };
       expect(messagesAfterBody.data).toHaveLength(0);
 
-      const audit = auditEventsFor(sessionId, "clear");
+      const audit = await auditEventsFor(sessionId, "clear");
       expect(audit).toHaveLength(1);
       expect(audit[0]?.outcome).toBe("completed");
       expect(audit[0]?.prompt_redacted).toBe(1);
@@ -442,7 +444,7 @@ describe("Chat session lifecycle — clear (6.4)", () => {
       const secondBody = second.json() as { updatedAt: number };
       expect(secondBody.updatedAt).toBeGreaterThanOrEqual(firstBody.updatedAt);
 
-      const audit = auditEventsFor(sessionId, "clear");
+      const audit = await auditEventsFor(sessionId, "clear");
       expect(audit).toHaveLength(2);
       expect(audit.every((a) => a.outcome === "completed")).toBe(true);
     } finally {
@@ -495,17 +497,17 @@ describe("Chat session lifecycle — ownership / auth (6.5)", () => {
       // assertions are non-vacuous: they require a row to exist (an empty result
       // would fail), guarding against the bug where the PATCH ownership-failure
       // path recorded `action: "rename"` instead of the intended `archive`.
-      const archiveDenied = auditEventsFor(sessionId, "archive").filter((a) => a.outcome === "denied");
+      const archiveDenied = (await auditEventsFor(sessionId, "archive")).filter((a) => a.outcome === "denied");
       expect(archiveDenied).toHaveLength(1);
       expect(archiveDenied[0]?.actor).toBe("intruder-b");
-      const clearDenied = auditEventsFor(sessionId, "clear").filter((a) => a.outcome === "denied");
+      const clearDenied = (await auditEventsFor(sessionId, "clear")).filter((a) => a.outcome === "denied");
       expect(clearDenied).toHaveLength(1);
       expect(clearDenied[0]?.actor).toBe("intruder-b");
-      const deleteDenied = auditEventsFor(sessionId, "delete").filter((a) => a.outcome === "denied");
+      const deleteDenied = (await auditEventsFor(sessionId, "delete")).filter((a) => a.outcome === "denied");
       expect(deleteDenied).toHaveLength(1);
       expect(deleteDenied[0]?.actor).toBe("intruder-b");
       // The archive attempt did NOT record a spurious denied `rename`.
-      expect(auditEventsFor(sessionId, "rename")).toEqual([]);
+      expect(await auditEventsFor(sessionId, "rename")).toEqual([]);
     } finally {
       await app.close();
     }
@@ -584,10 +586,8 @@ describe("Chat session lifecycle — ownership / auth (6.5)", () => {
       // with an anonymous actor — not silently dropped. Queried directly by
       // actor (the rows use session_id 'unknown', so they are not reachable via
       // auditEventsFor(sessionId)). Non-vacuous: each action's row must exist.
-      const anonymousRows = getDatabase().prepare(
-        `SELECT action, outcome, actor, session_id
-         FROM ai_chat_audit_events WHERE actor = 'anonymous' ORDER BY timestamp ASC`,
-      ).all() as Array<{ action: string; outcome: string; actor: string; session_id: string }>;
+      const anonymousRows = await rawDb().all(sql`SELECT action, outcome, actor, session_id
+         FROM ai_chat_audit_events WHERE actor = 'anonymous' ORDER BY timestamp ASC`) as Array<{ action: string; outcome: string; actor: string; session_id: string }>;
       const deny = (action: string) =>
         expect(anonymousRows.find((r) => r.action === action && r.outcome === "denied" && r.session_id === "unknown")).toBeDefined();
       deny("archive");

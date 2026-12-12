@@ -499,11 +499,13 @@ describe("buildChatCompletionRequestFromAnthropic", () => {
         messages: [
           {
             role: "user",
-            content: [{ type: "image", source: { type: "url", url: "..." } } as never],
+            content: [
+              { type: "image", source: { type: "garbage" } } as never,
+            ],
           },
         ],
       }),
-    ).toThrowError(/source.type must be "base64"/);
+    ).toThrowError(/source.type must be "base64" or "url"/);
 
     expect(() =>
       buildChatCompletionRequestFromAnthropic({
@@ -572,5 +574,34 @@ describe("estimateAnthropicInputTokens", () => {
         ],
       }),
     ).toBe(57);
+  });
+
+  it("returns a finite positive integer and is monotonic in input length", () => {
+    const base = {
+      model: "claude-sonnet-4-5",
+      messages: [{ role: "user" as const, content: "Hello" }],
+    };
+    const small = estimateAnthropicInputTokens(base);
+    const large = estimateAnthropicInputTokens({
+      ...base,
+      messages: [
+        ...base.messages,
+        {
+          role: "user" as const,
+          content:
+            "This is a much longer message body that should produce a strictly " +
+            "larger token estimate than the short baseline message above.",
+        },
+      ],
+    });
+
+    // Finite positive integer — guards the estimator all three surface hooks
+    // depend on. `Number.isFinite` rejects NaN/Infinity; `> 0` rejects a
+    // degenerate zero/negative estimate from a broken counter.
+    expect(Number.isFinite(small)).toBe(true);
+    expect(small).toBeGreaterThan(0);
+    expect(Number.isInteger(small)).toBe(true);
+    // Monotonic: a strictly longer input must not produce a smaller estimate.
+    expect(large).toBeGreaterThan(small);
   });
 });

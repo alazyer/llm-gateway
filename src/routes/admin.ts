@@ -1,7 +1,7 @@
 /**
  * Admin API routes for gateway lifecycle management.
  *
- * All endpoints require gateway_auth_token authentication.
+ * All endpoints require authentication by the app's admin guard.
  * These routes provide read/write status views and model/chain CRUD
  * operations that also trigger chain status recalculation.
  */
@@ -20,6 +20,7 @@ import {
   getAllChains,
   getChainByName,
   getChainModels,
+  getChainModelsForChains,
   getGatewayConfig,
   updateGatewayConfig,
   insertModel,
@@ -29,8 +30,10 @@ import {
   replaceChainModels,
   recalculateChainStatus,
   getChainsFiltered,
+  getModelStatusesByNames,
 } from "../db/repository.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow } from "../db/types.js";
+import { getDialect, type Dialect } from "../db/dialect.js";
 import {
   type AppConfig,
   coerceInputModalities,
@@ -38,8 +41,26 @@ import {
   parseInputModalities,
   parseOutputModalities,
 } from "../config.js";
-import { refreshRuntimeModels } from "../runtime-config.js";
-import { getDatabase } from "../db/index.js";
+import { refreshRuntimeModels, refreshGatewaySettings, parseModelFilter, toStringArray } from "../runtime-config.js";
+import { runInTransaction } from "../db/transactions.js";
+import { formatZodError } from "./zod-error.js";
+
+// ---------------------------------------------------------------------------
+// Read-view row shapes
+// ---------------------------------------------------------------------------
+//
+// Repository queries `SELECT *` and return the hand-written row interfaces from
+// `src/db/types.ts` (snake_case column names, number-encoded booleans, JSON
+// stored as TEXT strings). Those same interfaces are also the *write* shape
+// passed to insert/update functions. These aliases name the read view so the
+// mappers' intent is clear, but they are structurally identical to the write
+// shapes — the mappers convert number→boolean and parse JSON strings on the
+// way out to the web-facing response.
+
+type ModelRead = ModelRow;
+type ChainRead = ModelChainRow;
+type ChainModelRead = ChainModelRow;
+type GatewayConfigRead = GatewayConfigRow;
 
 // ---------------------------------------------------------------------------
 // Response shape types
@@ -65,6 +86,7 @@ interface AdminModelDetail extends AdminModelSummary {
   unknown_field_mode: string;
   unknown_field_window_requests: number;
   max_input_tokens: number | null;
+  upstream_surface: string;
   source: string | null;
   source_prefix: string | null;
   connection_id: string | null;
@@ -103,20 +125,40 @@ interface AdminGatewayStatus {
   uptime_seconds: number;
 }
 
+interface GatewayConfigInfo {
+  id: number;
+  default_model: string | null;
+  request_timeout_ms: number;
+  max_retries: number;
+  max_body_size_kb: number;
+  gateway_auth_token_env: string | null;
+  health_probe_enabled: boolean;
+  cors_origin: string | null;
+  copilot_proxy_enabled: boolean;
+  copilot_proxy_require_token_auth: boolean;
+  copilot_proxy_token_ttl_seconds: number;
+  copilot_proxy_heartbeat_interval_ms: number;
+  copilot_proxy_heartbeat_timeout_ms: number;
+  copilot_proxy_max_inflight_per_connection: number;
+  copilot_proxy_allowed_prefixes: string[];
+  copilot_proxy_max_payload_bytes: number;
+  workspace_enabled: boolean;
+  rate_limit_rpm: number;
+  copilot_import_enabled: boolean;
+  copilot_import_model_filter: { include?: string[]; exclude?: string[] };
+}
+
 interface AdminDatabaseInfo {
-  type: "sqlite";
-  gateway_config: {
-    id: number;
-    default_model: string | null;
-    request_timeout_ms: number;
-    max_retries: number;
-    max_body_size_kb: number;
-    health_probe_enabled: boolean;
-    cors_origin: string | null;
-    copilot_proxy_enabled: boolean;
-  };
+  type: Dialect;
+  gateway_config: GatewayConfigInfo;
   model_count: number;
   chain_count: number;
+  /**
+   * Restart-required fields changed by this write. Always present: `[]` on
+   * GET (no write occurred) and on a PATCH that changed no restart-required
+   * fields. Stable across GET/PATCH so consumers can rely on the shape.
+   */
+  restart_required: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +178,7 @@ const createModelSchema = z.object({
   unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
   unknown_field_window_requests: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().nullable().optional(),
+  upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).optional(),
   source: z.string().optional(),
   source_prefix: z.string().nullable().optional(),
 });
@@ -152,6 +195,7 @@ const updateModelSchema = z.object({
   unknown_field_mode: z.enum(["warn", "enforce"]).optional(),
   unknown_field_window_requests: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().nullable().optional(),
+  upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).optional(),
   source: z.string().optional(),
   source_prefix: z.string().nullable().optional(),
   status: z.enum(["active", "inactive"]).optional(),
@@ -194,16 +238,24 @@ const patchGatewayConfigSchema = z.object({
   copilot_proxy_heartbeat_timeout_ms: z.number().int().positive().optional(),
   copilot_proxy_max_inflight_per_connection: z.number().int().positive().optional(),
   copilot_proxy_allowed_prefixes: z.array(z.string()).optional(),
+  copilot_proxy_max_payload_bytes: z.number().int().positive().optional(),
+  workspace_enabled: z.boolean().optional(),
+  rate_limit_rpm: z.number().int().nonnegative().optional(),
+  copilot_import_enabled: z.boolean().optional(),
+  copilot_import_model_filter: z
+    .object({
+      include: z.array(z.string()).optional(),
+      exclude: z.array(z.string()).optional(),
+    })
+    .optional(),
+  // Resilience / health columns (added by resilience-hardening). These are
+  // PATCHable so operators can tune them at runtime; their reload-vs-restart
+  // classification is handled by refreshGatewaySettings / restart_required.
+  circuit_breaker_failure_threshold: z.number().int().positive().optional(),
+  circuit_breaker_cooldown_ms: z.number().int().positive().optional(),
+  rate_limit_map_max_entries: z.number().int().positive().optional(),
+  health_probe_quorum: z.enum(["all", "majority"]).optional(),
 });
-
-/** Format a Zod error into a single human-readable string (parity with admin-workspaces). */
-function formatZodError(error: z.ZodError): string {
-  const issues = error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "body";
-    return `${path}: ${issue.message}`;
-  });
-  return `Invalid request: ${issues.join("; ")}`;
-}
 
 /** Validate a request body, replying 400 on failure. Returns undefined on failure. */
 function parseBody<T>(
@@ -230,7 +282,113 @@ function parseBody<T>(
 
 const START_TIME = Math.floor(Date.now() / 1000);
 
-function modelRowToSummary(row: ModelRow): AdminModelSummary {
+/**
+ * `gateway_config` DB columns that are NOT hot-reloadable: their value is bound
+ * into a Fastify hook closure, a constructor option, or a plugin/store instance
+ * at `createApp` setup time and is not re-read per-request. A write that changes
+ * one of these persists (it takes effect on the next restart) but does not alter
+ * the live runtime — the handler surfaces such changes via `log.warn` and the
+ * `restart_required` response array. Matches the `gateway-config-reload` spec's
+ * restart-required classification (Decision 3).
+ */
+const RESTART_REQUIRED_FIELDS: ReadonlySet<string> = new Set([
+  "max_body_size_kb",
+  "cors_origin",
+  "gateway_auth_token_env",
+  "rate_limit_rpm",
+  "rate_limit_map_max_entries",
+  "copilot_proxy_enabled",
+  "copilot_proxy_require_token_auth",
+  "copilot_proxy_token_ttl_seconds",
+  "copilot_proxy_heartbeat_interval_ms",
+  "copilot_proxy_heartbeat_timeout_ms",
+  "copilot_proxy_max_inflight_per_connection",
+  "copilot_proxy_allowed_prefixes",
+  "copilot_proxy_max_payload_bytes",
+  "workspace_enabled",
+  "copilot_import_enabled",
+  "copilot_import_model_filter",
+]);
+
+/**
+ * Circuit-breaker threshold/cooldown columns. These ARE reloadable (new breaker
+ * entries use the refreshed value), so they never appear in `restart_required`;
+ * the handler emits a separate `log.info` describing the new-entries-only
+ * contract when either changes (Decision 7).
+ */
+const CIRCUIT_BREAKER_RELOADABLE_FIELDS: ReadonlySet<string> = new Set([
+  "circuit_breaker_failure_threshold",
+  "circuit_breaker_cooldown_ms",
+]);
+
+/**
+ * Compare a freshly-written `partial` value (DB-stored form) against the live
+ * in-memory config value (also normalized to DB-stored form by
+ * {@link liveRestartRequiredValue}). Primitives use strict equality; objects
+ * and arrays fall back to JSON serialization so a normalised `cors_origin` /
+ * `copilot_proxy_allowed_prefixes` string compares correctly against its
+ * serialised counterpart.
+ */
+function valuesDiffer(written: unknown, live: unknown): boolean {
+  if (typeof written === "object" && written !== null) {
+    return JSON.stringify(written) !== JSON.stringify(live);
+  }
+  return written !== live;
+}
+
+/**
+ * The live in-memory config value for a restart-required field, normalized to a
+ * form comparable with the DB-stored `partial` value. Returns `undefined` when
+ * the field has no directly-comparable live config representation (the caller
+ * treats that as "changed" — a restart-required field with no live mirror is, by
+ * definition, not live).
+ *
+ * The diff is against the in-memory `config.<field>` (what the running gateway
+ * is actually using), not the pre-UPDATE DB row — for restart-required fields
+ * the in-memory value equals the bootstrap value until a restart (Q3).
+ */
+function liveRestartRequiredValue(field: string, config: AppConfig): unknown {
+  switch (field) {
+    case "max_body_size_kb":
+      return config.maxBodySizeKb;
+    case "cors_origin":
+      // config stores a string | string[] | undefined; the DB stores a
+      // serialised JSON string / raw string. Compare the serialised forms.
+      return serialiseCorsOrigin(config.corsOrigin);
+    case "gateway_auth_token_env":
+      return config.gatewayAuthTokenEnv ?? null;
+    case "rate_limit_rpm":
+      return config.rateLimitRpm;
+    case "rate_limit_map_max_entries":
+      return config.rateLimitMapMaxEntries;
+    case "copilot_proxy_enabled":
+      return boolToInt(config.copilotProxy?.enabled ?? false);
+    case "copilot_proxy_require_token_auth":
+      return boolToInt(config.copilotProxy?.requireTokenAuth ?? false);
+    case "copilot_proxy_token_ttl_seconds":
+      return config.copilotProxy?.tokenTtlSeconds;
+    case "copilot_proxy_heartbeat_interval_ms":
+      return config.copilotProxy?.heartbeatIntervalMs;
+    case "copilot_proxy_heartbeat_timeout_ms":
+      return config.copilotProxy?.heartbeatTimeoutMs;
+    case "copilot_proxy_max_inflight_per_connection":
+      return config.copilotProxy?.maxInflightPerConnection;
+    case "copilot_proxy_allowed_prefixes":
+      return serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? []);
+    case "copilot_proxy_max_payload_bytes":
+      return config.copilotProxy?.maxPayloadBytes;
+    case "workspace_enabled":
+      return boolToInt(config.workspace.enabled);
+    case "copilot_import_enabled":
+      return boolToInt(config.copilotImport?.enabled ?? false);
+    case "copilot_import_model_filter":
+      return serialiseModelFilter(config.copilotImport?.modelFilter ?? {});
+    default:
+      return undefined;
+  }
+}
+
+function modelRowToSummary(row: ModelRead): AdminModelSummary {
   return {
     name: row.name,
     upstream_model: row.upstream_model,
@@ -246,7 +404,7 @@ function modelRowToSummary(row: ModelRow): AdminModelSummary {
   };
 }
 
-function modelRowToDetail(row: ModelRow): AdminModelDetail {
+function modelRowToDetail(row: ModelRead): AdminModelDetail {
   return {
     ...modelRowToSummary(row),
     api_key_env: row.api_key_env,
@@ -254,6 +412,7 @@ function modelRowToDetail(row: ModelRow): AdminModelDetail {
     unknown_field_mode: row.unknown_field_mode,
     unknown_field_window_requests: row.unknown_field_window_requests,
     max_input_tokens: row.max_input_tokens,
+    upstream_surface: row.upstream_surface,
     source: row.source,
     source_prefix: row.source_prefix,
     connection_id: row.connection_id,
@@ -262,7 +421,7 @@ function modelRowToDetail(row: ModelRow): AdminModelDetail {
   };
 }
 
-function chainRowToSummary(row: ModelChainRow, activeModels: number, totalModels: number): AdminChainSummary {
+function chainRowToSummary(row: ChainRead, activeModels: number, totalModels: number): AdminChainSummary {
   return {
     name: row.name,
     status: row.status,
@@ -277,8 +436,8 @@ function chainRowToSummary(row: ModelChainRow, activeModels: number, totalModels
 }
 
 function chainRowToDetail(
-  row: ModelChainRow,
-  chainModels: ChainModelRow[],
+  row: ChainRead,
+  chainModels: ChainModelRead[],
   modelStatusByName: Map<string, string>,
 ): AdminChainDetail {
   let activeCount = 0;
@@ -305,10 +464,10 @@ function chainRowToDetail(
  * After a model status change, recalculate the status of all chains that
  * reference the affected model (REQ-CHAIN-007).
  */
-function recalculateAffectedChains(modelName: string): void {
-  const affectedChains = getChainsReferencingModel(modelName);
+async function recalculateAffectedChains(modelName: string): Promise<void> {
+  const affectedChains = await getChainsReferencingModel(modelName);
   for (const chainName of affectedChains) {
-    recalculateChainStatus(chainName);
+    await recalculateChainStatus(chainName);
   }
 }
 
@@ -346,6 +505,40 @@ function serialisePrefixes(prefixes: string[]): string {
   return JSON.stringify(prefixes);
 }
 
+/** Serialise the copilot-import model filter object as a JSON string. */
+function serialiseModelFilter(filter: {
+  include?: string[] | undefined;
+  exclude?: string[] | undefined;
+}): string {
+  return JSON.stringify(filter);
+}
+
+/** Build the web-facing gateway_config info from a DB row (shared by GET + PATCH). */
+function buildGatewayConfigInfo(row: GatewayConfigRead): GatewayConfigInfo {
+  return {
+    id: row.id,
+    default_model: row.default_model,
+    request_timeout_ms: row.request_timeout_ms,
+    max_retries: row.max_retries,
+    max_body_size_kb: row.max_body_size_kb,
+    gateway_auth_token_env: row.gateway_auth_token_env,
+    health_probe_enabled: row.health_probe_enabled === 1,
+    cors_origin: row.cors_origin,
+    copilot_proxy_enabled: row.copilot_proxy_enabled === 1,
+    copilot_proxy_require_token_auth: row.copilot_proxy_require_token_auth === 1,
+    copilot_proxy_token_ttl_seconds: row.copilot_proxy_token_ttl_seconds,
+    copilot_proxy_heartbeat_interval_ms: row.copilot_proxy_heartbeat_interval_ms,
+    copilot_proxy_heartbeat_timeout_ms: row.copilot_proxy_heartbeat_timeout_ms,
+    copilot_proxy_max_inflight_per_connection: row.copilot_proxy_max_inflight_per_connection,
+    copilot_proxy_allowed_prefixes: toStringArray(row.copilot_proxy_allowed_prefixes),
+    copilot_proxy_max_payload_bytes: row.copilot_proxy_max_payload_bytes,
+    workspace_enabled: row.workspace_enabled === 1,
+    rate_limit_rpm: row.rate_limit_rpm,
+    copilot_import_enabled: row.copilot_import_enabled === 1,
+    copilot_import_model_filter: parseModelFilter(row.copilot_import_model_filter),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Route plugin
 // ---------------------------------------------------------------------------
@@ -363,13 +556,21 @@ interface AdminRoutesOptions {
 
 export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, options) => {
   /**
-   * Rebuild the shared config's models/chains from the current DB state. Called
-   * after every successful model or chain write. Synchronous (no await between
-   * the write and the refresh within a handler), so the in-place array
-   * replacement is atomic from JS's single-threaded perspective.
+   * Rebuild the shared config's models/chains and re-read the reloadable
+   * gateway fields from the current DB state. Called after every successful
+   * model, chain, or gateway-config write. Synchronous (no await between the
+   * write and the refresh within a handler), so the in-place array replacement
+   * is atomic from JS's single-threaded perspective.
+   *
+   * `refreshRuntimeModels` runs BEFORE `refreshGatewaySettings` so the
+   * model-derived `config.upstreamBaseUrl` is current before the scalar
+   * `default_model` is written (Q2). Both reads are idempotent — a model write
+   * re-reading `gateway_config` and a config write rebuilding the model/chain
+   * arrays are no-ops in effect (Decision 6).
    */
-  const refresh = (): void => {
-    refreshRuntimeModels(options.config, process.env);
+  const refresh = async (): Promise<void> => {
+    await refreshRuntimeModels(options.config, process.env);
+    await refreshGatewaySettings(options.config, process.env);
   };
 
   // =======================================================================
@@ -380,7 +581,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.get("/admin/models", async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
     const filters = parseListFilters(query);
-    const models = getModelsFiltered(filters);
+    const models = (await getModelsFiltered(filters)) as ModelRead[];
     const summaries = models.map(modelRowToSummary);
     return reply.send({ models: summaries });
   });
@@ -388,7 +589,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // GET /admin/models/:name — single model detail
   app.get("/admin/models/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -409,11 +610,23 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getModelByName(body.name);
+    const existing = await getModelByName(body.name);
     if (existing) {
       return reply.code(409).send({
         error: {
           message: `Model '${body.name}' already exists.`,
+          type: "conflict_error",
+        },
+      });
+    }
+
+    const collidingChain =
+      (await getChainByName(body.name)) ??
+      (body.name.startsWith("chain-") ? await getChainByName(body.name.slice("chain-".length)) : null);
+    if (collidingChain) {
+      return reply.code(409).send({
+        error: {
+          message: `Model '${body.name}' conflicts with existing chain '${collidingChain.name}'.`,
           type: "conflict_error",
         },
       });
@@ -434,6 +647,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       unknown_field_mode: body.unknown_field_mode ?? "warn",
       unknown_field_window_requests: body.unknown_field_window_requests ?? 100,
       max_input_tokens: body.max_input_tokens ?? null,
+      upstream_surface: body.upstream_surface ?? "chat-completions",
       source: body.source ?? "static",
       source_prefix: body.source_prefix ?? null,
       connection_id: null,
@@ -444,9 +658,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       updated_at: now,
     };
 
-    insertModel(row);
-    refresh();
-    const created = getModelByName(body.name)!;
+    await insertModel(row);
+    await refresh();
+    const created = (await getModelByName(body.name)) as ModelRead;
     return reply.code(201).send({ model: modelRowToDetail(created) });
   });
 
@@ -458,7 +672,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getModelByName(name);
+    const existing = (await getModelByName(name)) as ModelRead | null;
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -481,6 +695,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     if (body.unknown_field_mode !== undefined) partial.unknown_field_mode = body.unknown_field_mode;
     if (body.unknown_field_window_requests !== undefined) partial.unknown_field_window_requests = body.unknown_field_window_requests;
     if (body.max_input_tokens !== undefined) partial.max_input_tokens = body.max_input_tokens;
+    if (body.upstream_surface !== undefined) partial.upstream_surface = body.upstream_surface;
     if (body.source !== undefined) partial.source = body.source;
     if (body.source_prefix !== undefined) partial.source_prefix = body.source_prefix ?? null;
 
@@ -495,13 +710,22 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       partial.status_reason = body.status_reason;
     }
 
-    updateModel(name, partial);
+    if (Object.keys(partial).length === 0) {
+      return reply.code(400).send({
+        error: {
+          message: "No fields provided to update.",
+          type: "invalid_request_error",
+        },
+      });
+    }
+
+    await updateModel(name, partial);
 
     if (statusChanged) {
-      recalculateAffectedChains(name);
+      await recalculateAffectedChains(name);
     }
-    refresh();
-    const updated = getModelByName(name)!;
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({ model: modelRowToDetail(updated) });
   });
 
@@ -509,7 +733,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.delete("/admin/models/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
 
-    const existing = getModelByName(name);
+    const existing = await getModelByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -520,19 +744,19 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     // Find affected chains before deleting (CASCADE removes chain_models refs).
-    const affectedChains = getChainsReferencingModel(name);
+    const affectedChains = await getChainsReferencingModel(name);
 
-    deleteModel(name);
+    await deleteModel(name);
 
     // Recalculate affected chain statuses (some may now be inactive/empty).
     for (const chainName of affectedChains) {
-      const chain = getChainByName(chainName);
+      const chain = await getChainByName(chainName);
       if (chain) {
-        recalculateChainStatus(chainName);
+        await recalculateChainStatus(chainName);
       }
       // If the chain no longer exists (shouldn't happen, but defensive), skip.
     }
-    refresh();
+    await refresh();
     return reply.code(200).send({
       message: `Model '${name}' deleted successfully.`,
       affected_chains: affectedChains,
@@ -542,7 +766,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // POST /admin/models/:name/activate — activate model
   app.post("/admin/models/:name/activate", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -560,10 +784,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    updateModelStatus(name, "active", "Activated via admin API");
-    recalculateAffectedChains(name);
-    refresh();
-    const updated = getModelByName(name)!;
+    await updateModelStatus(name, "active", "Activated via admin API");
+    await recalculateAffectedChains(name);
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({
       model: modelRowToSummary(updated),
       message: `Model '${name}' activated successfully.`,
@@ -573,7 +797,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   // POST /admin/models/:name/deactivate — deactivate model
   app.post("/admin/models/:name/deactivate", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const model = getModelByName(name);
+    const model = (await getModelByName(name)) as ModelRead | null;
 
     if (!model) {
       return reply.code(404).send({
@@ -591,10 +815,10 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    updateModelStatus(name, "inactive", "Deactivated via admin API");
-    recalculateAffectedChains(name);
-    refresh();
-    const updated = getModelByName(name)!;
+    await updateModelStatus(name, "inactive", "Deactivated via admin API");
+    await recalculateAffectedChains(name);
+    await refresh();
+    const updated = (await getModelByName(name)) as ModelRead;
     return reply.send({
       model: modelRowToSummary(updated),
       message: `Model '${name}' deactivated successfully.`,
@@ -609,22 +833,48 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.get("/admin/chains", async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
     const filters = parseListFilters(query);
-    const chains = getChainsFiltered(filters);
-    const summaries = chains.map((chain) => {
-      const chainModels = getChainModels(chain.name);
-      const activeCount = chainModels.filter((cm) => {
-        const model = getModelByName(cm.model_name);
-        return model?.status === "active";
-      }).length;
+    const chains = (await getChainsFiltered(filters)) as ChainRead[];
+
+    // Batch-fetch all chain-model associations in a single query instead of
+    // one query per chain (N+1). Group the flat result by `chain_name` in
+    // memory; the SQL already orders rows by `chain_name, position`, so each
+    // group preserves the per-chain `position` ordering.
+    const chainNames = chains.map((c) => c.name);
+    const allChainModels = await getChainModelsForChains(chainNames);
+    const chainModelsByName = new Map<string, ChainModelRead[]>();
+    for (const cm of allChainModels as ChainModelRead[]) {
+      const group = chainModelsByName.get(cm.chain_name);
+      if (group) {
+        group.push(cm);
+      } else {
+        chainModelsByName.set(cm.chain_name, [cm]);
+      }
+    }
+    const chainsWithModels = chains.map((chain) => ({
+      chain,
+      chainModels: chainModelsByName.get(chain.name) ?? [],
+    }));
+
+    const allModelNames = chainsWithModels.flatMap(({ chainModels }) =>
+      chainModels.map((cm) => cm.model_name),
+    );
+
+    const statusMap = await getModelStatusesByNames(allModelNames);
+
+    const summaries = chainsWithModels.map(({ chain, chainModels }) => {
+      const activeCount = chainModels.filter(
+        (cm) => statusMap.get(cm.model_name) === "active",
+      ).length;
       return chainRowToSummary(chain, activeCount, chainModels.length);
     });
+
     return reply.send({ chains: summaries });
   });
 
   // GET /admin/chains/:name — single chain detail
   app.get("/admin/chains/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
-    const chain = getChainByName(name);
+    const chain = (await getChainByName(name)) as ChainRead | null;
 
     if (!chain) {
       return reply.code(404).send({
@@ -635,14 +885,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    const chainModels = getChainModels(name);
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of chainModels) {
-      const model = getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
-    }
+    const chainModels = (await getChainModels(name)) as ChainModelRead[];
+    const modelNames = chainModels.map((cm) => cm.model_name);
+    const modelStatusByName = await getModelStatusesByNames(modelNames);
 
     return reply.send({ chain: chainRowToDetail(chain, chainModels, modelStatusByName) });
   });
@@ -654,10 +899,22 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    // Validate that all referenced models exist
+    // Validate that no chain nesting is attempted and all referenced models exist
     for (const m of body.models) {
-      const model = getModelByName(m.model_name);
-      if (!model) {
+      if (m.model_name.startsWith("chain-")) {
+        return reply.code(400).send({
+          error: {
+            message: `Chain nesting is not supported: model reference '${m.model_name}' in chain '${body.name}'.`,
+            type: "invalid_request_error",
+          },
+        });
+      }
+    }
+
+    const requestedNames = body.models.map((m) => m.model_name);
+    const modelStatusMap = await getModelStatusesByNames(requestedNames);
+    for (const m of body.models) {
+      if (!modelStatusMap.has(m.model_name)) {
         return reply.code(400).send({
           error: {
             message: `Model '${m.model_name}' not found. Cannot add non-existent model to chain.`,
@@ -667,11 +924,23 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       }
     }
 
-    const existing = getChainByName(body.name);
+    const existing = await getChainByName(body.name);
     if (existing) {
       return reply.code(409).send({
         error: {
           message: `Chain '${body.name}' already exists.`,
+          type: "conflict_error",
+        },
+      });
+    }
+
+    const collidingModel =
+      (await getModelByName(body.name)) ??
+      (await getModelByName(`chain-${body.name}`));
+    if (collidingModel) {
+      return reply.code(409).send({
+        error: {
+          message: `Chain '${body.name}' conflicts with existing model '${collidingModel.name}'.`,
           type: "conflict_error",
         },
       });
@@ -697,28 +966,16 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       max_retries: m.max_retries ?? null,
     }));
 
-    const db = getDatabase();
-    db.exec("BEGIN TRANSACTION");
-    try {
-      insertChain(chainRow, chainModelRows);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
+    await runInTransaction(async () => {
+      await insertChain(chainRow, chainModelRows);
+    });
 
     // Recalculate the chain status based on model statuses
-    recalculateChainStatus(body.name);
-    refresh();
-    const created = getChainByName(body.name)!;
-    const createdModels = getChainModels(body.name);
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of createdModels) {
-      const model = getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
-    }
+    await recalculateChainStatus(body.name);
+    await refresh();
+    const created = (await getChainByName(body.name)) as ChainRead;
+    const createdModels = (await getChainModels(body.name)) as ChainModelRead[];
+    const modelStatusByName = modelStatusMap;
 
     return reply.code(201).send({ chain: chainRowToDetail(created, createdModels, modelStatusByName) });
   });
@@ -731,7 +988,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getChainByName(name);
+    const existing = await getChainByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -741,11 +998,37 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
+    if (
+      body.timeout_ms === undefined &&
+      body.max_retries === undefined &&
+      body.chain_timeout_ms === undefined &&
+      body.models === undefined
+    ) {
+      return reply.code(400).send({
+        error: {
+          message: "No fields provided to update.",
+          type: "invalid_request_error",
+        },
+      });
+    }
+
     // Validate model references if models are being updated
+    let modelStatusMap: Map<string, string> | null = null;
     if (body.models) {
       for (const m of body.models) {
-        const model = getModelByName(m.model_name);
-        if (!model) {
+        if (m.model_name.startsWith("chain-")) {
+          return reply.code(400).send({
+            error: {
+              message: `Chain nesting is not supported: model reference '${m.model_name}' in chain '${name}'.`,
+              type: "invalid_request_error",
+            },
+          });
+        }
+      }
+      const requestedNames = body.models.map((m) => m.model_name);
+      modelStatusMap = await getModelStatusesByNames(requestedNames);
+      for (const m of body.models) {
+        if (!modelStatusMap.has(m.model_name)) {
           return reply.code(400).send({
             error: {
               message: `Model '${m.model_name}' not found. Cannot add non-existent model to chain.`,
@@ -756,9 +1039,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       }
     }
 
-    const db = getDatabase();
-    db.exec("BEGIN TRANSACTION");
-    try {
+    await runInTransaction(async () => {
       // Update chain-level fields
       const partial: Partial<Omit<ModelChainRow, "name">> = {};
       if (body.timeout_ms !== undefined) partial.timeout_ms = body.timeout_ms;
@@ -766,7 +1047,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       if (body.chain_timeout_ms !== undefined) partial.chain_timeout_ms = body.chain_timeout_ms;
 
       if (Object.keys(partial).length > 0) {
-        updateChain(name, partial);
+        await updateChain(name, partial);
       }
 
       // Replace model membership if provided
@@ -778,26 +1059,22 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
           timeout_ms: m.timeout_ms ?? null,
           max_retries: m.max_retries ?? null,
         }));
-        replaceChainModels(name, chainModelRows);
+        await replaceChainModels(name, chainModelRows);
       }
-
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
+    });
 
     // Recalculate chain status after membership/config change
-    recalculateChainStatus(name);
-    refresh();
-    const updated = getChainByName(name)!;
-    const updatedModels = getChainModels(name);
-    const modelStatusByName = new Map<string, string>();
-    for (const cm of updatedModels) {
-      const model = getModelByName(cm.model_name);
-      if (model) {
-        modelStatusByName.set(cm.model_name, model.status);
-      }
+    await recalculateChainStatus(name);
+    await refresh();
+    const updated = (await getChainByName(name)) as ChainRead;
+    const updatedModels = (await getChainModels(name)) as ChainModelRead[];
+    let modelStatusByName: Map<string, string>;
+    if (modelStatusMap) {
+      modelStatusByName = modelStatusMap;
+    } else {
+      modelStatusByName = await getModelStatusesByNames(
+        updatedModels.map((cm) => cm.model_name),
+      );
     }
 
     return reply.send({ chain: chainRowToDetail(updated, updatedModels, modelStatusByName) });
@@ -807,7 +1084,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
   app.delete("/admin/chains/:name", async (request, reply) => {
     const { name } = request.params as { name: string };
 
-    const existing = getChainByName(name);
+    const existing = await getChainByName(name);
     if (!existing) {
       return reply.code(404).send({
         error: {
@@ -817,8 +1094,8 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    deleteChain(name);
-    refresh();
+    await deleteChain(name);
+    await refresh();
     return reply.code(200).send({
       message: `Chain '${name}' deleted successfully.`,
     });
@@ -830,9 +1107,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // GET /admin/status — gateway status summary
   app.get("/admin/status", async (_request, reply) => {
-    const models = getAllModels();
-    const chains = getAllChains();
-    const gatewayConfig = getGatewayConfig();
+    const models = (await getAllModels()) as ModelRead[];
+    const chains = (await getAllChains()) as ChainRead[];
+    const gatewayConfig = (await getGatewayConfig()) as GatewayConfigRead | null;
 
     const activeModels = models.filter((m) => m.status === "active").length;
     const inactiveModels = models.filter((m) => m.status === "inactive").length;
@@ -866,9 +1143,9 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
 
   // GET /admin/database — database info
   app.get("/admin/database", async (_request, reply) => {
-    const gatewayConfig = getGatewayConfig();
-    const models = getAllModels();
-    const chains = getAllChains();
+    const gatewayConfig = (await getGatewayConfig()) as GatewayConfigRead | null;
+    const models = (await getAllModels()) as ModelRead[];
+    const chains = (await getAllChains()) as ChainRead[];
 
     if (!gatewayConfig) {
       return reply.code(503).send({
@@ -880,19 +1157,13 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     }
 
     const info: AdminDatabaseInfo = {
-      type: "sqlite",
-      gateway_config: {
-        id: gatewayConfig.id,
-        default_model: gatewayConfig.default_model,
-        request_timeout_ms: gatewayConfig.request_timeout_ms,
-        max_retries: gatewayConfig.max_retries,
-        max_body_size_kb: gatewayConfig.max_body_size_kb,
-        health_probe_enabled: gatewayConfig.health_probe_enabled === 1,
-        cors_origin: gatewayConfig.cors_origin,
-        copilot_proxy_enabled: gatewayConfig.copilot_proxy_enabled === 1,
-      },
+      type: getDialect(),
+      gateway_config: buildGatewayConfigInfo(gatewayConfig),
       model_count: models.length,
       chain_count: chains.length,
+      // GET never mutates state; restart_required is always [] so the response
+      // shape matches PATCH (Q4: stable shape across GET/PATCH).
+      restart_required: [],
     };
 
     return reply.send(info);
@@ -905,7 +1176,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       return reply;
     }
 
-    const existing = getGatewayConfig();
+    const existing = await getGatewayConfig();
     if (!existing) {
       return reply.code(503).send({
         error: {
@@ -959,6 +1230,33 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
     if (body.copilot_proxy_allowed_prefixes !== undefined) {
       partial.copilot_proxy_allowed_prefixes = serialisePrefixes(body.copilot_proxy_allowed_prefixes);
     }
+    if (body.copilot_proxy_max_payload_bytes !== undefined) {
+      partial.copilot_proxy_max_payload_bytes = body.copilot_proxy_max_payload_bytes;
+    }
+    if (body.workspace_enabled !== undefined) {
+      partial.workspace_enabled = boolToInt(body.workspace_enabled);
+    }
+    if (body.rate_limit_rpm !== undefined) {
+      partial.rate_limit_rpm = body.rate_limit_rpm;
+    }
+    if (body.copilot_import_enabled !== undefined) {
+      partial.copilot_import_enabled = boolToInt(body.copilot_import_enabled);
+    }
+    if (body.copilot_import_model_filter !== undefined) {
+      partial.copilot_import_model_filter = serialiseModelFilter(body.copilot_import_model_filter);
+    }
+    if (body.circuit_breaker_failure_threshold !== undefined) {
+      partial.circuit_breaker_failure_threshold = body.circuit_breaker_failure_threshold;
+    }
+    if (body.circuit_breaker_cooldown_ms !== undefined) {
+      partial.circuit_breaker_cooldown_ms = body.circuit_breaker_cooldown_ms;
+    }
+    if (body.rate_limit_map_max_entries !== undefined) {
+      partial.rate_limit_map_max_entries = body.rate_limit_map_max_entries;
+    }
+    if (body.health_probe_quorum !== undefined) {
+      partial.health_probe_quorum = body.health_probe_quorum;
+    }
 
     if (Object.keys(partial).length === 0) {
       return reply.code(400).send({
@@ -969,23 +1267,56 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (app, o
       });
     }
 
-    updateGatewayConfig(partial);
+    // Diff restart-required fields BEFORE the write so the comparison is against
+    // the live in-memory config value as it was immediately before the PATCH
+    // (Q3). A no-op write (same value the running gateway already uses) does
+    // NOT appear in restart_required and does NOT emit a log.warn.
+    const restartRequired: string[] = [];
+    for (const field of RESTART_REQUIRED_FIELDS) {
+      if (!(field in partial)) continue;
+      const live = liveRestartRequiredValue(field, options.config);
+      const written = partial[field as keyof Omit<GatewayConfigRow, "id">];
+      if (live === undefined || valuesDiffer(written, live)) {
+        restartRequired.push(field);
+      }
+    }
 
-    const updated = getGatewayConfig()!;
+    // Circuit-breaker threshold/cooldown changes are reloadable (new entries
+    // pick up the refreshed value), so they never appear in restart_required.
+    // Surface the new-entries-only contract via a single log.info per changed
+    // field (Decision 7, Q5).
+    const circuitBreakerChanged: string[] = [];
+    for (const field of CIRCUIT_BREAKER_RELOADABLE_FIELDS) {
+      if (field in partial) {
+        circuitBreakerChanged.push(field);
+      }
+    }
+
+    await updateGatewayConfig(partial);
+
+    // Reflect the write in the live runtime config for the reloadable subset
+    // (models first, then gateway settings) before constructing the response.
+    await refresh();
+
+    for (const field of restartRequired) {
+      app.log.warn(
+        `${field} changed but is not hot-reloadable; restart required for it to take effect`,
+      );
+    }
+
+    for (const field of circuitBreakerChanged) {
+      app.log.info(
+        `${field} changed; applies to new circuit-breaker entries only; existing open breakers keep their previous threshold until they recover or the process restarts`,
+      );
+    }
+
+    const updated = (await getGatewayConfig()) as GatewayConfigRead;
     const info: AdminDatabaseInfo = {
-      type: "sqlite",
-      gateway_config: {
-        id: updated.id,
-        default_model: updated.default_model,
-        request_timeout_ms: updated.request_timeout_ms,
-        max_retries: updated.max_retries,
-        max_body_size_kb: updated.max_body_size_kb,
-        health_probe_enabled: updated.health_probe_enabled === 1,
-        cors_origin: updated.cors_origin,
-        copilot_proxy_enabled: updated.copilot_proxy_enabled === 1,
-      },
-      model_count: getAllModels().length,
-      chain_count: getAllChains().length,
+      type: getDialect(),
+      gateway_config: buildGatewayConfigInfo(updated),
+      model_count: ((await getAllModels()) as ModelRead[]).length,
+      chain_count: ((await getAllChains()) as ChainRead[]).length,
+      restart_required: restartRequired,
     };
 
     return reply.send(info);

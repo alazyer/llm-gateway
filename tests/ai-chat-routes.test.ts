@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -11,6 +12,7 @@ import type { AppConfig } from "../src/config.js";
 import { closeDatabase, getDatabase, openDatabase } from "../src/db/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import { runMigrations } from "../src/db/migrations/index.js";
+import { resetCircuitBreakers } from "../src/upstream/circuit-breaker.js";
 
 const GATEWAY_AUTH_TOKEN = "test-chat-token";
 let tempDir = "";
@@ -78,15 +80,18 @@ function createAbortError(message: string): Error {
   return error;
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
+  // The per-model circuit breaker is a module-level singleton; reset it so a
+  // failure-accumulating test does not leak an open breaker into the next test.
+  resetCircuitBreakers();
   tempDir = join(tmpdir(), `llm-gateway-ai-chat-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
+  await runMigrations(db, allMigrations);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -463,22 +468,23 @@ describe("Web AI Chat routes", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json() as { sessionId: string; requestId: string };
 
-      const row = getDatabase().prepare(
-        `SELECT actor, action, request_id, session_id, outcome, timestamp, retry_count, error_class, prompt_redacted, response_redacted
-         FROM ai_chat_audit_events
-         WHERE request_id = ? AND session_id = ?`,
-      ).get(body.requestId, body.sessionId) as {
-        actor: string;
-        action: string;
-        request_id: string;
-        session_id: string;
-        outcome: string;
-        timestamp: number;
-        retry_count: number;
-        error_class: string | null;
-        prompt_redacted: number;
-        response_redacted: number;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{
+          actor: string;
+          action: string;
+          request_id: string;
+          session_id: string;
+          outcome: string;
+          timestamp: number;
+          retry_count: number;
+          error_class: string | null;
+          prompt_redacted: number;
+          response_redacted: number;
+        }>;
       };
+      const row = await raw.get(sql`SELECT actor, action, request_id, session_id, outcome, timestamp, retry_count, error_class, prompt_redacted, response_redacted
+         FROM ai_chat_audit_events
+         WHERE request_id = ${body.requestId} AND session_id = ${body.sessionId}`);
 
       expect(row.actor).toBe("user-audit");
       expect(row.action).toBe("send");
@@ -517,20 +523,21 @@ describe("Web AI Chat routes", () => {
 
       expect(response.statusCode).toBe(503);
       const body = response.json() as { error: { requestId: string } };
-      const row = getDatabase().prepare(
-        `SELECT actor, action, request_id, outcome, retry_count, error_class, prompt_redacted, response_redacted
-         FROM ai_chat_audit_events
-         WHERE request_id = ?`,
-      ).get(body.error.requestId) as {
-        actor: string;
-        action: string;
-        request_id: string;
-        outcome: string;
-        retry_count: number;
-        error_class: string | null;
-        prompt_redacted: number;
-        response_redacted: number;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{
+          actor: string;
+          action: string;
+          request_id: string;
+          outcome: string;
+          retry_count: number;
+          error_class: string | null;
+          prompt_redacted: number;
+          response_redacted: number;
+        }>;
       };
+      const row = await raw.get(sql`SELECT actor, action, request_id, outcome, retry_count, error_class, prompt_redacted, response_redacted
+         FROM ai_chat_audit_events
+         WHERE request_id = ${body.error.requestId}`);
 
       expect(row.actor).toBe("user-audit-fail");
       expect(row.action).toBe("send");
@@ -725,9 +732,10 @@ describe("Web AI Chat routes", () => {
       expect(response.statusCode).toBe(200);
       const body = response.json() as { sessionId: string; requestId: string };
 
-      const row = getDatabase().prepare(
-        `SELECT * FROM ai_chat_audit_events WHERE request_id = ? AND session_id = ?`,
-      ).get(body.requestId, body.sessionId) as Record<string, unknown>;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<Record<string, unknown>>;
+      };
+      const row = await raw.get(sql`SELECT * FROM ai_chat_audit_events WHERE request_id = ${body.requestId} AND session_id = ${body.sessionId}`);
 
       const serialized = JSON.stringify(row);
       expect(serialized).not.toContain("top-secret-prompt-content");
@@ -770,9 +778,10 @@ describe("Web AI Chat routes", () => {
       });
       expect(response.statusCode).toBe(200);
 
-      const row = getDatabase().prepare(
-        `SELECT prompt_redacted, response_redacted FROM ai_chat_audit_events ORDER BY timestamp DESC LIMIT 1`,
-      ).get() as { prompt_redacted: number; response_redacted: number };
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ prompt_redacted: number; response_redacted: number }>;
+      };
+      const row = await raw.get(sql`SELECT prompt_redacted, response_redacted FROM ai_chat_audit_events ORDER BY timestamp DESC LIMIT 1`);
       expect(row.prompt_redacted).toBe(1);
       expect(row.response_redacted).toBe(1);
     } finally {
@@ -935,9 +944,10 @@ describe("Web AI Chat routes", () => {
         requestId: string;
       };
 
-      const row = getDatabase().prepare(
-        `SELECT outcome, retry_count, error_class FROM ai_chat_audit_events WHERE request_id = ?`,
-      ).get(startedData.requestId) as { outcome: string; retry_count: number; error_class: string };
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ outcome: string; retry_count: number; error_class: string }>;
+      };
+      const row = await raw.get(sql`SELECT outcome, retry_count, error_class FROM ai_chat_audit_events WHERE request_id = ${startedData.requestId}`);
 
       expect(row.outcome).toBe("failed");
       expect(row.error_class).toBe("UPSTREAM_UNAVAILABLE");
@@ -1112,6 +1122,118 @@ outputModalities: ["text"],
     }
   });
 
+  it("enforces workspace allowedModels and aliases on Web AI Chat with 403 FORBIDDEN and denied audit outcome", async () => {
+    const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { model: string };
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl_ws",
+          model: body.model,
+          choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop", index: 0 }],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const config = baseConfig();
+    config.workspace = { enabled: true };
+    const app = createApp({ config, fetchFn: fetchMock as typeof fetch });
+
+    try {
+      const adminHeaders = { "x-api-key": GATEWAY_AUTH_TOKEN };
+      const wsRes = await app.inject({
+        method: "POST",
+        url: "/admin/workspaces",
+        headers: adminHeaders,
+        payload: { name: "chat-ws", displayName: "Chat WS", ownerId: "user-chat-ws" },
+      });
+      expect(wsRes.statusCode).toBe(201);
+      const workspaceId = wsRes.json().id as string;
+
+      await app.inject({
+        method: "PUT",
+        url: `/admin/workspaces/${workspaceId}/models`,
+        headers: adminHeaders,
+        payload: {
+          allowedModels: ["glm-5.1-vision"],
+          aliases: { "vision-alias": "glm-5.1-vision" },
+        },
+      });
+
+      const tokenRes = await app.inject({
+        method: "POST",
+        url: `/admin/workspaces/${workspaceId}/tokens`,
+        headers: adminHeaders,
+        payload: { name: "chat-writer", scopes: ["write"] },
+      });
+      expect(tokenRes.statusCode).toBe(201);
+      const wsToken = tokenRes.json().token as string;
+      const wsHeaders = { "x-api-key": wsToken, "x-user-id": "user-chat-ws" };
+
+      // Disallowed explicit model -> 403 FORBIDDEN + outcome "denied"
+      const deniedExplicit = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+          model: "glm-5.1",
+        },
+      });
+      expect(deniedExplicit.statusCode).toBe(403);
+      const deniedBody = deniedExplicit.json() as {
+        error: { code: string; errorClass: string; retryable: boolean; message: string; requestId: string };
+      };
+      expect(deniedBody.error).toMatchObject({
+        code: "FORBIDDEN",
+        errorClass: "FORBIDDEN",
+        retryable: false,
+        message: "Model `glm-5.1` is not allowed for this workspace.",
+      });
+
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ outcome: string; error_class: string }>;
+      };
+      const auditRow = await raw.get(
+        sql`SELECT outcome, error_class FROM ai_chat_audit_events WHERE request_id = ${deniedBody.error.requestId}`,
+      );
+      expect(auditRow).toEqual({ outcome: "denied", error_class: "FORBIDDEN" });
+
+      // Omitted model when global defaultModel ("glm-5.1") is not in allowedModels -> 403 FORBIDDEN
+      const deniedOmitted = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+        },
+      });
+      expect(deniedOmitted.statusCode).toBe(403);
+      expect(deniedOmitted.json().error.code).toBe("FORBIDDEN");
+
+      // Allowed via alias -> 200 and stamps resolved model name
+      const allowedAlias = await app.inject({
+        method: "POST",
+        url: "/api/ai-chat/messages",
+        headers: wsHeaders,
+        payload: {
+          prompt: "hello",
+          stream: false,
+          clientMessageId: randomUUID(),
+          model: "vision-alias",
+        },
+      });
+      expect(allowedAlias.statusCode).toBe(200);
+      expect(allowedAlias.json().model).toBe("glm-5.1-vision");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("falls back to config.defaultModel when no client model is supplied on a new session", async () => {
     const fetchMock = vi.fn(async (url: URL, init: RequestInit) => {
       const body = JSON.parse(init.body as string) as { model: string };
@@ -1237,9 +1359,10 @@ describe("Web AI Chat session titles", () => {
       expect(list.data[0]!.title).toBe("My Custom Title");
 
       // A rename audit event was recorded.
-      const row = getDatabase().prepare(
-        `SELECT action, outcome FROM ai_chat_audit_events WHERE session_id = ? AND action = 'rename'`,
-      ).get(sessionId) as { action: string; outcome: string } | undefined;
+      const raw = getDatabase() as unknown as {
+        get(query: ReturnType<typeof sql>): Promise<{ action: string; outcome: string } | undefined>;
+      };
+      const row = await raw.get(sql`SELECT action, outcome FROM ai_chat_audit_events WHERE session_id = ${sessionId} AND action = 'rename'`);
       expect(row?.action).toBe("rename");
       expect(row?.outcome).toBe("completed");
     } finally {
@@ -1346,6 +1469,72 @@ describe("Web AI Chat session titles", () => {
       };
       expect(list.data[0]!.title).toBe("hello");
       expect(list.data[0]!.model).toBe("glm-5.1");
+    } finally {
+      await app.close();
+    }
+  });
+
+  // Regression: COM-434-style premature client-disconnect abort on the WEB AI
+  // chat path. The direct-model routes (`/v1/messages`, `/v1/chat/completions`,
+  // `/v1/responses`) were fixed via the deferred `arm()` in
+  // `createUpstreamDisconnectController` (request-pipeline.ts), but the web AI
+  // chat route (`/api/ai-chat/messages`) still registered a
+  // `request.raw.once("close", ...)` listener EAGERLY before `await`ing the
+  // upstream call. In Fastify, `request.raw`'s `'close'` fires as part of normal
+  // request lifecycle once the body is consumed — BEFORE the upstream stream is
+  // established — so the AbortController aborted before the OpenAI SDK made its
+  // upstream call, and the SDK threw `APIUserAbortError` → 502
+  // `UPSTREAM_UNAVAILABLE` on EVERY streaming web-chat request (3ms latency, the
+  // "Model unavailable" symptom from the web UI).
+  //
+  // `app.inject` does NOT reproduce the real `request.raw` close timing, so this
+  // test starts the app on a real listening socket and issues a real HTTP
+  // streaming request — the only harness that reproduces the spurious early
+  // `'close'` (see the `e2e-streaming-regression` suite's header comment).
+  it("does NOT abort the upstream streaming call on the spurious body-consumed close (web chat regression)", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        createSseStream([
+          'data: {"id":"chatcmpl_disc","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}\n\n',
+          'data: {"id":"chatcmpl_disc","object":"chat.completion.chunk","created":1718000000,"model":"glm-5.1","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+
+    const app = createApp({ config: baseConfig(), fetchFn: fetchMock as typeof fetch });
+    try {
+      await app.listen({ port: 0, host: "127.0.0.1" });
+      const address = app.server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Failed to bind web-chat regression listener.");
+      }
+      const base = `http://127.0.0.1:${address.port}`;
+
+      const response = await fetch(`${base}/api/ai-chat/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": GATEWAY_AUTH_TOKEN,
+          "x-user-id": "user-disc-regression",
+        },
+        body: JSON.stringify({
+          prompt: "hi",
+          stream: true,
+          clientMessageId: randomUUID(),
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const text = await response.text();
+
+      // The defect surfaced as 502 "APIUserAbortError" / "UPSTREAM_UNAVAILABLE".
+      // A healthy streaming web-chat call must return 200 with real deltas.
+      expect(response.status, `got ${response.status}: ${text.slice(0, 200)}`).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(text, `no delta in stream: ${text.slice(0, 200)}`).toContain("event: delta");
+      expect(text, `unexpected failure marker: ${text.slice(0, 200)}`).not.toContain("UPSTREAM_UNAVAILABLE");
+      expect(text).not.toContain("APIUserAbortError");
     } finally {
       await app.close();
     }

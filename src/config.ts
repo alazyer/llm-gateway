@@ -9,14 +9,58 @@ import type { ChainModelEntry, ModelChainConfig } from "./contracts.js";
 
 loadDotenv();
 
-const envSchema = z.object({
-  HOST: z.string().trim().min(1).default("0.0.0.0"),
-  PORT: z.coerce.number().int().positive().default(3000),
-  LOG_LEVEL: z
-    .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
-    .default("info"),
-  GATEWAY_CONFIG_PATH: z.string().trim().min(1).optional(),
-});
+const envSchema = z
+  .object({
+    HOST: z.string().trim().min(1).default("0.0.0.0"),
+    PORT: z.coerce.number().int().positive().default(3000),
+    LOG_LEVEL: z
+      .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
+      .default("info"),
+    GATEWAY_CONFIG_PATH: z.string().trim().min(1).optional(),
+    /**
+     * Persistence dialect. `sqlite` (default) uses a local file via
+     * `GATEWAY_DB_PATH`; `postgres` connects to an external database via
+     * `DATABASE_URL`. See `src/db/dialect.ts`.
+     */
+    DB_DIALECT: z.enum(["sqlite", "postgres"]).default("sqlite"),
+    /** SQLite database file path. Only consulted when `DB_DIALECT=sqlite`. */
+    GATEWAY_DB_PATH: z.string().trim().min(1).default("./data/gateway.db"),
+    /**
+     * PostgreSQL connection string. Required when `DB_DIALECT=postgres`;
+     * ignored otherwise. Enforced by the `superRefine` below.
+     */
+    DATABASE_URL: z.string().trim().min(1).optional(),
+    ADMIN_AUTH_TOKEN: z.string().trim().min(1).optional(),
+    WORKSPACE_STORAGE_BACKEND: z.enum(["memory", "db"]).optional(),
+    /**
+     * Idle-socket keep-alive timeout for the shared upstream undici Agent (ms).
+     * Restart-only — the agent lifecycle is process-scoped, so rebuilding it
+     * mid-flight would orphan pooled connections. NOT in `refreshGatewaySettings`.
+     */
+    UPSTREAM_KEEPALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(1000),
+    /**
+     * Max keep-alive connections per origin for the shared upstream undici
+     * Agent. Restart-only (see `UPSTREAM_KEEPALIVE_TIMEOUT_MS`). Set to `0` to
+     * opt out of pooling (the module then falls back to the global `fetch`).
+     */
+    UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: z.coerce.number().int().min(0).default(100),
+    /**
+     * Upstream proxy URL; when set, a `ProxyAgent` is constructed instead of a
+     * plain `Agent` so all upstream LLM traffic egresses through the proxy.
+     * Restart-only.
+     */
+    UPSTREAM_PROXY_URL: z.string().trim().url().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.DB_DIALECT === "postgres" && !value.DATABASE_URL) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "DATABASE_URL is required when DB_DIALECT=postgres. Set it to a PostgreSQL connection string (e.g. postgres://user:pass@host:5432/dbname).",
+        path: ["DATABASE_URL"],
+      });
+    }
+  });
 
 const yamlModelSchema = z
   .object({
@@ -34,6 +78,7 @@ const yamlModelSchema = z
     unknown_field_mode: z.enum(["warn", "enforce"]).default("warn"),
     unknown_field_window_requests: z.coerce.number().int().positive().default(100),
     max_input_tokens: z.coerce.number().int().positive().optional(),
+    upstream_surface: z.enum(["chat-completions", "responses", "anthropic-messages"]).default("chat-completions"),
   })
   .superRefine((value, ctx) => {
     if (value.api_key) {
@@ -77,8 +122,11 @@ const yamlGatewaySchema = z.object({
   max_body_size_kb: z.coerce.number().int().positive().default(1024),
   gateway_auth_token_env: z.string().trim().min(1).optional(),
   health_probe_enabled: z.boolean().default(false),
+  metrics_enabled: z.boolean().default(true),
+  metrics_auth_required: z.boolean().default(false),
   cors_origin: z.union([z.string(), z.array(z.string())]).optional(),
   workspace_enabled: z.boolean().default(false),
+  workspace_storage_backend: z.enum(["memory", "db"]).default("memory"),
   copilot_proxy_enabled: z.boolean().default(false),
   copilot_proxy_require_token_auth: z.boolean().default(true),
   copilot_proxy_token_ttl_seconds: z.coerce.number().int().positive().default(86400),
@@ -87,7 +135,12 @@ const yamlGatewaySchema = z.object({
   copilot_proxy_max_inflight_per_connection: z.coerce.number().int().positive().default(4),
   copilot_proxy_allowed_prefixes: z.array(z.string().trim().min(1)).default(["copilot-"]),
   copilot_proxy_max_tokens: z.coerce.number().int().positive().default(10_000),
-  rate_limit_rpm: z.coerce.number().int().nonnegative().default(0),
+  copilot_proxy_max_payload_bytes: z.coerce.number().int().positive().default(1_048_576),
+  rate_limit_rpm: z.coerce.number().int().nonnegative().default(60),
+  circuit_breaker_failure_threshold: z.coerce.number().int().positive().default(5),
+  circuit_breaker_cooldown_ms: z.coerce.number().int().positive().default(30000),
+  rate_limit_map_max_entries: z.coerce.number().int().positive().default(10000),
+  health_probe_quorum: z.enum(["all", "majority"]).default("all"),
   copilot_import_enabled: z.boolean().default(false),
   copilot_import_model_filter: z.object({
     include: z.array(z.string().trim().min(1)).optional(),
@@ -106,6 +159,49 @@ const yamlGatewaySchema = z.object({
  */
 export type InputModality = "text" | "image" | "audio" | "video";
 export type OutputModality = "text" | "image";
+
+/**
+ * The wire protocol an upstream model speaks natively. A model whose upstream
+ * surface is Chat Completions (today, every model) receives a
+ * `ChatCompletionRequest` and returns a `ChatCompletionResponse` / SSE stream;
+ * future models may speak Responses or Anthropic Messages natively.
+ *
+ * `upstream_surface` is a real, non-null property of a model (stored with a
+ * `DEFAULT 'chat-completions'`), not an "unknown" sentinel: a model always has
+ * one. Enumerated in the YAML schema so an invalid value fails at config load.
+ */
+export type UpstreamSurface = "chat-completions" | "responses" | "anthropic-messages";
+
+/**
+ * The gateway's canonical surface — the internal hub (pivot) that the
+ * Copilot-proxy and chain branches speak on the way in, and that all Responses /
+ * Anthropic exit translation translates *from*. A type alias naming the pivot,
+ * not a separately-configurable runtime surface.
+ */
+export type CanonicalSurface = "chat-completions";
+
+/**
+ * The known `upstream_surface` values, used to validate the YAML enum and the
+ * DB column. Kept in sync with {@link UpstreamSurface}.
+ */
+const UPSTREAM_SURFACE_VALUES: readonly UpstreamSurface[] = [
+  "chat-completions",
+  "responses",
+  "anthropic-messages",
+];
+
+/**
+ * Coerce a raw DB row value into a validated {@link UpstreamSurface}, falling
+ * back to the canonical pivot (`"chat-completions"`) for any unrecognized
+ * value. The column is NOT NULL with a validated default, so the fallback only
+ * guards against manually-edited rows.
+ */
+export function parseUpstreamSurface(raw: string | null | undefined): UpstreamSurface {
+  if (raw && (UPSTREAM_SURFACE_VALUES as readonly string[]).includes(raw)) {
+    return raw as UpstreamSurface;
+  }
+  return "chat-completions";
+}
 
 const INPUT_MODALITY_VALUES: readonly InputModality[] = ["text", "image", "audio", "video"];
 const OUTPUT_MODALITY_VALUES: readonly OutputModality[] = ["text", "image"];
@@ -230,6 +326,8 @@ export interface GatewayModelConfig {
    * the reverse-import discovery endpoint as `max_input_tokens` when known.
    */
   maxInputTokens: number | null;
+  /** Wire protocol the upstream model speaks natively; see {@link UpstreamSurface}. */
+  upstreamSurface: UpstreamSurface;
   status: "active" | "inactive";
   statusReason: string | null;
   statusChangedAt: number | null;
@@ -237,6 +335,8 @@ export interface GatewayModelConfig {
 
 export interface WorkspaceConfig {
   enabled: boolean;
+  /** Storage backend selection. Defaults to "memory" (current behavior); "db" opts into SQLite persistence. */
+  storageBackend?: "memory" | "db";
 }
 
 export interface AppConfig {
@@ -250,14 +350,31 @@ export interface AppConfig {
   maxBodySizeKb: number;
   gatewayAuthToken?: string;
   gatewayAuthTokenEnv?: string;
+  adminAuthToken?: string;
   healthProbeEnabled: boolean;
+  metricsEnabled?: boolean;
+  metricsAuthRequired?: boolean;
   corsOrigin?: string | string[];
   workspace: WorkspaceConfig;
   copilotProxy?: CopilotProxyConfig;
   rateLimitRpm: number;
+  /** Consecutive transient failures before the per-model circuit breaker opens. */
+  circuitBreakerFailureThreshold: number;
+  /** How long (ms) an open breaker short-circuits before a half-open probe. */
+  circuitBreakerCooldownMs: number;
+  /** Size cap on the in-memory rate-limit Map (idle/oldest keys evicted). */
+  rateLimitMapMaxEntries: number;
+  /** Quorum policy for the multi-model `/healthz` aggregation. */
+  healthProbeQuorum: "all" | "majority";
   copilotImport?: CopilotImportConfig;
   models: GatewayModelConfig[];
   modelChains: ModelChainConfig[];
+  /** Idle-socket keep-alive timeout for the shared upstream undici Agent (ms, restart-only). */
+  upstreamKeepaliveTimeoutMs: number;
+  /** Max keep-alive connections per origin for the shared upstream undici Agent (restart-only). */
+  upstreamKeepaliveMaxConnections: number;
+  /** Upstream proxy URL; when set, a ProxyAgent replaces the plain Agent (restart-only). */
+  upstreamProxyUrl?: string;
 }
 
 export interface CopilotProxyConfig {
@@ -269,6 +386,7 @@ export interface CopilotProxyConfig {
   maxInflightPerConnection: number;
   allowedPrefixes: string[];
   maxTokens: number;
+  maxPayloadBytes: number;
 }
 
 export interface CopilotImportModelFilter {
@@ -295,6 +413,7 @@ export const DEFAULT_COPILOT_PROXY_CONFIG: CopilotProxyConfig = {
   maxInflightPerConnection: 4,
   allowedPrefixes: ["copilot-"],
   maxTokens: 10_000,
+  maxPayloadBytes: 1_048_576,
 };
 
 export const DEFAULT_COPILOT_IMPORT_CONFIG: CopilotImportConfig = {
@@ -342,6 +461,7 @@ function normalizeModelEntry(
     unknownFieldMode: value.unknown_field_mode,
     unknownFieldWindowRequests: value.unknown_field_window_requests,
     maxInputTokens: value.max_input_tokens ?? null,
+    upstreamSurface: value.upstream_surface,
     status: "active",
     statusReason: "Configured from gateway config.",
     statusChangedAt: getCurrentTimestamp(),
@@ -451,7 +571,7 @@ function normalizeModelChains(
 function loadYamlConfig(
   configPath: string,
   env: NodeJS.ProcessEnv,
-): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
+): { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; circuitBreakerFailureThreshold: number; circuitBreakerCooldownMs: number; rateLimitMapMaxEntries: number; healthProbeQuorum: "all" | "majority"; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolve(configPath), "utf8");
@@ -501,15 +621,18 @@ function loadYamlConfig(
       );
   const defaultModel = parsed.default_model;
 
-  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
+  const config: { models: GatewayModelConfig[]; modelChains: ModelChainConfig[]; upstreamBaseUrl?: string; defaultModel?: string; requestTimeoutMs: number; maxRetries: number; maxBodySizeKb: number; gatewayAuthToken?: string; gatewayAuthTokenEnv?: string; healthProbeEnabled: boolean; metricsEnabled: boolean; metricsAuthRequired: boolean; corsOrigin?: string | string[]; workspace: WorkspaceConfig; copilotProxy: CopilotProxyConfig; rateLimitRpm: number; circuitBreakerFailureThreshold: number; circuitBreakerCooldownMs: number; rateLimitMapMaxEntries: number; healthProbeQuorum: "all" | "majority"; copilotImport: CopilotImportConfig; sourcePresence: ConfigSourcePresence } = {
     models,
     modelChains,
     requestTimeoutMs: parsed.request_timeout_ms,
     maxRetries: parsed.max_retries,
     maxBodySizeKb: parsed.max_body_size_kb,
     healthProbeEnabled: parsed.health_probe_enabled,
+    metricsEnabled: parsed.metrics_enabled,
+    metricsAuthRequired: parsed.metrics_auth_required,
     workspace: {
       enabled: parsed.workspace_enabled,
+      storageBackend: parsed.workspace_storage_backend,
     },
     copilotProxy: {
       enabled: parsed.copilot_proxy_enabled,
@@ -520,8 +643,13 @@ function loadYamlConfig(
       maxInflightPerConnection: parsed.copilot_proxy_max_inflight_per_connection,
       allowedPrefixes: parsed.copilot_proxy_allowed_prefixes,
       maxTokens: parsed.copilot_proxy_max_tokens,
+      maxPayloadBytes: parsed.copilot_proxy_max_payload_bytes,
     },
     rateLimitRpm: parsed.rate_limit_rpm,
+    circuitBreakerFailureThreshold: parsed.circuit_breaker_failure_threshold,
+    circuitBreakerCooldownMs: parsed.circuit_breaker_cooldown_ms,
+    rateLimitMapMaxEntries: parsed.rate_limit_map_max_entries,
+    healthProbeQuorum: parsed.health_probe_quorum,
     copilotImport: {
       enabled: parsed.copilot_import_enabled,
       modelFilter: {
@@ -565,11 +693,12 @@ export function loadConfigForRuntime(
 ): RuntimeConfigLoadResult {
   const parsed = envSchema.parse(env);
 
-  // `copilotImport` is yaml-only: it is not backed by the gateway_config DB row
-  // (unlike copilotProxy / timeouts, which applyDatabaseFallbackConfig refreshes
-  // from the DB) and has no env override. Read it straight from the YAML source
-  // so `copilot_import_enabled: true` actually reaches app.ts route registration
-  // instead of being silently stubbed to the disabled default.
+  // `copilotImport`, `workspace`, and `rateLimitRpm` are now backed by the
+  // gateway_config DB row (migration 010): `applyDatabaseFallbackConfig` reads
+  // them from the DB and overrides whatever is set here. We still read
+  // `copilotImport` from YAML as the *seed* value so a first boot with
+  // `copilot_import_enabled: true` in the YAML (before any admin write) flows
+  // through — but once the DB row exists, its value wins.
   let copilotImport: CopilotImportConfig = DEFAULT_COPILOT_IMPORT_CONFIG;
   if (parsed.GATEWAY_CONFIG_PATH) {
     copilotImport = loadYamlConfig(parsed.GATEWAY_CONFIG_PATH, env).copilotImport;
@@ -584,12 +713,22 @@ export function loadConfigForRuntime(
     maxRetries: 0,
     maxBodySizeKb: 1024,
     healthProbeEnabled: false,
-    workspace: { enabled: false },
+    metricsEnabled: true,
+    metricsAuthRequired: false,
+    workspace: { enabled: false, storageBackend: parsed.WORKSPACE_STORAGE_BACKEND ?? "memory" },
     copilotProxy: DEFAULT_COPILOT_PROXY_CONFIG,
-    rateLimitRpm: 0,
+    rateLimitRpm: 60,
+    circuitBreakerFailureThreshold: 5,
+    circuitBreakerCooldownMs: 30000,
+    rateLimitMapMaxEntries: 10000,
+    healthProbeQuorum: "all",
     copilotImport,
     models: [],
     modelChains: [],
+    upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
+    upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.ADMIN_AUTH_TOKEN ? { adminAuthToken: parsed.ADMIN_AUTH_TOKEN } : {}),
+    ...(parsed.UPSTREAM_PROXY_URL ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL } : {}),
   };
 
   return {
@@ -632,12 +771,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRetries: configSource.maxRetries,
     maxBodySizeKb: configSource.maxBodySizeKb,
     healthProbeEnabled: configSource.healthProbeEnabled,
-    workspace: configSource.workspace,
+    metricsEnabled: configSource.metricsEnabled,
+    metricsAuthRequired: configSource.metricsAuthRequired,
+    workspace: {
+      ...configSource.workspace,
+      storageBackend: parsed.WORKSPACE_STORAGE_BACKEND ?? configSource.workspace.storageBackend ?? "memory",
+    },
     copilotProxy: configSource.copilotProxy,
     rateLimitRpm: configSource.rateLimitRpm,
+    circuitBreakerFailureThreshold: configSource.circuitBreakerFailureThreshold,
+    circuitBreakerCooldownMs: configSource.circuitBreakerCooldownMs,
+    rateLimitMapMaxEntries: configSource.rateLimitMapMaxEntries,
+    healthProbeQuorum: configSource.healthProbeQuorum,
     copilotImport: configSource.copilotImport,
     models: configSource.models,
     modelChains: configSource.modelChains,
+    upstreamKeepaliveTimeoutMs: parsed.UPSTREAM_KEEPALIVE_TIMEOUT_MS,
+    upstreamKeepaliveMaxConnections: parsed.UPSTREAM_KEEPALIVE_MAX_CONNECTIONS,
+    ...(parsed.ADMIN_AUTH_TOKEN ? { adminAuthToken: parsed.ADMIN_AUTH_TOKEN } : {}),
+    ...(parsed.UPSTREAM_PROXY_URL
+      ? { upstreamProxyUrl: parsed.UPSTREAM_PROXY_URL }
+      : {}),
   };
 
   if (configSource.defaultModel) {

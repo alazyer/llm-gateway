@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -13,11 +13,12 @@ import type { Migration } from "./index.js";
 export const migration004AiChatModelTitle: Migration = {
   version: 4,
   name: "ai_chat_session_model_title",
-  up(db: DatabaseSync): void {
-    db.exec(`
+  async up(client) {
+
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN model TEXT
     `);
-    db.exec(`
+    await client.run(sql`
       ALTER TABLE ai_chat_sessions ADD COLUMN title TEXT
     `);
   },

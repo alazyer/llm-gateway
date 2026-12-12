@@ -25,7 +25,7 @@
       <section class="overflow-hidden rounded-3xl border border-white/70 bg-white/80 p-6 shadow-xl shadow-slate-950/5 backdrop-blur dark:border-white/10 dark:bg-white/5 sm:p-8">
         <div class="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
           <div class="min-w-0">
-            <h1 class="wrap-break-word text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
+            <h1 class="font-display wrap-break-word text-3xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
               {{ modelName }}
             </h1>
             <p class="mt-3 max-w-3xl text-slate-600 dark:text-slate-300">
@@ -63,7 +63,7 @@
         </div>
       </section>
 
-      <div class="grid gap-4 md:grid-cols-3">
+      <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
         <UCard v-for="card in summaryCards" :key="card.label" class="border-white/70 bg-white/80 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/5">
           <div class="flex items-start justify-between gap-4">
             <div>
@@ -82,8 +82,8 @@
         <UCard class="border-white/70 bg-white/80 shadow-sm backdrop-blur dark:border-white/10 dark:bg-white/5">
           <template #header>
             <div>
-              <h2 class="font-semibold text-slate-950 dark:text-white">Model profile</h2>
-              <p class="text-sm text-slate-500 dark:text-slate-400">Read-only runtime details from the admin API.</p>
+              <h2 class="font-display font-semibold text-slate-950 dark:text-white">Runtime &amp; provenance</h2>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Derived, immutable details the edit form can't change.</p>
             </div>
           </template>
 
@@ -131,6 +131,19 @@
 
             <UFormField label="Unknown Field Window Requests" name="unknown_field_window_requests">
               <UInput v-model.number="editForm.unknown_field_window_requests" type="number" />
+            </UFormField>
+
+            <UFormField
+              label="Context Window (Max Input Tokens)"
+              name="max_input_tokens"
+              hint="Max input context window in tokens. Empty = unset/unknown."
+              :error="fieldErrors.max_input_tokens"
+            >
+              <UInput v-model.number="editForm.max_input_tokens" type="number" />
+            </UFormField>
+
+            <UFormField label="Upstream Surface" name="upstream_surface" hint="API surface routed to">
+              <USelect v-model="editForm.upstream_surface" :items="upstreamSurfaceOptions" />
             </UFormField>
 
             <div class="grid gap-4 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/5 sm:col-span-2 sm:grid-cols-2">
@@ -197,6 +210,9 @@ const error = ref("");
 const saveError = ref("");
 const model = ref<Record<string, unknown> | null>(null);
 
+// Field-level validation errors surfaced through UFormField `:error` props.
+const fieldErrors = reactive({ max_input_tokens: "" });
+
 const editForm = reactive({
   upstream_model: "",
   base_url: "",
@@ -208,6 +224,10 @@ const editForm = reactive({
   output_modalities: ["text"] as string[],
   unknown_field_mode: "warn" as string,
   unknown_field_window_requests: 100,
+  upstream_surface: "chat-completions" as string,
+  // null = unset/unknown; renders as an empty input and sends `null` (clears
+  // the window) to the backend, which accepts nullable integers.
+  max_input_tokens: null as number | null,
 });
 
 const inputModalityOptions = [
@@ -220,6 +240,17 @@ const inputModalityOptions = [
 const outputModalityOptions = [
   { label: "Text", value: "text" },
   { label: "Image", value: "image" },
+];
+
+// Upstream API surface the gateway routes a model's requests through.
+// Single source of truth is `UPSTREAM_SURFACE_VALUES` in `src/config.ts:135`,
+// but that constant is not exported and lives in the backend package this web
+// package cannot import. For v1 the values are hardcoded here and kept in
+// sync via the drift-guard test (tests/model-surface-selector.test.ts).
+const upstreamSurfaceOptions = [
+  { label: "Chat Completions", value: "chat-completions" },
+  { label: "Responses", value: "responses" },
+  { label: "Anthropic Messages", value: "anthropic-messages" },
 ];
 
 const statusDescription = computed(() => {
@@ -249,6 +280,13 @@ const summaryCards = computed(() => {
       iconClass: "rounded-2xl bg-teal-500/10 p-3 text-teal-500",
     },
     {
+      label: "Context window",
+      value: model.value.max_input_tokens ? Number(model.value.max_input_tokens).toLocaleString() : "—",
+      caption: "Max input tokens",
+      icon: "i-lucide-text-cursor-input",
+      iconClass: "rounded-2xl bg-violet-500/10 p-3 text-violet-500",
+    },
+    {
       label: "Updated",
       value: formatTimestamp(model.value.updated_at as number | null),
       caption: "Last persisted metadata change",
@@ -276,18 +314,23 @@ const capabilitySummary = computed(() => {
 const detailFields = computed(() => {
   if (!model.value) return [];
   const m = model.value;
+  // Derived / immutable provenance only — editable identity fields live in
+  // the edit form next door, so they're not duplicated here.
   return [
-    { key: "upstream_model", label: "Upstream Model", value: m.upstream_model },
-    { key: "base_url", label: "Base URL", value: m.base_url },
-    { key: "api_key_env", label: "API Key Env", value: m.api_key_env },
-    { key: "owned_by", label: "Owned By", value: m.owned_by },
+    { key: "status", label: "Status", value: m.status ?? "—" },
     { key: "status_reason", label: "Status Reason", value: m.status_reason ?? "—" },
+    { key: "status_changed_at", label: "Status Changed", value: formatTimestamp(m.status_changed_at as number | null) },
     { key: "source", label: "Source", value: m.source ?? "—" },
+    { key: "source_prefix", label: "Source Prefix", value: m.source_prefix ?? "—" },
+    { key: "connection_id", label: "Connection ID", value: m.connection_id ?? "—" },
+    { key: "upstream_surface", label: "Upstream Surface", value: m.upstream_surface ?? "—" },
+    { key: "max_input_tokens", label: "Max Input Tokens", value: m.max_input_tokens ?? "—" },
     { key: "supports_tools", label: "Tools", value: m.supports_tools ? "Yes" : "No" },
     { key: "supports_streaming", label: "Streaming", value: m.supports_streaming ? "Yes" : "No" },
     { key: "input_modalities", label: "Input Modalities", value: Array.isArray(m.input_modalities) ? m.input_modalities.join(", ") : "—" },
     { key: "output_modalities", label: "Output Modalities", value: Array.isArray(m.output_modalities) ? m.output_modalities.join(", ") : "—" },
-    { key: "unknown_field_mode", label: "Unknown Field Mode", value: m.unknown_field_mode },
+    { key: "unknown_field_mode", label: "Unknown Field Mode", value: m.unknown_field_mode ?? "—" },
+    { key: "created", label: "Created", value: formatTimestamp(m.created as number | null) },
     { key: "updated_at", label: "Last Updated", value: formatTimestamp(m.updated_at as number | null) },
   ];
 });
@@ -317,11 +360,16 @@ function populateForm(source: Record<string, unknown>) {
     : ["text"];
   editForm.unknown_field_mode = String(source.unknown_field_mode ?? "warn");
   editForm.unknown_field_window_requests = Number(source.unknown_field_window_requests ?? 100);
+  editForm.upstream_surface = String(source.upstream_surface ?? "chat-completions");
+  // null/undefined → null (empty input = unset/unknown). Coerce to a number
+  // when present so the form never holds a string token count.
+  editForm.max_input_tokens = source.max_input_tokens == null ? null : Number(source.max_input_tokens);
 }
 
 function resetForm() {
   if (model.value) populateForm(model.value);
   saveError.value = "";
+  fieldErrors.max_input_tokens = "";
   saved.value = false;
 }
 
@@ -363,6 +411,24 @@ async function onUpdate() {
   saving.value = true;
   saved.value = false;
   saveError.value = "";
+  fieldErrors.max_input_tokens = "";
+
+  // v-model.number yields '' (empty string) on an empty UInput, not null.
+  // Coerce '' → null so the backend's nullable() accepts "clear the window".
+  // Read as unknown first: the declared type is `number | null`, but the
+  // runtime can hold '' until coerced, so a direct `=== ""` would be flagged.
+  const rawTokens = editForm.max_input_tokens as unknown;
+  const tokens = rawTokens === "" || rawTokens == null ? null : Number(rawTokens);
+  editForm.max_input_tokens = tokens;
+
+  // Mirror backend z.number().int().positive().nullable(): null is valid
+  // (clears the window); any non-null value must be a positive integer.
+  if (tokens !== null && !(Number.isInteger(tokens) && tokens > 0)) {
+    fieldErrors.max_input_tokens = "Enter a positive whole number of tokens, or leave empty to clear.";
+    saving.value = false;
+    return;
+  }
+
   try {
     await api.updateModel(modelName, editForm);
     await loadModel();

@@ -528,6 +528,10 @@ describe("Per-IP rate limiting", () => {
     ...baseConfig,
     gatewayAuthToken: "test-gateway-token",
     rateLimitRpm: 2,
+    circuitBreakerFailureThreshold: 5,
+    circuitBreakerCooldownMs: 30000,
+    rateLimitMapMaxEntries: 10000,
+    healthProbeQuorum: "all",
   };
 
   const successfulUpstream = () =>
@@ -724,6 +728,29 @@ describe("Per-IP rate limiting", () => {
     }
   });
 
+  it("keys on the auth-token identity, not the shared IP (distinct tokens get distinct budgets)", async () => {
+    // Asserts the KEYING mechanism at the limiter unit level (the hash of the
+    // token, never the raw token). Distinct tokens produce distinct keys and
+    // thus distinct budgets, even from the same `request.ip`.
+    const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 1, maxEntries: 1000 });
+    const now = 1_000_000;
+    const { createHash } = await import("node:crypto");
+    const keyA = createHash("sha256").update("token-a").digest("hex").slice(0, 16);
+    const keyB = createHash("sha256").update("token-b").digest("hex").slice(0, 16);
+
+    // token-a exhausts its own budget.
+    expect(limiter.check(keyA, now).limited).toBe(false);
+    expect(limiter.check(keyA, now).limited).toBe(true);
+    // token-b has its own fresh budget (distinct key).
+    expect(limiter.check(keyB, now).limited).toBe(false);
+
+    // The raw token is NEVER a Map key — only its hash is.
+    expect(limiter.windows.has("token-a")).toBe(false);
+    expect(limiter.windows.has("token-b")).toBe(false);
+    expect(limiter.windows.has(keyA)).toBe(true);
+    expect(limiter.windows.has(keyB)).toBe(true);
+  });
+
   describe("createIpRateLimiter (per-IP isolation)", () => {
     // request.ip in inject is a single 127.0.0.1 without trustProxy, so the
     // per-IP budget isolation is asserted at the limiter unit level, where
@@ -752,5 +779,104 @@ describe("Per-IP rate limiting", () => {
       const afterWindow = t0 + 60_001;
       expect(limiter.check("9.9.9.9", afterWindow).limited).toBe(false);
     });
+  });
+
+  describe("createIpRateLimiter (Map size cap + eviction)", () => {
+    it("evicts idle keys when the cap is reached on overflow", () => {
+      const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 5, maxEntries: 2 });
+      const now = 1_000_000;
+      // Two keys fill the cap.
+      limiter.check("idle-a", now);
+      limiter.check("idle-b", now);
+      expect(limiter.windows.size).toBe(2);
+
+      // idle-a's window expires (no recent activity → empty array after the
+      // window filter). A new key triggers overflow; idle-a is swept as idle.
+      const afterWindow = now + 60_001;
+      limiter.check("idle-a", afterWindow); // refreshes idle-a (still in map)
+      limiter.check("idle-b", afterWindow); // refreshes idle-b
+      // Now introduce a genuinely new key while at cap — sweep runs.
+      limiter.check("new-key", afterWindow + 1);
+      // The new key was admitted; size never exceeds the cap.
+      expect(limiter.windows.size).toBeLessThanOrEqual(2);
+      expect(limiter.windows.has("new-key")).toBe(true);
+    });
+
+    it("evicts the oldest active key when all keys are active", () => {
+      const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 5, maxEntries: 2 });
+      const t0 = 1_000_000;
+      // Two active keys (both have in-window activity), oldest = "a" (t0).
+      limiter.check("a", t0);
+      limiter.check("b", t0 + 10);
+      expect(limiter.windows.size).toBe(2);
+
+      // New key at cap, no idle keys: the oldest ("a") is evicted.
+      limiter.check("c", t0 + 20);
+      expect(limiter.windows.size).toBe(2);
+      expect(limiter.windows.has("a")).toBe(false);
+      expect(limiter.windows.has("b")).toBe(true);
+      expect(limiter.windows.has("c")).toBe(true);
+    });
+
+    it("does not evict when in-bounds (hot path O(1))", () => {
+      const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 5, maxEntries: 1000 });
+      const now = 1_000_000;
+      for (let i = 0; i < 50; i++) {
+        limiter.check(`key-${i}`, now + i);
+      }
+      // All keys retained (well under the cap); none evicted.
+      expect(limiter.windows.size).toBe(50);
+    });
+
+    it("sweeps expired keys with non-empty timestamp arrays on overflow instead of evicting active keys", () => {
+      const limiter = createIpRateLimiter({ windowMs: 60_000, maxRequests: 5, maxEntries: 3 });
+      const t0 = 1_000_000;
+      limiter.check("expired-1", t0);
+      limiter.check("expired-2", t0 + 1_000);
+      limiter.check("active-key", t0 + 50_000);
+      expect(limiter.windows.size).toBe(3);
+
+      // At t0 + 70_000, expired-1 and expired-2 are outside the 60s window, while active-key is still inside.
+      limiter.check("new-key", t0 + 70_000);
+      expect(limiter.windows.has("expired-1")).toBe(false);
+      expect(limiter.windows.has("expired-2")).toBe(false);
+      expect(limiter.windows.has("active-key")).toBe(true);
+      expect(limiter.windows.has("new-key")).toBe(true);
+    });
+  });
+
+  it("prevents unauthenticated callers from bypassing rate limits by rotating bogus Bearer credentials", async () => {
+    const fetchMock = successfulUpstream();
+    const app = createApp({ config: rateLimitConfig, fetchFn: fetchMock as typeof fetch });
+
+    try {
+      // Send 3 requests from the same IP with 3 distinct invalid Bearer headers (limit is 2/min).
+      const r1 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-1" },
+      });
+      const r2 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-2" },
+      });
+      const r3 = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        payload: { input: "Hello" },
+        headers: { authorization: "Bearer bogus-3" },
+      });
+
+      expect(r1.statusCode).toBe(401);
+      expect(r2.statusCode).toBe(401);
+      // Third bogus-credential request is caught by the per-IP rate limiter (429).
+      expect(r3.statusCode).toBe(429);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
   });
 });

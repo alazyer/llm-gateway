@@ -11,13 +11,23 @@ import {
   type ChatCompletionsTransport,
   type PerRequestOptions,
 } from "../upstream/chat-completions-client.js";
+import { AiChatRouteError, UpstreamCircuitOpenError } from "../errors.js";
 import type { ChatCompletionRequest, ChatContentPart } from "../contracts.js";
 import { insertAiChatAuditEvent } from "../db/ai-chat-audit-repository.js";
-import { setSseHeaders } from "../shared.js";
+import { createIpRateLimiter } from "../rate-limit.js";
+import { formatSseEvent, nowMillis, setSseHeaders } from "../shared.js";
 import {
+  ensureWorkspaceModelAllowed,
   filterActiveModels,
+  findConfiguredModel,
   ensureModelRuntimeReady as ensureModelRuntimeReadyShared,
+  resolveWorkspaceModelAlias,
 } from "./model-resolution.js";
+import { sendRouteError } from "./error-senders.js";
+import { recordRequestUsage } from "../workspace/usage.js";
+import type { WorkspaceModelConfig } from "../workspace/entity.js";
+import type { WorkspaceStorage } from "../workspace/storage.js";
+import { runInTransaction } from "../db/transactions.js";
 
 import {
   archiveAiChatSession,
@@ -29,7 +39,6 @@ import {
   listAiChatMessagesBySession,
   listAiChatSessionsByUser,
   renameAiChatSession,
-  runInTransaction,
   touchAiChatSession,
   updateAiChatSessionModel,
   type AiChatMessageCursor,
@@ -39,7 +48,16 @@ import {
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 30;
-const MAX_TRANSIENT_RETRIES = 2;
+/**
+ * Max entries the `getClient` `clientCache` may hold before the oldest entry
+ * is evicted. The cache is keyed on `baseUrl::apiKey` (admin-controlled), so in
+ * practice the working set is small and stable; the cap is a backstop against
+ * unbounded growth from many workspaces / model configs / rotated keys over
+ * time. 128 comfortably exceeds any realistic distinct-endpoint count while
+ * bounding worst-case memory (each entry holds one `ChatCompletionsClient`).
+ */
+const CLIENT_CACHE_MAX_ENTRIES = 128;
+const AI_CHAT_MAX_RETRIES = 2;
 const STREAM_HEARTBEAT_INTERVAL_CHARS = 1;
 const LEGACY_QUICK_VALIDATION_MESSAGES_PATH = "/api/ai-chat/quick-validation/messages";
 const AUTO_TITLE_MAX_LENGTH = 60;
@@ -76,12 +94,11 @@ const LOCALIZED_MESSAGES = {
   RATE_LIMITED: "Rate limit exceeded. Please wait and retry shortly.",
   UPSTREAM_TIMEOUT: "The model took too long to respond. Please try again.",
   UPSTREAM_UNAVAILABLE: "The model is currently unavailable. Please retry.",
+  UPSTREAM_INVALID_RESPONSE: "The model returned an invalid response. Please try again or contact support.",
   VALIDATION_ERROR: "The request could not be processed. Please check your input.",
   UNAUTHORIZED: "Authentication is required to use Web AI Chat.",
   FORBIDDEN: "You do not have access to this chat session.",
 } as const;
-
-const userRateWindows = new Map<string, number[]>();
 
 const sendMessageBodySchema = z.object({
   sessionId: z.string().uuid().optional(),
@@ -111,6 +128,24 @@ const sendMessageBodySchema = z.object({
     return;
   }
   value.attachments.forEach((attachment, index) => {
+    const expectedPrefix = `data:${attachment.type};base64,`;
+    if (!attachment.dataUrl.startsWith(expectedPrefix)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Attachment ${index} must be a base64 data URL starting with \`${expectedPrefix}\`.`,
+        path: ["attachments", index, "dataUrl"],
+      });
+      return;
+    }
+    const base64Body = attachment.dataUrl.slice(expectedPrefix.length);
+    if (base64Body.length === 0 || !/^[A-Za-z0-9+/=\r\n]+$/.test(base64Body)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Attachment ${index} contains an invalid base64 payload.`,
+        path: ["attachments", index, "dataUrl"],
+      });
+      return;
+    }
     if (attachment.dataUrl.length > MAX_IMAGE_DATA_URL_BYTES) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -152,39 +187,6 @@ const updateSessionBodySchema = z
     message: "At least one of `title` or `archived` must be provided.",
   });
 
-class AiChatRouteError extends Error {
-  public readonly statusCode: number;
-  public readonly code: string;
-  public readonly retryable: boolean;
-  public readonly retryCount: number;
-  public readonly errorClass: string;
-
-  public constructor(
-    statusCode: number,
-    code: string,
-    message: string,
-    options: boolean | {
-      retryable?: boolean;
-      retryCount?: number;
-      errorClass?: string;
-    } = false,
-  ) {
-    super(message);
-    this.name = "AiChatRouteError";
-    this.statusCode = statusCode;
-    this.code = code;
-    if (typeof options === "boolean") {
-      this.retryable = options;
-      this.retryCount = 0;
-      this.errorClass = code;
-      return;
-    }
-    this.retryable = options.retryable ?? false;
-    this.retryCount = options.retryCount ?? 0;
-    this.errorClass = options.errorClass ?? code;
-  }
-}
-
 interface UpstreamCallResult {
   statusCode: number;
   body: string;
@@ -220,6 +222,7 @@ interface AiChatRoutesOptions {
   config: AppConfig;
   client?: ChatCompletionsTransport;
   fetchFn?: typeof fetch;
+  storage?: WorkspaceStorage;
 }
 
 function extractUserId(request: FastifyRequest): string | null {
@@ -231,10 +234,6 @@ function extractUserId(request: FastifyRequest): string | null {
     return raw[0].trim();
   }
   return null;
-}
-
-function nowMillis(): number {
-  return Date.now();
 }
 
 function createRequestId(): string {
@@ -275,27 +274,6 @@ function decodeMessageCursor(raw?: string): AiChatMessageCursor | undefined {
     throw new AiChatRouteError(400, "VALIDATION_ERROR", "Invalid message cursor.");
   }
   return { createdAt: parsed.createdAt, id: parsed.id };
-}
-
-function enforceRateLimit(userId: string): { limited: boolean; retryAfterSeconds?: number } {
-  const now = nowMillis();
-  const windowStart = now - RATE_LIMIT_WINDOW_MS;
-  const existing = userRateWindows.get(userId) ?? [];
-  const active = existing.filter((value) => value >= windowStart);
-
-  if (active.length >= RATE_LIMIT_MAX_REQUESTS) {
-    const oldest = active[0]!;
-    const retryAfterMs = Math.max(0, RATE_LIMIT_WINDOW_MS - (now - oldest));
-    userRateWindows.set(userId, active);
-    return {
-      limited: true,
-      retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
-    };
-  }
-
-  active.push(now);
-  userRateWindows.set(userId, active);
-  return { limited: false };
 }
 
 function isTransientUpstreamStatus(statusCode: number): boolean {
@@ -461,6 +439,7 @@ function resolveModel(
   config: AppConfig,
   sessionModel: string | null,
   clientModel: string | undefined,
+  workspaceModelConfig?: WorkspaceModelConfig,
 ): { model: GatewayModelConfig; stampedModel: string } {
   if (config.models.length === 0) {
     throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", "No chat model is configured.");
@@ -476,31 +455,32 @@ function resolveModel(
 
   // Existing session: the stored model is authoritative, BUT if the client sends
   // a differing model, switch to it (mid-session switch). New session: prefer
-  // the client-supplied model, then the default.
-  const desired = (sessionModel !== null && clientModel !== undefined && clientModel !== sessionModel)
+  // the client-supplied model, then the default, else first active.
+  const candidate = (sessionModel !== null && clientModel !== undefined && clientModel !== sessionModel)
     ? clientModel
-    : (sessionModel ?? clientModel ?? config.defaultModel ?? null);
+    : (sessionModel ?? clientModel ?? config.defaultModel ?? activeModels[0]!.name);
 
-  const findActive = (name: string | null): GatewayModelConfig | undefined =>
-    name ? activeModels.find((model) => model.name === name) : undefined;
+  // Delegate the name→model lookup to the shared `findConfiguredModel`, then
+  // reject a matched-but-INACTIVE model as unroutable — preserving the legacy
+  // `activeModels.find(...)` active-set semantics (a matched inactive model MUST
+  // NOT be routed to). `findConfiguredModel` searches `config.models` (the
+  // unfiltered set); the active gate here is what keeps the lookup routable.
+  const effectiveModel = resolveWorkspaceModelAlias(candidate, workspaceModelConfig);
+  ensureWorkspaceModelAllowed(
+    effectiveModel,
+    workspaceModelConfig,
+    (message) => new AiChatRouteError(403, "FORBIDDEN", message),
+  );
 
-  if (desired) {
-    const matched = findActive(desired);
-    if (!matched) {
-      throw new AiChatRouteError(
-        400,
-        "VALIDATION_ERROR",
-        `Model \`${desired}\` is not available.`,
-      );
-    }
-    return { model: matched, stampedModel: matched.name };
+  const matched = findConfiguredModel(config, effectiveModel);
+  if (!matched || matched.status === "inactive") {
+    throw new AiChatRouteError(
+      400,
+      "VALIDATION_ERROR",
+      `Model \`${effectiveModel}\` is not available.`,
+    );
   }
-
-  // No explicit model: default, else first active.
-  const fallback = config.defaultModel
-    ? findActive(config.defaultModel) ?? activeModels[0]!
-    : activeModels[0]!;
-  return { model: fallback, stampedModel: fallback.name };
+  return { model: matched, stampedModel: matched.name };
 }
 
 /**
@@ -618,19 +598,35 @@ function decodeMessageContent(content: string): { text: string; attachments: AiC
   };
 }
 
-async function callChatCompletionsWithRetry(
-  request: FastifyRequest,
+/**
+ * Perform the upstream chat-completions call, delegating retry to the SDK
+ * `maxRetries` budget plus the client's circuit breaker (Decision 4). Replaces
+ * the retired hand-rolled `callChatCompletionsWithRetry` loop.
+ *
+ * `retryCount` is NOT observable on the thrown SDK error anywhere in the
+ * transport stack (`APIError` has no retry-count field; the error mapper drops
+ * it; `UpstreamHttpError` carries only statusCode/statusText/body). So it is
+ * derived deterministically: the SDK retries transient HTTP statuses
+ * (408/409/429/>=500) and connection errors; a terminal failure reaching this
+ * catch means the SDK exhausted that budget, so a transient terminal failure
+ * carries `retryCount = AI_CHAT_MAX_RETRIES`, and a non-retried failure
+ * (non-transient 4xx) carries `retryCount = 0`. Circuit-open short-circuits
+ * BEFORE any SDK call, so it carries `retryCount = 0`.
+ *
+ * HTTP-error failures are RETURNED (statusCode >= 400) so the route's existing
+ * `parseUpstreamError` / stream-payload handling builds the terminal envelope;
+ * network-connection failures are THROWN as `AiChatRouteError` (preserving the
+ * legacy `classifyNetworkFailure` taxonomy: APIConnectionError -> 503
+ * UPSTREAM_UNAVAILABLE).
+ */
+async function performUpstreamCall(
   payload: Record<string, unknown>,
   model: GatewayModelConfig,
   client: ChatCompletionsTransport,
   requestTimeoutMs: number,
-  disconnectSignal?: AbortSignal,
+  request: FastifyRequest,
+  reply: FastifyReply,
 ): Promise<UpstreamCallResult> {
-  let lastStatusCode = 502;
-  let lastBody = "";
-  let lastHeaders: Record<string, unknown> = {};
-  let retryCount = 0;
-
   const upstreamRequest = {
     model: model.upstreamModel,
     messages: payload.messages as ChatCompletionRequest["messages"],
@@ -638,125 +634,127 @@ async function callChatCompletionsWithRetry(
   } as ChatCompletionRequest;
   const isStream = payload.stream === true;
 
-  // Per-call options: the gateway timeout always applies; the disconnect
-  // signal is forwarded only when provided (so a buffered ai-chat call can
-  // abort the upstream fetch on client disconnect).
-  const perCallOptions: PerRequestOptions = { timeoutMs: requestTimeoutMs };
-  if (disconnectSignal) {
-    perCallOptions.signal = disconnectSignal;
-  }
-
-  for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
-    try {
-      if (isStream) {
-        const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
-        const body = await drainSseStream(stream);
-        lastStatusCode = 200;
-        lastBody = body;
-        lastHeaders = {};
-        return {
-          statusCode: 200,
-          body,
-          headers: lastHeaders,
-          retryCount,
-          errorClass: null,
-        };
-      }
-
-      const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
-      const body = JSON.stringify(response);
-      lastStatusCode = 200;
-      lastBody = body;
-      lastHeaders = {};
-      return {
-        statusCode: 200,
-        body,
-        headers: lastHeaders,
-        retryCount,
-        errorClass: null,
-      };
-    } catch (error) {
-      // ChatCompletionsClient surfaces non-2xx upstream responses as
-      // UpstreamHttpError (carrying statusCode/body) and network/TLS failures
-      // as a plain Error. The OpenAI SDK wraps connection failures
-      // (timeouts, DNS, TLS) as APIConnectionError/APIConnectionTimeoutError,
-      // which the client then surfaces as UpstreamHttpError with a synthetic
-      // 502 status and the SDK error name in `statusText` — detect those and
-      // route them through classifyNetworkFailure so timeouts map to 408 and
-      // other network failures to 503, preserving the route's error taxonomy.
-      const isConnectionFailure = error instanceof UpstreamHttpError
-        && (error.statusText === "APIConnectionError"
-          || error.statusText === "APIConnectionTimeoutError");
-      if (error instanceof UpstreamHttpError && !isConnectionFailure) {
-        lastStatusCode = error.statusCode;
-        lastBody = error.body;
-        lastHeaders = {};
-        const upstreamError = parseUpstreamError(error.statusCode, error.body);
-        if (!isTransientUpstreamStatus(error.statusCode) || attempt === MAX_TRANSIENT_RETRIES) {
-          return {
-            statusCode: error.statusCode,
-            body: error.body,
-            headers: lastHeaders,
-            retryCount,
-            errorClass: upstreamError.errorClass,
-          };
-        }
-        retryCount += 1;
-        request.log.info(
-          {
-            event: "ai_chat_retry",
-            attempt: attempt + 1,
-            maxRetries: MAX_TRANSIENT_RETRIES,
-            statusCode: error.statusCode,
-            retryCount,
-            errorClass: upstreamError.errorClass,
-          },
-          "Retrying transient upstream failure for Web AI Chat.",
-        );
-        continue;
-      }
-
-      const cause = isConnectionFailure
-        ? new Error(error.body || error.statusText)
-        : error;
-      if (isConnectionFailure && error.statusText === "APIConnectionTimeoutError") {
-        Object.defineProperty(cause, "name", { value: "AbortError" });
-      }
-      const classifiedError = classifyNetworkFailure(cause);
-      if (attempt === MAX_TRANSIENT_RETRIES) {
-        throw new AiChatRouteError(
-          classifiedError.statusCode,
-          classifiedError.code,
-          classifiedError.message,
-          {
-            retryable: true,
-            retryCount,
-            errorClass: classifiedError.code,
-          },
-        );
-      }
-      retryCount += 1;
-      request.log.info(
-        {
-          event: "ai_chat_retry",
-          attempt: attempt + 1,
-          maxRetries: MAX_TRANSIENT_RETRIES,
-          error: error instanceof Error ? error.message : "unknown",
-          retryCount,
-          errorClass: classifiedError.code,
-        },
-        "Retrying transient upstream network failure for Web AI Chat.",
-      );
+  // Disconnect detection: abort the upstream fetch ONLY on a genuine mid-flight
+  // client disconnect, never on the spurious early `'close'`.
+  //
+  // In Fastify, `request.raw`'s `'close'` event fires as part of normal request
+  // lifecycle — once the request body is fully consumed, BEFORE the upstream
+  // stream is established. Registering the listener eagerly (before the `await`
+  // below) forwards that spurious early `'close'`, aborting the controller
+  // before the OpenAI SDK even makes its upstream call. The SDK then sees
+  // `signal.aborted === true` at call time and throws `APIUserAbortError`
+  // (mapped to a 502 → `UPSTREAM_UNAVAILABLE`) on EVERY request — the COM-434
+  // defect that previously broke the direct-model routes (see
+  // `createUpstreamDisconnectController` in `request-pipeline.ts` and the
+  // `e2e-streaming-regression` suite).
+  //
+  // Fix: defer `arm()` until AFTER the SDK call resolves (the upstream
+  // fetch/stream is established). A close that fired before that point is a
+  // normal body-consumed close and must NOT abort; only a close that fires
+  // while we are genuinely mid-flight aborts. Over real HTTP (`app.listen`),
+  // `request.raw` has already emitted its single `'close'` event when the
+  // request body was consumed, so a mid-stream client disconnect emits `'close'`
+  // on `reply.raw` (with `reply.raw.writableEnded === false`).
+  let armed = false;
+  const disconnectController = new AbortController();
+  const armDisconnect = (): void => {
+    if (armed) {
+      return;
     }
-  }
-
-  return {
-    statusCode: lastStatusCode,
-    body: lastBody,
-    headers: lastHeaders,
-    retryCount,
-    errorClass: "UPSTREAM_UNAVAILABLE",
+    armed = true;
+    request.raw.once("close", () => disconnectController.abort());
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableEnded) {
+        disconnectController.abort();
+      }
+    });
   };
+
+  // Per-call options: the gateway timeout always applies; the surface-owned
+  // retry budget is AI_CHAT_MAX_RETRIES (NOT ctx.config.maxRetries — baseConfig
+  // sets maxRetries: 0 and the existing tests assert 3 attempts / retryCount 2,
+  // so the per-call override preserves the budget). The disconnect signal is
+  // forwarded so a buffered ai-chat call can abort the upstream fetch on a
+  // genuine mid-flight client disconnect (armed after the SDK call resolves).
+  const perCallOptions: PerRequestOptions = {
+    timeoutMs: requestTimeoutMs,
+    maxRetries: AI_CHAT_MAX_RETRIES,
+    signal: disconnectController.signal,
+  };
+
+  try {
+    if (isStream) {
+      const stream = await client.createCompletionStream(upstreamRequest, undefined, perCallOptions);
+      // Arm only after the upstream stream is established — a `'close'` fired
+      // during the `await` above is the normal body-consumed close, not a
+      // disconnect, and must not abort the now-live upstream fetch.
+      armDisconnect();
+      const body = await drainSseStream(stream);
+      return { statusCode: 200, body, headers: {}, retryCount: 0, errorClass: null };
+    }
+    const response = await client.createCompletion(upstreamRequest, undefined, perCallOptions);
+    // Non-stream: the response already resolved, so arming is a harmless no-op
+    // (a later close aborts an already-settled call). Kept for symmetry and so a
+    // future lazy/non-buffered non-stream path is covered.
+    armDisconnect();
+    return { statusCode: 200, body: JSON.stringify(response), headers: {}, retryCount: 0, errorClass: null };
+  } catch (error) {
+    // Circuit-open: the per-model breaker short-circuited BEFORE any SDK call
+    // (no retry budget consumed). Map into the legacy envelope as
+    // upstream-unavailable 503, routed through the unified sender.
+    if (error instanceof UpstreamCircuitOpenError) {
+      throw new AiChatRouteError(503, "UPSTREAM_UNAVAILABLE", error.message, {
+        retryable: true,
+        retryCount: 0,
+        errorClass: "UPSTREAM_UNAVAILABLE",
+      });
+    }
+
+    // The SDK surfaces non-2xx upstream responses AND mapped connection/timeout
+    // failures as `UpstreamHttpError` (carrying statusCode/body/statusText). A
+    // genuine connection failure carries statusText "APIConnectionError" — route
+    // it through `classifyNetworkFailure` so it surfaces as 503
+    // UPSTREAM_UNAVAILABLE (preserving the legacy taxonomy), thrown as an
+    // AiChatRouteError like the retired loop did.
+    if (error instanceof UpstreamHttpError) {
+      const isConnectionFailure = error.statusText === "APIConnectionError"
+        || error.statusText === "APIConnectionTimeoutError";
+      // The SDK exhausted its retries on a transient failure (transient HTTP
+      // status or a connection error, which surfaces as a transient 502). A
+      // terminal transient failure therefore carries retryCount = AI_CHAT_MAX_RETRIES;
+      // a non-retried non-transient 4xx carries 0.
+      const retryCount = isTransientUpstreamStatus(error.statusCode) ? AI_CHAT_MAX_RETRIES : 0;
+
+      if (isConnectionFailure) {
+        const classified = classifyNetworkFailure(new Error(error.body || error.statusText));
+        throw new AiChatRouteError(classified.statusCode, classified.code, classified.message, {
+          retryable: true,
+          retryCount,
+          errorClass: classified.code,
+        });
+      }
+
+      // HTTP error: return the status/body so the route's existing
+      // `parseUpstreamError` handling builds the terminal envelope (the same
+      // path the retired loop's return fed).
+      return {
+        statusCode: error.statusCode,
+        body: error.body,
+        headers: {},
+        retryCount,
+        errorClass: parseUpstreamError(error.statusCode, error.body).errorClass,
+      };
+    }
+
+    // A plain Error (not mapped by the transport) is an unexpected connection
+    // failure — classify it and throw, preserving the legacy taxonomy.
+    const classified = classifyNetworkFailure(error);
+    throw new AiChatRouteError(classified.statusCode, classified.code, classified.message, {
+      retryable: true,
+      retryCount: AI_CHAT_MAX_RETRIES,
+      errorClass: classified.code,
+    });
+  }
 }
 
 /**
@@ -780,21 +778,25 @@ async function drainSseStream(stream: ReadableStream<Uint8Array>): Promise<strin
   return body;
 }
 
-function sseEvent(event: string, data: Record<string, unknown>): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-}
-
-function ensureOwnedSession(sessionId: string, userId: string): void {
-  const session = getAiChatSessionById(sessionId);
+async function ensureOwnedSession(sessionId: string, userId: string): Promise<Awaited<ReturnType<typeof getAiChatSessionById>> & object> {
+  const session = await getAiChatSessionById(sessionId);
   if (!session) {
     throw new AiChatRouteError(404, "VALIDATION_ERROR", `Session \`${sessionId}\` not found.`);
   }
   if (session.user_id !== userId) {
     throw new AiChatRouteError(403, "FORBIDDEN", localizedMessage("FORBIDDEN"));
   }
+  return session;
 }
 
-function toErrorPayload(error: AiChatRouteError, requestId: string): Record<string, unknown> {
+/**
+ * Build the SSE `error` event payload for the streaming terminal-error path.
+ * Byte-identical to the legacy `toErrorPayload` mapping (the JSON HTTP-error
+ * body's inner `error` object minus `retryAfterSeconds`, which the SSE event
+ * never carried). The unified `sendRouteError` is for the JSON HTTP-error path
+ * only; this keeps the stream `error` event payload unchanged.
+ */
+function toSseErrorPayload(error: AiChatRouteError, requestId: string): Record<string, unknown> {
   return {
     code: error.code,
     message: error.message,
@@ -805,9 +807,9 @@ function toErrorPayload(error: AiChatRouteError, requestId: string): Record<stri
   };
 }
 
-function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): void {
+async function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): Promise<void> {
   const timestamp = nowMillis();
-  insertAiChatAuditEvent({
+  await insertAiChatAuditEvent({
     id: randomUUID(),
     actor: audit.actor,
     action: audit.action,
@@ -841,12 +843,6 @@ function writeAuditEvent(request: FastifyRequest, audit: AiChatAuditPayload): vo
   );
 }
 
-function sendRouteError(reply: FastifyReply, error: AiChatRouteError, requestId: string): FastifyReply {
-  return reply.code(error.statusCode).send({
-    error: toErrorPayload(error, requestId),
-  });
-}
-
 function ensureModelRuntimeReady(
   model: GatewayModelConfig,
 ): asserts model is GatewayModelConfig & { apiKey: string } {
@@ -856,8 +852,55 @@ function ensureModelRuntimeReady(
   );
 }
 
+/**
+ * Get-or-insert a value into a bounded `Map` cache. On a cache hit the cached
+ * value is returned as-is (FIFO, not LRU — see the comment on
+ * `CLIENT_CACHE_MAX_ENTRIES` for why re-ordering on access isn't worth it here).
+ * On a miss the value is inserted; if the cache is already at `maxEntries` the
+ * oldest entry (first in `Map` insertion order) is evicted first so the size
+ * never exceeds the cap. Eviction is O(1): `Map.keys().next()` is the oldest key
+ * and `Map` iterates in insertion order, so no scan of the map is needed.
+ *
+ * Exported so the cap + eviction is unit-testable without spinning up the full
+ * route / a real `ChatCompletionsClient` (the closure-bound `getClient` below is
+ * hard to reach directly).
+ */
+export function upsertBoundedClientCache<V>(
+  cache: Map<string, V>,
+  key: string,
+  create: () => V,
+  maxEntries: number,
+): V {
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const value = create();
+  if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+  return value;
+}
+
 export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app, options) => {
   const clientCache = new Map<string, ChatCompletionsTransport>();
+
+  // Shared bounded rate limiter, scoped to the ai-chat plugin closure — a
+  // distinct instance from the gateway per-token limiter (different key, budget,
+  // and auth model; the two share the implementation, not the instance). Keyed on
+  // the `x-user-id` session identity (NOT the auth-token hash). The `check()`
+  // semantics match the legacy `enforceRateLimit` exactly (same window filter,
+  // same Retry-After derivation); the `maxEntries` eviction is additive (only
+  // triggers on overflow, so in-bounds traffic is unchanged).
+  const rateLimiter = createIpRateLimiter({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    maxRequests: RATE_LIMIT_MAX_REQUESTS,
+    maxEntries: options.config.rateLimitMapMaxEntries,
+  });
 
   const getClient = (model: GatewayModelConfig): ChatCompletionsTransport => {
     ensureModelRuntimeReady(model);
@@ -865,28 +908,33 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       return options.client;
     }
     const cacheKey = `${model.baseUrl}::${model.apiKey}`;
-    const cached = clientCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-    const clientOptions: {
-      baseUrl: string;
-      apiKey: string;
-      fetchFn?: typeof fetch;
-      maxRetries: number;
-      logger?: { debug: (...args: unknown[]) => void; info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
-    } = {
-      baseUrl: model.baseUrl,
-      apiKey: model.apiKey,
-      maxRetries: 0,
-      logger: app.log.child({ component: "upstream-client", upstreamBaseUrl: model.baseUrl }),
-    };
-    if (options.fetchFn) {
-      clientOptions.fetchFn = options.fetchFn;
-    }
-    const client = new ChatCompletionsClient(clientOptions);
-    clientCache.set(cacheKey, client);
-    return client;
+    return upsertBoundedClientCache(
+      clientCache,
+      cacheKey,
+      () => {
+        const clientOptions: {
+          baseUrl: string;
+          apiKey: string;
+          fetchFn?: typeof fetch;
+          maxRetries: number;
+          circuitBreakerFailureThreshold: number;
+          circuitBreakerCooldownMs: number;
+          logger?: { debug: (...args: unknown[]) => void; info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
+        } = {
+          baseUrl: model.baseUrl,
+          apiKey: model.apiKey,
+          maxRetries: 0,
+          circuitBreakerFailureThreshold: options.config.circuitBreakerFailureThreshold,
+          circuitBreakerCooldownMs: options.config.circuitBreakerCooldownMs,
+          logger: app.log.child({ component: "upstream-client", upstreamBaseUrl: model.baseUrl }),
+        };
+        if (options.fetchFn) {
+          clientOptions.fetchFn = options.fetchFn;
+        }
+        return new ChatCompletionsClient(clientOptions);
+      },
+      CLIENT_CACHE_MAX_ENTRIES,
+    );
   };
 
   app.post("/api/ai-chat/messages", async (request, reply) => {
@@ -894,7 +942,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const userId = extractUserId(request);
     if (!userId) {
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "send",
         requestId,
@@ -903,13 +951,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const bodyResult = sendMessageBodySchema.safeParse(request.body);
     if (!bodyResult.success) {
       const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -918,12 +966,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
-    const { limited, retryAfterSeconds } = enforceRateLimit(userId);
+    const { limited, retryAfterSeconds } = rateLimiter.check(userId, nowMillis());
     if (limited) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -932,26 +980,32 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: "RATE_LIMITED",
       });
-      return reply.code(429).send({
-        error: {
-          code: "RATE_LIMITED",
-          message: localizedMessage("RATE_LIMITED"),
+      // Route the 429 through the unified sender: the AiChatRouteError carries
+      // retryAfterSeconds, and the "ai-chat" builder includes it ONLY when
+      // present — so the 429 body stays byte-identical to the legacy inline
+      // send (RATE_LIMITED + retryAfterSeconds), while non-429 bodies gain no
+      // extra key.
+      const rateLimitError = new AiChatRouteError(
+        429,
+        "RATE_LIMITED",
+        localizedMessage("RATE_LIMITED"),
+        {
           retryable: true,
-          requestId,
           retryCount: 0,
           errorClass: "RATE_LIMITED",
-          retryAfterSeconds,
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         },
-      });
+      );
+      return sendRouteError(reply, rateLimitError, request.log, "ai-chat", requestId);
     }
 
     const parsed = bodyResult.data;
     const sessionId = parsed.sessionId ?? randomUUID();
     const timestamp = nowMillis();
-    const existingSession = getAiChatSessionById(sessionId);
+    const existingSession = await getAiChatSessionById(sessionId);
     if (existingSession && existingSession.user_id !== userId) {
       const error = new AiChatRouteError(403, "FORBIDDEN", localizedMessage("FORBIDDEN"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -960,24 +1014,30 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     let routedModel: ReturnType<typeof resolveModel>;
     try {
-      routedModel = resolveModel(options.config, existingSession?.model ?? null, parsed.model);
+      routedModel = resolveModel(
+        options.config,
+        existingSession?.model ?? null,
+        parsed.model,
+        request.workspaceModelConfig,
+      );
+      ensureModelRuntimeReady(routedModel.model);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "send",
           requestId,
           sessionId,
-          outcome: "failed",
+          outcome: error.statusCode === 403 ? "denied" : "failed",
           retryCount: error.retryCount,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -988,13 +1048,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     // unroutable-model VALIDATION_ERROR. The modalities are read directly off
     // the resolved GatewayModelConfig (no extra DB lookup).
     const hasAttachments = parsed.attachments !== undefined && parsed.attachments.length > 0;
-    if (hasAttachments && !routedModel.model.inputModalities.includes("image")) {
+    if (hasAttachments && !(routedModel.model.inputModalities ?? ["text"]).includes("image")) {
       const error = new AiChatRouteError(
         400,
         "VALIDATION_ERROR",
         `Model \`${routedModel.stampedModel}\` does not support image input.`,
       );
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId,
@@ -1003,11 +1063,11 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     if (!existingSession) {
-      insertAiChatSession({
+      await insertAiChatSession({
         id: sessionId,
         user_id: userId,
         created_at: timestamp,
@@ -1018,14 +1078,14 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         archived_at: null,
       });
     } else {
-      touchAiChatSession(sessionId, timestamp);
+      await touchAiChatSession(sessionId, timestamp);
       if (existingSession.model !== routedModel.stampedModel) {
-        updateAiChatSessionModel(sessionId, routedModel.stampedModel);
+        await updateAiChatSessionModel(sessionId, routedModel.stampedModel);
       }
     }
 
     const userMessageId = randomUUID();
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: userMessageId,
       session_id: sessionId,
       user_id: userId,
@@ -1052,19 +1112,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       const requestStartedAt = nowMillis();
       let upstream;
       try {
-        // Abort the upstream fetch if the client disconnects while the gateway
-        // is buffering the response (ai-chat drains the full stream before
-        // replying, so a disconnect here would otherwise waste provider
-        // tokens until the provider itself closes).
-        const disconnectController = new AbortController();
-        request.raw.once("close", () => disconnectController.abort());
-        upstream = await callChatCompletionsWithRetry(request, {
+        // Disconnect detection is deferred inside `performUpstreamCall` (armed
+        // only after the upstream fetch resolves): a client disconnect while the
+        // gateway buffers the response aborts the upstream fetch, but the
+        // spurious early `'close'` from normal body consumption does not.
+        upstream = await performUpstreamCall({
           stream: false,
           messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
+        }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request, reply);
       } catch (error) {
         if (error instanceof AiChatRouteError) {
-          writeAuditEvent(request, {
+          await writeAuditEvent(request, {
             actor: userId,
             action: "send",
             requestId,
@@ -1075,7 +1133,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
             latencyMs: nowMillis() - requestStartedAt,
             streamInterrupted: false,
           });
-          return sendRouteError(reply, error, requestId);
+          return sendRouteError(reply, error, request.log, "ai-chat", requestId);
         }
         throw error;
       }
@@ -1091,7 +1149,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
             errorClass: upstream.errorClass ?? upstreamError.errorClass,
           },
         );
-        insertAiChatMessage({
+        await insertAiChatMessage({
           id: randomUUID(),
           session_id: sessionId,
           user_id: userId,
@@ -1106,7 +1164,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           client_message_id: null,
           created_at: nowMillis(),
         });
-        touchAiChatSession(sessionId, nowMillis());
+        await touchAiChatSession(sessionId, nowMillis());
         request.log.warn(
           {
             event: "ai_chat_fail",
@@ -1120,7 +1178,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           },
           "Web AI Chat non-stream request failed.",
         );
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "send",
           requestId,
@@ -1131,90 +1189,170 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           latencyMs: nowMillis() - requestStartedAt,
           streamInterrupted: false,
         });
-        return sendRouteError(reply, terminalError, requestId);
+        return sendRouteError(reply, terminalError, request.log, "ai-chat", requestId);
       }
 
-      const upstreamBody = JSON.parse(upstream.body) as Record<string, unknown>;
-      const choices = Array.isArray(upstreamBody.choices) ? upstreamBody.choices : [];
-      const firstChoice = choices[0] as Record<string, unknown> | undefined;
-      const messageObj = (firstChoice?.message as Record<string, unknown> | undefined) ?? {};
-      const assistantContent = typeof messageObj.content === "string"
-        ? messageObj.content
-        : "";
-      const usageObj = (upstreamBody.usage as Record<string, unknown> | undefined) ?? {};
-      const inputTokens = typeof usageObj.prompt_tokens === "number" ? usageObj.prompt_tokens : null;
-      const outputTokens = typeof usageObj.completion_tokens === "number" ? usageObj.completion_tokens : null;
-      const totalTokens = typeof usageObj.total_tokens === "number" ? usageObj.total_tokens : null;
-      const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
-      const assistantMessageId = randomUUID();
+      try {
+        const upstreamBody = JSON.parse(upstream.body) as Record<string, unknown>;
+        const choices = Array.isArray(upstreamBody.choices) ? upstreamBody.choices : [];
+        const firstChoice = choices[0] as Record<string, unknown> | undefined;
+        const messageObj = (firstChoice?.message as Record<string, unknown> | undefined) ?? {};
+        const assistantContent = typeof messageObj.content === "string"
+          ? messageObj.content
+          : "";
+        const usageObj = (upstreamBody.usage as Record<string, unknown> | undefined) ?? {};
+        const inputTokens = typeof usageObj.prompt_tokens === "number" ? usageObj.prompt_tokens : null;
+        const outputTokens = typeof usageObj.completion_tokens === "number" ? usageObj.completion_tokens : null;
+        const totalTokens = typeof usageObj.total_tokens === "number" ? usageObj.total_tokens : null;
+        const assistantRequestId = typeof upstreamBody.id === "string" ? upstreamBody.id : requestId;
+        const assistantMessageId = randomUUID();
 
-      insertAiChatMessage({
-        id: assistantMessageId,
-        session_id: sessionId,
-        user_id: userId,
-        role: "assistant",
-        content: assistantContent,
-        model: routedModel.stampedModel,
-        request_id: assistantRequestId,
-        status: "done",
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        total_tokens: totalTokens,
-        client_message_id: null,
-        created_at: nowMillis(),
-      });
-      touchAiChatSession(sessionId, nowMillis());
+        if (request.workspace && options.storage) {
+          request.usageRecorded = true;
+          try {
+            await recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+              promptTokens: inputTokens ?? 0,
+              completionTokens: outputTokens ?? 0,
+              totalTokens: totalTokens ?? (inputTokens ?? 0) + (outputTokens ?? 0),
+            });
+          } catch (error) {
+            request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+          }
+        }
 
-      request.log.info(
-        {
-          event: "ai_chat_complete",
-          requestId: assistantRequestId,
-          sessionId,
-          userId,
-          retryCount: upstream.retryCount,
-          latencyMs: nowMillis() - requestStartedAt,
-          streamInterrupted: false,
-        },
-        "Web AI Chat non-stream request completed.",
-      );
-      writeAuditEvent(request, {
-        actor: userId,
-        action: "send",
-        requestId: assistantRequestId,
-        sessionId,
-        outcome: "completed",
-        retryCount: upstream.retryCount,
-        errorClass: null,
-        latencyMs: nowMillis() - requestStartedAt,
-        streamInterrupted: false,
-      });
-
-      return reply.code(200).send({
-        sessionId,
-        messageId: assistantMessageId,
-        assistantMessage: {
+        await insertAiChatMessage({
+          id: assistantMessageId,
+          session_id: sessionId,
+          user_id: userId,
           role: "assistant",
           content: assistantContent,
-        },
-        usage: {
-          inputTokens,
-          outputTokens,
-          totalTokens,
-        },
-        model: routedModel.stampedModel,
-        requestId: assistantRequestId,
-      });
+          model: routedModel.stampedModel,
+          request_id: assistantRequestId,
+          status: "done",
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          total_tokens: totalTokens,
+          client_message_id: null,
+          created_at: nowMillis(),
+        });
+        await touchAiChatSession(sessionId, nowMillis());
+
+        request.log.info(
+          {
+            event: "ai_chat_complete",
+            requestId: assistantRequestId,
+            sessionId,
+            userId,
+            retryCount: upstream.retryCount,
+            latencyMs: nowMillis() - requestStartedAt,
+            streamInterrupted: false,
+          },
+          "Web AI Chat non-stream request completed.",
+        );
+        await writeAuditEvent(request, {
+          actor: userId,
+          action: "send",
+          requestId: assistantRequestId,
+          sessionId,
+          outcome: "completed",
+          retryCount: upstream.retryCount,
+          errorClass: null,
+          latencyMs: nowMillis() - requestStartedAt,
+          streamInterrupted: false,
+        });
+
+        return reply.code(200).send({
+          sessionId,
+          messageId: assistantMessageId,
+          assistantMessage: {
+            role: "assistant",
+            content: assistantContent,
+          },
+          usage: {
+            inputTokens,
+            outputTokens,
+            totalTokens,
+          },
+          model: routedModel.stampedModel,
+          requestId: assistantRequestId,
+        });
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) {
+          throw error;
+        }
+
+        request.log.debug({ requestId, upstreamBody: upstream.body }, "Upstream returned non-JSON 200 body.");
+
+        try {
+          await insertAiChatMessage({
+            id: randomUUID(),
+            session_id: sessionId,
+            user_id: userId,
+            role: "assistant",
+            content: "",
+            model: routedModel.stampedModel,
+            request_id: requestId,
+            status: "failed",
+            input_tokens: null,
+            output_tokens: null,
+            total_tokens: null,
+            client_message_id: null,
+            created_at: nowMillis(),
+          });
+          await touchAiChatSession(sessionId, nowMillis());
+        } catch (persistenceError) {
+          request.log.error(
+            { requestId, sessionId, error: persistenceError },
+            "Failed to persist failed assistant message after JSON.parse error.",
+          );
+        }
+
+        request.log.warn(
+          {
+            event: "ai_chat_fail",
+            requestId,
+            sessionId,
+            code: "UPSTREAM_INVALID_RESPONSE",
+            retryCount: 0,
+            errorClass: "UPSTREAM_INVALID_RESPONSE",
+            latencyMs: nowMillis() - requestStartedAt,
+            streamInterrupted: false,
+          },
+          "Web AI Chat non-stream request failed: upstream returned invalid JSON.",
+        );
+
+        await writeAuditEvent(request, {
+          actor: userId,
+          action: "send",
+          requestId,
+          sessionId,
+          outcome: "failed",
+          retryCount: 0,
+          errorClass: "UPSTREAM_INVALID_RESPONSE",
+          latencyMs: nowMillis() - requestStartedAt,
+          streamInterrupted: false,
+        });
+
+        const parseError = new AiChatRouteError(
+          502,
+          "UPSTREAM_INVALID_RESPONSE",
+          localizedMessage("UPSTREAM_INVALID_RESPONSE"),
+          { retryable: false, retryCount: 0, errorClass: "UPSTREAM_INVALID_RESPONSE" },
+        );
+        return sendRouteError(reply, parseError, request.log, "ai-chat", requestId);
+      }
     }
 
     const requestStartedAt = nowMillis();
     let upstream;
     try {
-      const disconnectController = new AbortController();
-      request.raw.once("close", () => disconnectController.abort());
-      upstream = await callChatCompletionsWithRetry(request, {
+      // See the non-stream branch above: disconnect detection is deferred
+      // inside `performUpstreamCall` so the normal body-consumed `'close'`
+      // does not abort the upstream stream before it is established.
+      upstream = await performUpstreamCall({
         stream: true,
         messages: [{ role: "user", content: buildUserContent(parsed.prompt, parsed.attachments) }],
-      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, disconnectController.signal);
+      }, routedModel.model, getClient(routedModel.model), options.config.requestTimeoutMs, request, reply);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
         upstream = {
@@ -1256,6 +1394,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       streamResult = parseUpstreamStreamPayload(upstream.body);
     }
 
+    if (!streamResult.error && request.workspace && options.storage) {
+      request.usageRecorded = true;
+      try {
+        await recordRequestUsage(options.storage, request.workspace.id, routedModel.stampedModel, "/api/ai-chat/messages", {
+          promptTokens: streamResult.usage?.inputTokens ?? 0,
+          completionTokens: streamResult.usage?.outputTokens ?? 0,
+          totalTokens: streamResult.usage?.totalTokens ?? 0,
+        });
+      } catch (error) {
+        request.log.warn({ requestId, workspaceId: request.workspace.id, error }, "Usage recording failed.");
+      }
+    }
+
     const assistantMessageId = randomUUID();
     const terminalRequestId = streamResult.requestId || requestId;
     let assistantContent = "";
@@ -1264,7 +1415,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     if (streamResult.error) {
-      insertAiChatMessage({
+      await insertAiChatMessage({
         id: assistantMessageId,
         session_id: sessionId,
         user_id: userId,
@@ -1279,7 +1430,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         client_message_id: null,
         created_at: nowMillis(),
       });
-      touchAiChatSession(sessionId, nowMillis());
+      await touchAiChatSession(sessionId, nowMillis());
 
       request.log.warn(
         {
@@ -1294,7 +1445,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         },
         "Web AI Chat stream request failed.",
       );
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "send",
         requestId: terminalRequestId,
@@ -1311,7 +1462,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         .header("connection", "keep-alive");
 
       const frames: string[] = [];
-      frames.push(sseEvent("started", {
+      frames.push(formatSseEvent("started", {
         sessionId,
         messageId: assistantMessageId,
         model: routedModel.stampedModel,
@@ -1319,18 +1470,18 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       }));
       let charsSinceHeartbeat = 0;
       for (const delta of streamResult.deltas) {
-        frames.push(sseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
-        frames.push(sseEvent("delta", { messageId: assistantMessageId, delta }));
+        frames.push(formatSseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
+        frames.push(formatSseEvent("delta", { messageId: assistantMessageId, delta }));
         charsSinceHeartbeat += delta.length;
         if (charsSinceHeartbeat >= STREAM_HEARTBEAT_INTERVAL_CHARS) {
           charsSinceHeartbeat = 0;
         }
       }
-      frames.push(sseEvent("error", toErrorPayload(streamResult.error, terminalRequestId)));
+      frames.push(formatSseEvent("error", toSseErrorPayload(streamResult.error, terminalRequestId)));
       return reply.send(Readable.from(frames));
     }
 
-    insertAiChatMessage({
+    await insertAiChatMessage({
       id: assistantMessageId,
       session_id: sessionId,
       user_id: userId,
@@ -1345,7 +1496,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       client_message_id: null,
       created_at: nowMillis(),
     });
-    touchAiChatSession(sessionId, nowMillis());
+    await touchAiChatSession(sessionId, nowMillis());
 
     request.log.info(
       {
@@ -1360,7 +1511,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       },
       "Web AI Chat stream request completed.",
     );
-    writeAuditEvent(request, {
+    await writeAuditEvent(request, {
       actor: userId,
       action: "send",
       requestId: terminalRequestId,
@@ -1377,17 +1528,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       .header("connection", "keep-alive");
 
     const frames: string[] = [];
-    frames.push(sseEvent("started", {
+    frames.push(formatSseEvent("started", {
       sessionId,
       messageId: assistantMessageId,
       model: routedModel.stampedModel,
       requestId: terminalRequestId,
     }));
     for (const delta of streamResult.deltas) {
-      frames.push(sseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
-      frames.push(sseEvent("delta", { messageId: assistantMessageId, delta }));
+      frames.push(formatSseEvent("heartbeat", { messageId: assistantMessageId, timestamp: nowMillis() }));
+      frames.push(formatSseEvent("delta", { messageId: assistantMessageId, delta }));
     }
-    frames.push(sseEvent("completed", {
+    frames.push(formatSseEvent("completed", {
       sessionId,
       messageId: assistantMessageId,
       usage: streamResult.usage ?? null,
@@ -1405,12 +1556,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), request.log, "ai-chat", requestId);
     }
 
     const queryResult = sessionListQuerySchema.safeParse(request.query);
     if (!queryResult.success) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), request.log, "ai-chat", requestId);
     }
 
     const limit = queryResult.data.limit;
@@ -1419,7 +1570,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       cursor = decodeSessionCursor(queryResult.data.cursor);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
@@ -1427,7 +1578,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       queryResult.data.archived === "true" ? "archived"
         : queryResult.data.archived === "all" ? "all"
           : "active";
-    const rows = listAiChatSessionsByUser(userId, limit + 1, cursor, archiveScope);
+    const rows = await listAiChatSessionsByUser(userId, limit + 1, cursor, archiveScope);
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore
@@ -1467,7 +1618,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           ? body.archived ? "archive" : "unarchive"
           : "rename";
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: intendedAction,
         requestId,
@@ -1476,12 +1627,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
 
@@ -1498,7 +1649,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
 
     if (!bodyResult.success) {
       const error = new AiChatRouteError(400, "VALIDATION_ERROR", bodyResult.error.message);
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: intendedAction,
         requestId,
@@ -1507,14 +1658,15 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
+    let ownedSession;
     try {
-      ensureOwnedSession(sessionId, userId);
+      ownedSession = await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: intendedAction,
           requestId,
@@ -1523,12 +1675,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
 
-    const updatedAt = nowMillis();
+    const updatedAt = Math.max(nowMillis(), ownedSession.updated_at + 1);
     const archivedFlag = bodyResult.data.archived;
     const titleValue = bodyResult.data.title;
     const archiveAction: "archive" | "unarchive" | null =
@@ -1539,12 +1691,12 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     // so the session reorders to the top exactly once.
     const applyBoth = titleValue !== undefined && archiveAction !== null;
     try {
-      const mutate = () => {
+      const mutate = async () => {
         if (titleValue !== undefined) {
-          renameAiChatSession(sessionId, titleValue, updatedAt);
+          await renameAiChatSession(sessionId, titleValue, updatedAt);
         }
         if (archiveAction !== null) {
-          archiveAiChatSession(
+          await archiveAiChatSession(
             sessionId,
             archiveAction === "archive" ? 1 : 0,
             archiveAction === "archive" ? updatedAt : null,
@@ -1553,17 +1705,17 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         }
       };
       if (applyBoth) {
-        runInTransaction(() => {
-          mutate();
+        await runInTransaction(async () => {
+          await mutate();
         });
       } else {
-        mutate();
+        await mutate();
       }
     } catch (error) {
       const wrapped = error instanceof AiChatRouteError
         ? error
         : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to update session.", { errorClass: "UPDATE_FAILED" });
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: archiveAction ?? "rename",
         requestId,
@@ -1572,13 +1724,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: wrapped.errorClass,
       });
-      return sendRouteError(reply, wrapped, requestId);
+      return sendRouteError(reply, wrapped, request.log, "ai-chat", requestId);
     }
 
     // Record an audit event per applied mutation. Archive+rename in one
     // request records both an `archive`/`unarchive` and a `rename` event.
     if (archiveAction !== null) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: archiveAction,
         requestId,
@@ -1589,7 +1741,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       });
     }
     if (titleValue !== undefined) {
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "rename",
         requestId,
@@ -1601,7 +1753,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     }
 
     // Re-read the session once to report the authoritative post-mutation state.
-    const updated = getAiChatSessionById(sessionId);
+    const updated = await getAiChatSessionById(sessionId);
     return reply.code(200).send({
       sessionId,
       title: updated?.title ?? null,
@@ -1619,7 +1771,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       // Unauthenticated: record a denied audit event with an anonymous actor,
       // mirroring the send route's 401 convention, then reject. No state changes.
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "delete",
         requestId,
@@ -1628,19 +1780,19 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
     try {
-      ensureOwnedSession(sessionId, userId);
+      await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "delete",
           requestId,
@@ -1649,13 +1801,13 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
 
-    deleteAiChatSession(sessionId);
-    writeAuditEvent(request, {
+    await deleteAiChatSession(sessionId);
+    await writeAuditEvent(request, {
       actor: userId,
       action: "delete",
       requestId,
@@ -1678,7 +1830,7 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       // Unauthenticated: record a denied audit event with an anonymous actor,
       // mirroring the send route's 401 convention, then reject. No state changes.
       const error = new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED"));
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: "anonymous",
         action: "clear",
         requestId,
@@ -1687,19 +1839,20 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: error.errorClass,
       });
-      return sendRouteError(reply, error, requestId);
+      return sendRouteError(reply, error, request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     const sessionId = params.sessionId;
+    let ownedSession;
     try {
-      ensureOwnedSession(sessionId, userId);
+      ownedSession = await ensureOwnedSession(sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        writeAuditEvent(request, {
+        await writeAuditEvent(request, {
           actor: userId,
           action: "clear",
           requestId,
@@ -1708,25 +1861,25 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
           retryCount: 0,
           errorClass: error.errorClass,
         });
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
 
-    const updatedAt = nowMillis();
+    const updatedAt = Math.max(nowMillis(), ownedSession.updated_at + 1);
     try {
       // Remove all messages and touch `updated_at` atomically so the cleared
       // session reorders to the top of the recency-ordered list. The session
       // shell (id, title, model, user_id, created_at) is preserved.
-      runInTransaction(() => {
-        clearAiChatMessages(sessionId);
-        touchAiChatSession(sessionId, updatedAt);
+      await runInTransaction(async () => {
+        await clearAiChatMessages(sessionId);
+        await touchAiChatSession(sessionId, updatedAt);
       });
     } catch (error) {
       const wrapped = error instanceof AiChatRouteError
         ? error
         : new AiChatRouteError(500, "UPSTREAM_UNAVAILABLE", "Failed to clear session messages.", { errorClass: "CLEAR_FAILED" });
-      writeAuditEvent(request, {
+      await writeAuditEvent(request, {
         actor: userId,
         action: "clear",
         requestId,
@@ -1735,10 +1888,10 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
         retryCount: 0,
         errorClass: wrapped.errorClass,
       });
-      return sendRouteError(reply, wrapped, requestId);
+      return sendRouteError(reply, wrapped, request.log, "ai-chat", requestId);
     }
 
-    writeAuditEvent(request, {
+    await writeAuditEvent(request, {
       actor: userId,
       action: "clear",
       requestId,
@@ -1758,25 +1911,25 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
     const requestId = createRequestId();
     const userId = extractUserId(request);
     if (!userId) {
-      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), requestId);
+      return sendRouteError(reply, new AiChatRouteError(401, "UNAUTHORIZED", localizedMessage("UNAUTHORIZED")), request.log, "ai-chat", requestId);
     }
 
     const params = request.params as { sessionId?: string };
     if (!params.sessionId) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", "Missing sessionId path parameter."), request.log, "ai-chat", requestId);
     }
     try {
-      ensureOwnedSession(params.sessionId, userId);
+      await ensureOwnedSession(params.sessionId, userId);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
 
     const queryResult = paginationQuerySchema.safeParse(request.query);
     if (!queryResult.success) {
-      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), requestId);
+      return sendRouteError(reply, new AiChatRouteError(400, "VALIDATION_ERROR", queryResult.error.message), request.log, "ai-chat", requestId);
     }
 
     const limit = queryResult.data.limit;
@@ -1785,11 +1938,11 @@ export const aiChatRoutes: FastifyPluginAsync<AiChatRoutesOptions> = async (app,
       cursor = decodeMessageCursor(queryResult.data.cursor);
     } catch (error) {
       if (error instanceof AiChatRouteError) {
-        return sendRouteError(reply, error, requestId);
+        return sendRouteError(reply, error, request.log, "ai-chat", requestId);
       }
       throw error;
     }
-    const rows = listAiChatMessagesBySession(params.sessionId, userId, limit + 1, cursor);
+    const rows = await listAiChatMessagesBySession(params.sessionId, userId, limit + 1, cursor);
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const nextCursor = hasMore

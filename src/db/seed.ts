@@ -8,7 +8,7 @@
  * in a single transaction so that a partial seed never persists.
  */
 
-import type { AppConfig } from "../config.js";
+import type { AppConfig, CopilotImportModelFilter } from "../config.js";
 import type {
   ModelRow,
   ModelChainRow,
@@ -17,7 +17,7 @@ import type {
 } from "./types.js";
 import type { ChainModelEntry } from "../contracts.js";
 
-import { getDatabase } from "./index.js";
+import { runInTransaction } from "./transactions.js";
 import {
   insertModel,
   insertChain,
@@ -50,6 +50,11 @@ function serialisePrefixes(prefixes: string[]): string {
   return JSON.stringify(prefixes);
 }
 
+/** Serialise the copilot-import model filter object as a JSON string. */
+function serialiseModelFilter(filter: CopilotImportModelFilter): string {
+  return JSON.stringify(filter);
+}
+
 // ---------------------------------------------------------------------------
 // Task 3.1 — Seed function
 // ---------------------------------------------------------------------------
@@ -65,12 +70,10 @@ function serialisePrefixes(prefixes: string[]): string {
  * The whole operation runs inside a single transaction. On failure the
  * transaction is rolled back and the error propagates.
  */
-export function seedFromConfig(config: AppConfig): void {
-  const db = getDatabase();
+export async function seedFromConfig(config: AppConfig): Promise<void> {
   const now = nowSeconds();
 
-  db.exec("BEGIN TRANSACTION");
-  try {
+  await runInTransaction(async () => {
     // --- Models ---
     for (const model of config.models) {
       const row: ModelRow = {
@@ -94,9 +97,10 @@ export function seedFromConfig(config: AppConfig): void {
         status_changed_at: now,
         capabilities_json: null,
         max_input_tokens: model.maxInputTokens,
+        upstream_surface: model.upstreamSurface,
         updated_at: now,
       };
-      insertModel(row);
+      await insertModel(row);
     }
 
     // --- Chains + chain_models ---
@@ -123,7 +127,7 @@ export function seedFromConfig(config: AppConfig): void {
           }),
         );
 
-        insertChain(chainRow, chainModelRows);
+        await insertChain(chainRow, chainModelRows);
       }
     }
 
@@ -144,14 +148,18 @@ export function seedFromConfig(config: AppConfig): void {
       copilot_proxy_heartbeat_timeout_ms: config.copilotProxy?.heartbeatTimeoutMs ?? 10000,
       copilot_proxy_max_inflight_per_connection: config.copilotProxy?.maxInflightPerConnection ?? 4,
       copilot_proxy_allowed_prefixes: serialisePrefixes(config.copilotProxy?.allowedPrefixes ?? ["copilot-"]),
+      copilot_proxy_max_payload_bytes: config.copilotProxy?.maxPayloadBytes ?? 1_048_576,
+      workspace_enabled: boolToInt(config.workspace.enabled),
+      rate_limit_rpm: config.rateLimitRpm,
+      copilot_import_enabled: boolToInt(config.copilotImport?.enabled ?? false),
+      copilot_import_model_filter: serialiseModelFilter(config.copilotImport?.modelFilter ?? {}),
+      circuit_breaker_failure_threshold: config.circuitBreakerFailureThreshold,
+      circuit_breaker_cooldown_ms: config.circuitBreakerCooldownMs,
+      rate_limit_map_max_entries: config.rateLimitMapMaxEntries,
+      health_probe_quorum: config.healthProbeQuorum,
     };
-    insertGatewayConfig(gatewayConfigRow);
+    await insertGatewayConfig(gatewayConfigRow);
+  });
 
-    db.exec("COMMIT");
-    console.info("[seed] Database seeded from gateway.config.yaml");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Seeding failed: ${message}`);
-  }
+  console.info("[seed] Database seeded from gateway.config.yaml");
 }

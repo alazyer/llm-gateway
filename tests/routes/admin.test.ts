@@ -51,6 +51,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     status_reason: overrides.status_reason ?? "Seeded",
     status_changed_at: overrides.status_changed_at ?? now,
     capabilities_json: overrides.capabilities_json ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     updated_at: overrides.updated_at ?? now,
     ...overrides,
   };
@@ -95,6 +96,15 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     copilot_proxy_heartbeat_timeout_ms: overrides?.copilot_proxy_heartbeat_timeout_ms ?? 10000,
     copilot_proxy_max_inflight_per_connection: overrides?.copilot_proxy_max_inflight_per_connection ?? 4,
     copilot_proxy_allowed_prefixes: overrides?.copilot_proxy_allowed_prefixes ?? '["copilot-"]',
+    copilot_proxy_max_payload_bytes: overrides?.copilot_proxy_max_payload_bytes ?? 1048576,
+    workspace_enabled: overrides?.workspace_enabled ?? 0,
+    rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
+    copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
+    copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
+    circuit_breaker_failure_threshold: overrides?.circuit_breaker_failure_threshold ?? 5,
+    circuit_breaker_cooldown_ms: overrides?.circuit_breaker_cooldown_ms ?? 30000,
+    rate_limit_map_max_entries: overrides?.rate_limit_map_max_entries ?? 10000,
+    health_probe_quorum: overrides?.health_probe_quorum ?? "all",
   };
 }
 
@@ -133,30 +143,30 @@ outputModalities: ["text"],
   };
 }
 
-function seedTestData(): void {
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
-  insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance" }));
-  insertChain(
+async function seedTestData(): Promise<void> {
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
+  await insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance" }));
+  await insertChain(
     makeChain({ name: "fallback", status: "degraded", status_reason: "1 of 2 models inactive: offline-model" }),
     [
       makeChainModel({ chain_name: "fallback", position: 0, model_name: "deepseek-v4" }),
       makeChainModel({ chain_name: "fallback", position: 1, model_name: "offline-model" }),
     ],
   );
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-admin-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  seedTestData();
+  await runMigrations(db, allMigrations);
+  await seedTestData();
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -265,7 +275,7 @@ describe("POST /admin/models/:name/activate", () => {
       const body = response.json();
       expect(body.model.status).toBe("active");
 
-      const modelAfter = getModelByName("offline-model");
+      const modelAfter = await getModelByName("offline-model");
       expect(modelAfter!.status).toBe("active");
     } finally {
       await app.close();
@@ -281,7 +291,7 @@ describe("POST /admin/models/:name/activate", () => {
         headers: { "x-api-key": GATEWAY_AUTH_TOKEN },
       });
 
-      const chainAfter = getChainByName("fallback");
+      const chainAfter = await getChainByName("fallback");
       expect(chainAfter!.status).toBe("active");
     } finally {
       await app.close();
@@ -307,7 +317,7 @@ describe("POST /admin/models/:name/deactivate", () => {
       const body = response.json();
       expect(body.model.status).toBe("inactive");
 
-      const modelAfter = getModelByName("glm-5");
+      const modelAfter = await getModelByName("glm-5");
       expect(modelAfter!.status).toBe("inactive");
     } finally {
       await app.close();

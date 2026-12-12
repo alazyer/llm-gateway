@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { sql } from "drizzle-orm";
 
 import type { Migration } from "./index.js";
 
@@ -23,17 +23,18 @@ import type { Migration } from "./index.js";
 export const migration006ModelModalities: Migration = {
   version: 6,
   name: "model_modalities",
-  up(db: DatabaseSync): void {
-    db.exec(
-      "ALTER TABLE models ADD COLUMN input_modalities TEXT NOT NULL DEFAULT 'text'",
-    );
-    db.exec(
-      "ALTER TABLE models ADD COLUMN output_modalities TEXT NOT NULL DEFAULT 'text'",
-    );
+  async up(client) {
+
+    await client.run(sql`
+      ALTER TABLE models ADD COLUMN input_modalities TEXT NOT NULL DEFAULT 'text'
+    `);
+    await client.run(sql`
+      ALTER TABLE models ADD COLUMN output_modalities TEXT NOT NULL DEFAULT 'text'
+    `);
     // Backfill from the legacy boolean so already-configured image models keep
     // advertising image input without operator action.
-    db.exec(
-      "UPDATE models SET input_modalities = 'text,image' WHERE supports_image_input = 1",
-    );
+    await client.run(sql`
+      UPDATE models SET input_modalities = 'text,image' WHERE supports_image_input = 1
+    `);
   },
 };

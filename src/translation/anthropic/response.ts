@@ -146,3 +146,116 @@ export function mapChatFinishReasonToAnthropic(
 ): AnthropicStopReason | null {
   return mapFinishReason(finishReason);
 }
+
+// ---------------------------------------------------------------------------
+// Reverse direction: Anthropic Messages response → Chat Completions response.
+//
+// This is the inverse of {@link translateChatCompletionResponseToAnthropic}
+// (Task 5.1): an `anthropic-messages`-native upstream returns an
+// `AnthropicMessageResponse`, and a `chat-completions` client surface needs it
+// in Chat Completions shape. Best-effort field-level parity: text blocks are
+// joined into `message.content`; `tool_use` blocks become `tool_calls[]` with
+// `JSON.stringify(input)` as the arguments string (the forward direction
+// `JSON.parse`s it back); `stop_reason` maps through the reverse finish-reason
+// table.
+// ---------------------------------------------------------------------------
+
+/** Inverse of {@link mapFinishReason}: Anthropic stop_reason → CC finish_reason. */
+export function mapAnthropicStopReasonToChat(
+  stopReason: AnthropicStopReason | null,
+): string | null {
+  if (stopReason === null) {
+    return null;
+  }
+  switch (stopReason) {
+    case "end_turn":
+      return "stop";
+    case "max_tokens":
+      return "length";
+    case "tool_use":
+      return "tool_calls";
+    case "refusal":
+      return "content_filter";
+    case "stop_sequence":
+      return "stop";
+    case "pause_turn":
+      // No exact CC equivalent; treat as a normal stop.
+      return "stop";
+    default:
+      return "stop";
+  }
+}
+
+/**
+ * Translate an Anthropic Messages response into a Chat Completions response —
+ * the inverse of {@link translateChatCompletionResponseToAnthropic}. Used when
+ * an `anthropic-messages`-native upstream model answers a `chat-completions`
+ * client surface request.
+ */
+export function translateAnthropicResponseToChatCompletion(
+  response: AnthropicMessageResponse,
+  options: AnthropicResponseTranslationOptions = {},
+): ChatCompletionResponse {
+  if (!isRecord(response)) {
+    throw new Error("response must be an object.");
+  }
+
+  const id = expectString(response.id, "id");
+  const model = options.model ?? expectString(response.model, "model");
+  const contentBlocks = Array.isArray(response.content) ? response.content : [];
+
+  let text = "";
+  const toolCalls: ChatToolCall[] = [];
+  for (const [index, block] of contentBlocks.entries()) {
+    if (!isRecord(block)) {
+      throw new Error(`content[${index}] must be an object.`);
+    }
+    if (block.type === "text") {
+      const blockText = expectString(block.text, `content[${index}].text`);
+      text = text.length > 0 ? `${text}\n${blockText}` : blockText;
+    } else if (block.type === "tool_use") {
+      toolCalls.push({
+        id: expectString(block.id, `content[${index}].id`),
+        type: "function",
+        function: {
+          name: expectString(block.name, `content[${index}].name`),
+          arguments: JSON.stringify(block.input ?? {}),
+        },
+      });
+    }
+  }
+
+  const finishReason = mapAnthropicStopReasonToChat(
+    (response.stop_reason ?? null) as AnthropicStopReason | null,
+  );
+
+  const usage = isRecord(response.usage)
+    ? {
+        prompt_tokens: expectNumber(response.usage.input_tokens, "usage.input_tokens"),
+        completion_tokens: expectNumber(response.usage.output_tokens, "usage.output_tokens"),
+        total_tokens:
+          expectNumber(response.usage.input_tokens, "usage.input_tokens") +
+          expectNumber(response.usage.output_tokens, "usage.output_tokens"),
+      }
+    : undefined;
+
+  return {
+    id,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: "assistant",
+          content: text.length > 0 ? text : null,
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        },
+        finish_reason: finishReason,
+      },
+    ],
+    ...(usage ? { usage } : {}),
+  };
+}
+

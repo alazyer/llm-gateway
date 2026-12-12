@@ -2,7 +2,7 @@
   <div class="flex h-full flex-col gap-4">
     <section class="flex flex-col gap-3 rounded-2xl border border-white/70 bg-white/80 px-5 py-4 shadow-xl shadow-slate-950/5 backdrop-blur dark:border-white/10 dark:bg-white/5 sm:flex-row sm:items-center sm:justify-between">
       <div>
-        <h1 class="text-xl font-bold tracking-tight text-slate-950 dark:text-white">Web AI Chat</h1>
+        <h1 class="font-display text-xl font-bold tracking-tight text-slate-950 dark:text-white">Web AI Chat</h1>
         <p class="mt-0.5 text-sm text-slate-600 dark:text-slate-300">
           Chat with the gateway's configured model. Sessions persist across refresh.
         </p>
@@ -21,7 +21,15 @@
             </option>
           </select>
         </label>
-        <p class="hidden text-xs text-slate-500 dark:text-slate-400 sm:block">
+        <div v-if="selectedModelCaps.length" class="hidden items-center gap-1 sm:flex">
+          <span
+            v-for="cap in selectedModelCaps"
+            :key="cap.label"
+            class="cap-chip"
+            :class="cap.tone"
+          >{{ cap.label }}</span>
+        </div>
+        <p class="hidden text-xs text-slate-500 dark:text-slate-400 lg:block">
           Enter sends · Shift+Enter newline
         </p>
       </div>
@@ -236,7 +244,7 @@
                   ]"
                 >
                   <template v-if="entry.content.length > 0">
-                    {{ entry.content }}
+                    {{ entry.content }}<span v-if="entry.status === 'streaming'" class="stream-caret text-teal-500 dark:text-teal-400">▌</span>
                   </template>
                   <template v-else-if="entry.status === 'streaming'">
                     <span class="inline-flex items-center gap-2 text-slate-500 dark:text-slate-300">
@@ -287,12 +295,25 @@
                     </UButton>
                   </template>
                 </UAlert>
-                <p
-                  v-if="entry.role === 'assistant' && entry.requestId"
-                  class="text-xs text-slate-500 dark:text-slate-400"
+                <div
+                  v-if="entry.role === 'assistant' && (entry.requestId || entry.usage)"
+                  class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400"
                 >
-                  Request ID: <code>{{ entry.requestId }}</code>
-                </p>
+                  <span v-if="entry.usage" class="inline-flex items-center gap-1">
+                    <UIcon name="i-lucide-coins" class="size-3.5" />
+                    <template v-if="entry.usage.totalTokens != null">
+                      <span class="tabular-nums">{{ entry.usage.totalTokens }}</span> tokens
+                      <span class="text-slate-400 dark:text-slate-500">(</span><span class="tabular-nums">{{ entry.usage.inputTokens ?? "?" }}</span> in · <span class="tabular-nums">{{ entry.usage.outputTokens ?? "?" }}</span> out<span class="text-slate-400 dark:text-slate-500">)</span>
+                    </template>
+                    <template v-else>
+                      <span class="tabular-nums">{{ entry.usage.inputTokens ?? "?" }}</span> in ·
+                      <span class="tabular-nums">{{ entry.usage.outputTokens ?? "?" }}</span> out
+                    </template>
+                  </span>
+                  <span v-if="entry.requestId">
+                    Request ID: <code>{{ entry.requestId }}</code>
+                  </span>
+                </div>
               </div>
             </div>
           </template>
@@ -535,6 +556,7 @@ interface ChatMessageEntry {
   errorTitle?: string;
   errorMessage?: string;
   retryable?: boolean;
+  usage?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
 }
 
 const api = useGatewayApi();
@@ -603,6 +625,19 @@ const activeModelSupportsImage = computed(() =>
 const hasIncompatibleAttachment = computed(() =>
   computeHasIncompatibleAttachment(attachments.value, activeModelSupportsImage.value),
 );
+
+// Capability chips for the currently-selected model — surfaced next to the
+// picker so a user can see tools/stream/vision support before sending.
+const selectedModelCaps = computed<{ label: string; tone: string }[]>(() => {
+  const model = models.value.find((m) => m.id === selectedModelId.value);
+  if (!model) return [];
+  const caps: { label: string; tone: string }[] = [];
+  if (model.supportsToolCalls) caps.push({ label: "tools", tone: "cap-tools" });
+  if (model.supportsStreaming) caps.push({ label: "stream", tone: "cap-stream" });
+  const nonText = model.inputModalities.filter((m) => m !== "text");
+  for (const m of nonText) caps.push({ label: `${m} in`, tone: "cap-vision" });
+  return caps;
+});
 
 // Message log element for auto-scroll.
 const messageLogEl = ref<HTMLElement | null>(null);
@@ -1132,6 +1167,8 @@ async function sendMessage(): Promise<void> {
           if (event.requestId) {
             assistantEntry.requestId = event.requestId;
           }
+          // Surface the token accounting returned at stream completion.
+          assistantEntry.usage = event.usage;
           lastFailedPrompt.value = "";
           ariaAnnouncement.value = "Chat response completed.";
         },

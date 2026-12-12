@@ -2,23 +2,24 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { sql } from "drizzle-orm";
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 
-import { openDatabase, closeDatabase, getDatabase } from "../src/db/index.js";
+import { openDatabase, closeDatabase, getDatabase, getRawSqlClient, type DrizzleDb } from "../src/db/index.js";
 import { runMigrations, getCurrentVersion, type Migration } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import type { ModelRow, ModelChainRow, ChainModelRow, GatewayConfigRow, SchemaMigrationRow } from "../src/db/types.js";
 
 let tempDir: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   // Ensure no lingering connection from a previous test.
-  closeDatabase();
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-db-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -84,99 +85,103 @@ describe("Database connection", () => {
     expect(() => closeDatabase()).not.toThrow();
   });
 
-  it("enables WAL mode", () => {
+  it("enables WAL mode", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "wal.db") });
-    const row = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+    const row = (await getRawSqlClient().get(sql`PRAGMA journal_mode`)) as { journal_mode: string };
     expect(row.journal_mode).toBe("wal");
   });
 
-  it("enables foreign keys", () => {
+  it("enables foreign keys", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fk.db") });
-    const row = db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
+    const row = (await getRawSqlClient().get(sql`PRAGMA foreign_keys`)) as { foreign_keys: number };
     expect(row.foreign_keys).toBe(1);
   });
 });
 
 describe("Migration runner", () => {
-  it("reports version 0 for a fresh database without schema_migrations", () => {
+  it("reports version 0 for a fresh database without schema_migrations", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fresh.db") });
-    expect(getCurrentVersion(db)).toBe(0);
+    expect(await getCurrentVersion(db)).toBe(0);
   });
 
-  it("applies all pending migrations from scratch", () => {
+  it("applies all pending migrations from scratch", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "migrate.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const version = getCurrentVersion(db);
+    const version = await getCurrentVersion(db);
     expect(version).toBe(allMigrations[allMigrations.length - 1]!.version);
   });
 
-  it("creates the schema_migrations table during initial migration", () => {
+  it("creates the schema_migrations table during initial migration", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "schema-mig.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const tableCheck = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
-      .get();
+    const tableCheck = await getRawSqlClient().get(
+      sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`,
+    );
     expect(tableCheck).toBeDefined();
   });
 
-  it("records each applied migration version", () => {
+  it("records each applied migration version", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "versions.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const rows = db.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as SchemaMigrationRow[];
+    const rows = (await getRawSqlClient().all(
+      sql`SELECT version FROM schema_migrations ORDER BY version`,
+    )) as SchemaMigrationRow[];
     const versions = rows.map((r) => r.version);
     const expected = allMigrations.map((m) => m.version);
     expect(versions).toEqual(expected);
   });
 
-  it("does not re-apply already-applied migrations", () => {
+  it("does not re-apply already-applied migrations", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "idempotent.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     // Running again should be a no-op (no error, same version).
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const rows = db.prepare("SELECT COUNT(*) AS cnt FROM schema_migrations").get() as unknown as { cnt: number };
+    const rows = (await getRawSqlClient().get(
+      sql`SELECT COUNT(*) AS cnt FROM schema_migrations`,
+    )) as unknown as { cnt: number };
     expect(rows.cnt).toBe(allMigrations.length);
   });
 
-  it("rolls back a failed migration and throws", () => {
+  it("rolls back a failed migration and throws", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "fail.db") });
 
     // Apply the first real migration so we have schema_migrations.
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
     // Now add a migration that will fail.
     const badMigration: Migration = {
       version: 999,
       name: "will_fail",
-      up() {
+      async up() {
         throw new Error("Intentional failure");
       },
     };
 
-    expect(() => runMigrations(db, [...allMigrations, badMigration])).toThrow(
+    await expect(runMigrations(db, [...allMigrations, badMigration])).rejects.toThrow(
       "Migration 999 (will_fail) failed",
     );
 
     // The bad migration version should NOT be recorded.
-    const exists = db
-      .prepare("SELECT 1 FROM schema_migrations WHERE version = 999")
-      .get();
+    const exists = await getRawSqlClient().get(
+      sql`SELECT 1 FROM schema_migrations WHERE version = 999`,
+    );
     expect(exists).toBeUndefined();
   });
 });
 
 describe("Initial schema (migration 001)", () => {
-  it("creates all expected tables", () => {
+  it("creates all expected tables", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "tables.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-      .all() as { name: string }[];
+    const tables = (await getRawSqlClient().all(
+      sql`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`,
+    )) as { name: string }[];
     const tableNames = tables.map((t) => t.name);
 
     expect(tableNames).toContain("schema_migrations");
@@ -186,11 +191,13 @@ describe("Initial schema (migration 001)", () => {
     expect(tableNames).toContain("gateway_config");
   });
 
-  it("models table has the correct columns", () => {
+  it("models table has the correct columns", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "models-cols.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const columns = db.prepare("PRAGMA table_info(models)").all() as { name: string; notnull: number; dflt_value: unknown; pk: number }[];
+    const columns = (await getRawSqlClient().all(
+      sql`PRAGMA table_info(models)`,
+    )) as { name: string; notnull: number; dflt_value: unknown; pk: number }[];
     const colByName = new Map(columns.map((c) => [c.name, c]));
 
     // Primary key
@@ -213,11 +220,13 @@ describe("Initial schema (migration 001)", () => {
     expect(colByName.get("unknown_field_mode")?.dflt_value).toBe("'warn'");
   });
 
-  it("model_chains table has the correct columns", () => {
+  it("model_chains table has the correct columns", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "chains-cols.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const columns = db.prepare("PRAGMA table_info(model_chains)").all() as { name: string; notnull: number; pk: number }[];
+    const columns = (await getRawSqlClient().all(
+      sql`PRAGMA table_info(model_chains)`,
+    )) as { name: string; notnull: number; pk: number }[];
     const colByName = new Map(columns.map((c) => [c.name, c]));
 
     expect(colByName.get("name")?.pk).toBe(1);
@@ -228,11 +237,13 @@ describe("Initial schema (migration 001)", () => {
     expect(colByName.get("updated_at")?.notnull).toBe(1);
   });
 
-  it("chain_models table has foreign keys and composite primary key", () => {
+  it("chain_models table has foreign keys and composite primary key", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "chain-models-fk.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const columns = db.prepare("PRAGMA table_info(chain_models)").all() as { name: string; notnull: number; pk: number }[];
+    const columns = (await getRawSqlClient().all(
+      sql`PRAGMA table_info(chain_models)`,
+    )) as { name: string; notnull: number; pk: number }[];
     const colByName = new Map(columns.map((c) => [c.name, c]));
 
     // Composite PK: (chain_name, position)
@@ -240,26 +251,34 @@ describe("Initial schema (migration 001)", () => {
     expect(colByName.get("position")?.pk).toBe(2);
 
     // Foreign keys
-    const fks = db.prepare("PRAGMA foreign_key_list(chain_models)").all() as { table: string; from: string; to: string }[];
+    const fks = (await getRawSqlClient().all(
+      sql`PRAGMA foreign_key_list(chain_models)`,
+    )) as { table: string; from: string; to: string }[];
     const fkTables = fks.map((fk) => fk.table);
     expect(fkTables).toContain("model_chains");
     expect(fkTables).toContain("models");
   });
 
-  it("gateway_config table is a singleton (CHECK id = 1)", () => {
+  it("gateway_config table is a singleton (CHECK id = 1)", async () => {
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "gw-config.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
 
-    const columns = db.prepare("PRAGMA table_info(gateway_config)").all() as { name: string }[];
+    const columns = (await getRawSqlClient().all(
+      sql`PRAGMA table_info(gateway_config)`,
+    )) as { name: string }[];
     const colNames = columns.map((c) => c.name);
     expect(colNames).toContain("id");
     expect(colNames).toContain("default_model");
     expect(colNames).toContain("copilot_proxy_allowed_prefixes");
 
-    // Verify the CHECK constraint by inserting a row with id=2
-    expect(() => {
-      db.exec("INSERT INTO gateway_config (id) VALUES (2)");
-    }).toThrow();
+    // Verify the CHECK constraint by inserting a row with id=2. Drizzle's
+    // better-sqlite3 session throws synchronously (not as a rejected promise),
+    // so wrap the call in an async function to assert it rejects.
+    await expect(
+      (async () => {
+        await getRawSqlClient().run(sql`INSERT INTO gateway_config (id) VALUES (2)`);
+      })(),
+    ).rejects.toThrow();
   });
 });
 

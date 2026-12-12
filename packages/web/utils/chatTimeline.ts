@@ -25,6 +25,7 @@ export interface ChatTimelineEntry {
   errorTitle?: string;
   errorMessage?: string;
   retryable?: boolean;
+  usage?: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
 }
 
 /**
@@ -42,6 +43,7 @@ export function historyMessageToEntry(message: AiChatHistoryMessage): ChatTimeli
     status: message.status,
     model: message.model,
     requestId: message.requestId ?? undefined,
+    usage: message.usage ?? null,
   };
 }
 

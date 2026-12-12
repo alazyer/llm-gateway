@@ -4,7 +4,7 @@
 
     <div class="relative grid w-full max-w-5xl items-center gap-8 lg:grid-cols-[1.05fr_0.95fr]">
       <section class="hidden lg:block">
-        <h1 class="max-w-xl text-5xl font-bold tracking-tight text-slate-950 dark:text-white">
+        <h1 class="font-display max-w-xl text-5xl font-bold tracking-tight text-slate-950 dark:text-white">
           Control your model fleet from one calm cockpit.
         </h1>
         <p class="mt-5 max-w-lg text-lg text-slate-600 dark:text-slate-300">
@@ -41,14 +41,25 @@
             aria-hidden="true"
           >
 
-          <UFormField label="Auth token" name="token">
+          <UFormField label="Admin token" name="token">
             <UInput
               v-model="state.token"
               icon="i-lucide-key-round"
               type="password"
               size="xl"
-              placeholder="Paste gateway auth token"
+              placeholder="Paste admin or gateway token"
               autocomplete="current-password"
+            />
+          </UFormField>
+
+          <UFormField label="Gateway token (optional)" name="dataToken" description="For chat when gateway and admin tokens differ. Leave blank for a shared token.">
+            <UInput
+              v-model="state.dataToken"
+              icon="i-lucide-key-round"
+              type="password"
+              size="xl"
+              placeholder="Paste gateway token for chat"
+              autocomplete="off"
             />
           </UFormField>
 
@@ -66,7 +77,7 @@
         </UForm>
 
         <p class="mt-6 text-center text-xs text-slate-500 dark:text-slate-400">
-          Token stays in memory for this browser session and is sent as a bearer token.
+          Tokens stay in memory for this browser session and are sent as bearer tokens.
         </p>
       </UCard>
     </div>
@@ -74,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { clearGatewayAuthToken, getGatewayAuthToken, setGatewayAuthToken } from "~/utils/authToken";
+import { clearGatewayAuthToken, getGatewayAuthToken, setDataAuthToken, setGatewayAuthToken } from "~/utils/authToken";
 
 const highlights = [
   { label: "Health", copy: "Live status at a glance", icon: "i-lucide-activity" },
@@ -82,7 +93,7 @@ const highlights = [
   { label: "Chains", copy: "Tune fallback routing", icon: "i-lucide-route" },
 ];
 
-const state = reactive({ token: "" });
+const state = reactive({ token: "", dataToken: "" });
 const loading = ref(false);
 const error = ref("");
 
@@ -99,6 +110,7 @@ async function onSubmit() {
   try {
     const token = state.token.trim();
     setGatewayAuthToken(token);
+    setDataAuthToken(state.dataToken.trim() || null);
     // Verify token by calling a lightweight endpoint
     await api.getStatus();
     navigateTo("/");

@@ -14,13 +14,13 @@ import { insertModel } from "../src/db/repository.js";
 
 let tempDir: string;
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = mkdtempSync(join(tmpdir(), "llm-gateway-chain-config-"));
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -68,7 +68,7 @@ const TWO_MODELS_YAML = `models:
 `;
 
 describe("model_chains config", () => {
-  it("falls back to database models when YAML omits models", () => {
+  it("falls back to database models when YAML omits models", async () => {
     const seedPath = join(tempDir, "seed-gateway.config.yaml");
     const fallbackPath = join(tempDir, "fallback-gateway.config.yaml");
     const dbPath = join(tempDir, "runtime-fallback.db");
@@ -93,8 +93,8 @@ model_chains:
     const seeded = loadConfig({ ...BASE_ENV, GATEWAY_CONFIG_PATH: seedPath, GATEWAY_DB_PATH: dbPath });
 
     openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath });
-    runMigrations(openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath }), allMigrations);
-    seedFromConfig(seeded);
+    await runMigrations(openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath }), allMigrations);
+    await seedFromConfig(seeded);
 
     const runtimeLoaded = loadConfigForRuntime({
       ...BASE_ENV,
@@ -102,7 +102,7 @@ model_chains:
       GATEWAY_DB_PATH: dbPath,
     });
 
-    const config = applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
+    const config = await applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
       ...BASE_ENV,
       GATEWAY_DB_PATH: dbPath,
     });
@@ -112,7 +112,7 @@ model_chains:
     expect(config.upstreamBaseUrl).toBe("https://provider-a.example/v1");
   });
 
-  it("ignores copilot-proxy rows when models fallback reads persisted catalog", () => {
+  it("ignores copilot-proxy rows when models fallback reads persisted catalog", async () => {
     const seedPath = join(tempDir, "seed-gateway.config.yaml");
     const fallbackPath = join(tempDir, "fallback-gateway.config.yaml");
     const dbPath = join(tempDir, "runtime-fallback.db");
@@ -137,10 +137,10 @@ model_chains:
     const seeded = loadConfig({ ...BASE_ENV, GATEWAY_CONFIG_PATH: seedPath, GATEWAY_DB_PATH: dbPath });
 
     const db = openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath });
-    runMigrations(db, allMigrations);
-    seedFromConfig(seeded);
+    await runMigrations(db, allMigrations);
+    await seedFromConfig(seeded);
 
-    insertModel({
+    await insertModel({
       name: "u0047928-auto",
       upstream_model: "u0047928-auto",
       base_url: "",
@@ -160,6 +160,7 @@ model_chains:
       status_reason: "Copilot proxy registered",
       status_changed_at: 1_718_000_111,
       capabilities_json: null,
+      upstream_surface: "chat-completions",
       updated_at: 1_718_000_111,
     });
 
@@ -169,7 +170,7 @@ model_chains:
       GATEWAY_DB_PATH: dbPath,
     });
 
-    const config = applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
+    const config = await applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
       ...BASE_ENV,
       GATEWAY_DB_PATH: dbPath,
     });
@@ -178,7 +179,7 @@ model_chains:
     expect(config.models.map((model) => model.name).sort()).toEqual(["glm-5.1", "gpt-5"]);
   });
 
-  it("falls back to database model_chains when YAML omits model_chains", () => {
+  it("falls back to database model_chains when YAML omits model_chains", async () => {
     const seedPath = join(tempDir, "seed-gateway.config.yaml");
     const fallbackPath = join(tempDir, "fallback-gateway.config.yaml");
     const dbPath = join(tempDir, "runtime-fallback.db");
@@ -205,8 +206,8 @@ models:
     const seeded = loadConfig({ ...BASE_ENV, GATEWAY_CONFIG_PATH: seedPath, GATEWAY_DB_PATH: dbPath });
 
     openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath });
-    runMigrations(openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath }), allMigrations);
-    seedFromConfig(seeded);
+    await runMigrations(openDatabase({ ...BASE_ENV, GATEWAY_DB_PATH: dbPath }), allMigrations);
+    await seedFromConfig(seeded);
 
     const runtimeLoaded = loadConfigForRuntime({
       ...BASE_ENV,
@@ -214,7 +215,7 @@ models:
       GATEWAY_DB_PATH: dbPath,
     });
 
-    const config = applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
+    const config = await applyDatabaseFallbackConfig(runtimeLoaded.config, runtimeLoaded.sourcePresence, {
       ...BASE_ENV,
       GATEWAY_DB_PATH: dbPath,
     });

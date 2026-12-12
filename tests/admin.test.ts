@@ -2,15 +2,16 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
-import type { AppConfig } from "../src/config.js";
+import { loadConfigForRuntime, type AppConfig } from "../src/config.js";
 import { openDatabase, closeDatabase } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrations/index.js";
 import { allMigrations } from "../src/db/migrations/all.js";
 import type { ModelRow, GatewayConfigRow } from "../src/db/types.js";
 import { insertModel, insertGatewayConfig } from "../src/db/repository.js";
+import { applyDatabaseFallbackConfig } from "../src/runtime-config.js";
 
 // ---------------------------------------------------------------------------
 // Fail-closed admin guard + Zod body validation (auth-hardening)
@@ -41,6 +42,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     status_reason: overrides.status_reason ?? "Seeded",
     status_changed_at: overrides.status_changed_at ?? now,
     capabilities_json: overrides.capabilities_json ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     updated_at: overrides.updated_at ?? now,
     ...overrides,
   };
@@ -63,6 +65,15 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     copilot_proxy_heartbeat_timeout_ms: overrides?.copilot_proxy_heartbeat_timeout_ms ?? 10000,
     copilot_proxy_max_inflight_per_connection: overrides?.copilot_proxy_max_inflight_per_connection ?? 4,
     copilot_proxy_allowed_prefixes: overrides?.copilot_proxy_allowed_prefixes ?? '["copilot-"]',
+    copilot_proxy_max_payload_bytes: overrides?.copilot_proxy_max_payload_bytes ?? 1048576,
+    workspace_enabled: overrides?.workspace_enabled ?? 0,
+    rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
+    copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
+    copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
+    circuit_breaker_failure_threshold: overrides?.circuit_breaker_failure_threshold ?? 5,
+    circuit_breaker_cooldown_ms: overrides?.circuit_breaker_cooldown_ms ?? 30000,
+    rate_limit_map_max_entries: overrides?.rate_limit_map_max_entries ?? 10000,
+    health_probe_quorum: overrides?.health_probe_quorum ?? "all",
   };
 }
 
@@ -102,17 +113,17 @@ function baseConfig(token: string | undefined): AppConfig {
   };
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-admin-hardening-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+  await runMigrations(db, allMigrations);
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -224,6 +235,7 @@ describe("Admin fail-closed guard — valid token reaches the handler", () => {
         url: "/admin/models",
         headers: { "x-api-key": GATEWAY_AUTH_TOKEN },
       });
+
       expect(response.statusCode).toBe(200);
     } finally {
       await app.close();
@@ -262,6 +274,98 @@ describe("Admin fail-closed guard — valid token reaches the handler", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("separate admin credential", () => {
+  for (const workspaceEnabled of [false, true]) {
+    it(`separates admin and inference access with workspace ${workspaceEnabled ? "enabled" : "disabled"}`, async () => {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+        id: "completion", object: "chat.completion", created: 1, model: "glm-5",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+      }), { status: 200, headers: { "content-type": "application/json" } }));
+      const app = createApp({
+        config: {
+          ...baseConfig("data-secret"),
+          adminAuthToken: "admin-secret",
+          workspace: { enabled: workspaceEnabled },
+        },
+        fetchFn: fetchMock as typeof fetch,
+      });
+      try {
+        for (const method of ["GET", "POST"] as const) {
+          const denied = await app.inject({
+            method, url: "/admin/models",
+            headers: { authorization: "Bearer data-secret" },
+          });
+          expect(denied.statusCode).toBe(403);
+        }
+        expect((await app.inject({
+          method: "GET", url: "/admin/models",
+          headers: { authorization: "Bearer admin-secret" },
+        })).statusCode).toBe(200);
+        expect((await app.inject({
+          method: "POST", url: "/admin/models", payload: {},
+          headers: { authorization: "Bearer admin-secret" },
+        })).statusCode).toBe(400);
+        if (workspaceEnabled) {
+          expect((await app.inject({
+            method: "GET", url: "/admin/workspaces",
+            headers: { authorization: "Bearer admin-secret" },
+          })).statusCode).toBe(200);
+        }
+        expect((await app.inject({
+          method: "POST", url: "/v1/responses", payload: { input: "hi" },
+          headers: { "x-api-key": "admin-secret" },
+        })).statusCode).toBe(401);
+        expect((await app.inject({
+          method: "POST", url: "/v1/responses", payload: { input: "hi" },
+          headers: { "x-api-key": "data-secret" },
+        })).statusCode).toBe(200);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
+  it("supports an admin token without opening admin access to anonymous callers", async () => {
+    const app = createApp({ config: { ...baseConfig(undefined), adminAuthToken: "admin-secret" } });
+    try {
+      expect((await app.inject({ method: "GET", url: "/admin/models" })).statusCode).toBe(403);
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "admin-secret" },
+      })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("preserves the separate credential through the database-backed startup path", async () => {
+    const env = Object.fromEntries([
+      ["ADMIN_AUTH_TOKEN", "admin-secret"],
+      ["GW_AUTH_TOKEN", "data-secret"],
+      ["API_KEY", "upstream-secret"],
+    ]);
+    const loaded = loadConfigForRuntime(env);
+    const config = await applyDatabaseFallbackConfig(loaded.config, loaded.sourcePresence, env);
+    const app = createApp({ config });
+    try {
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "admin-secret" },
+      })).statusCode).toBe(200);
+      expect((await app.inject({
+        method: "GET", url: "/admin/models", headers: { "x-api-key": "data-secret" },
+      })).statusCode).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects identical configured admin and gateway credentials", () => {
+    expect(() => createApp({
+      config: { ...baseConfig("same-secret"), adminAuthToken: "same-secret" },
+    })).toThrow("ADMIN_AUTH_TOKEN must differ");
   });
 });
 

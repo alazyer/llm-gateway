@@ -49,6 +49,7 @@ function makeModel(overrides: Partial<ModelRow> & { name: string }): ModelRow {
     status_reason: overrides.status_reason ?? "Seeded",
     status_changed_at: overrides.status_changed_at ?? Math.floor(Date.now() / 1000),
     capabilities_json: overrides.capabilities_json ?? null,
+    upstream_surface: overrides.upstream_surface ?? "chat-completions",
     updated_at: overrides.updated_at ?? Math.floor(Date.now() / 1000),
     ...overrides,
   };
@@ -95,6 +96,15 @@ function makeGatewayConfig(overrides?: Partial<GatewayConfigRow>): GatewayConfig
     copilot_proxy_heartbeat_timeout_ms: overrides?.copilot_proxy_heartbeat_timeout_ms ?? 10000,
     copilot_proxy_max_inflight_per_connection: overrides?.copilot_proxy_max_inflight_per_connection ?? 4,
     copilot_proxy_allowed_prefixes: overrides?.copilot_proxy_allowed_prefixes ?? '["copilot-"]',
+    copilot_proxy_max_payload_bytes: overrides?.copilot_proxy_max_payload_bytes ?? 1048576,
+    workspace_enabled: overrides?.workspace_enabled ?? 0,
+    rate_limit_rpm: overrides?.rate_limit_rpm ?? 0,
+    copilot_import_enabled: overrides?.copilot_import_enabled ?? 0,
+    copilot_import_model_filter: overrides?.copilot_import_model_filter ?? "{}",
+    circuit_breaker_failure_threshold: overrides?.circuit_breaker_failure_threshold ?? 5,
+    circuit_breaker_cooldown_ms: overrides?.circuit_breaker_cooldown_ms ?? 30000,
+    rate_limit_map_max_entries: overrides?.rate_limit_map_max_entries ?? 10000,
+    health_probe_quorum: overrides?.health_probe_quorum ?? "all",
   };
 }
 
@@ -135,23 +145,23 @@ outputModalities: ["text"],
 }
 
 /** Seed the temp database with sample data. */
-function seedTestData(): void {
-  insertModel(makeModel({ name: "glm-5", status: "active" }));
-  insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
-  insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance", source: "copilot-proxy" }));
-  insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
+async function seedTestData(): Promise<void> {
+  await insertModel(makeModel({ name: "glm-5", status: "active" }));
+  await insertModel(makeModel({ name: "deepseek-v4", status: "active" }));
+  await insertModel(makeModel({ name: "offline-model", status: "inactive", status_reason: "Maintenance", source: "copilot-proxy" }));
+  await insertGatewayConfig(makeGatewayConfig({ default_model: "glm-5" }));
 }
 
-beforeEach(() => {
-  closeDatabase();
+beforeEach(async () => {
+  await closeDatabase();
   tempDir = join(tmpdir(), `llm-gateway-crud-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-  runMigrations(db, allMigrations);
-  seedTestData();
+  await runMigrations(db, allMigrations);
+  await seedTestData();
 });
 
-afterEach(() => {
-  closeDatabase();
+afterEach(async () => {
+  await closeDatabase();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -187,7 +197,7 @@ describe("POST /admin/models", () => {
       expect(body.model.api_key_env).toBe("NEW_MODEL_KEY");
 
       // Verify in database
-      const dbModel = getModelByName("new-model");
+      const dbModel = await getModelByName("new-model");
       expect(dbModel).toBeDefined();
       expect(dbModel!.upstream_model).toBe("new-model-v1");
     } finally {
@@ -213,7 +223,7 @@ describe("POST /admin/models", () => {
       });
       expect(created.statusCode).toBe(201);
       expect(created.json().model.max_input_tokens).toBe(200_000);
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(200_000);
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBe(200_000);
 
       // Update to a different window.
       const updated = await app.inject({
@@ -224,7 +234,7 @@ describe("POST /admin/models", () => {
       });
       expect(updated.statusCode).toBe(200);
       expect(updated.json().model.max_input_tokens).toBe(64_000);
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBe(64_000);
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBe(64_000);
 
       // Clear it back to unknown (null).
       const cleared = await app.inject({
@@ -235,7 +245,7 @@ describe("POST /admin/models", () => {
       });
       expect(cleared.statusCode).toBe(200);
       expect(cleared.json().model.max_input_tokens).toBeNull();
-      expect(getModelByName("ctx-model")!.max_input_tokens).toBeNull();
+      expect((await getModelByName("ctx-model"))!.max_input_tokens).toBeNull();
     } finally {
       await app.close();
     }
@@ -326,7 +336,7 @@ describe("PUT /admin/models/:name", () => {
       expect(body.model.owned_by).toBe("updated-org");
 
       // Verify in database
-      const dbModel = getModelByName("glm-5");
+      const dbModel = await getModelByName("glm-5");
       expect(dbModel!.upstream_model).toBe("glm-5-v2");
     } finally {
       await app.close();
@@ -335,7 +345,7 @@ describe("PUT /admin/models/:name", () => {
 
   it("triggers chain recalculation when status changes", async () => {
     // Set up a chain that references deepseek-v4
-    insertChain(
+    await insertChain(
       makeChain({ name: "test-chain", status: "active" }),
       [makeChainModel({ chain_name: "test-chain", position: 0, model_name: "deepseek-v4" })],
     );
@@ -353,7 +363,7 @@ describe("PUT /admin/models/:name", () => {
       expect(response.json().model.status).toBe("inactive");
 
       // Chain should now be inactive (all models inactive or none active)
-      const chain = getChainByName("test-chain");
+      const chain = await getChainByName("test-chain");
       expect(chain!.status).toBe("inactive");
     } finally {
       await app.close();
@@ -375,6 +385,23 @@ describe("PUT /admin/models/:name", () => {
       await app.close();
     }
   });
+
+  it("returns 400 when update payload has no fields", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: "/admin/models/glm-5",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.type).toBe("invalid_request_error");
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -384,7 +411,7 @@ describe("PUT /admin/models/:name", () => {
 describe("DELETE /admin/models/:name", () => {
   it("deletes a model and returns affected chains", async () => {
     // Create a chain that references deepseek-v4
-    insertChain(
+    await insertChain(
       makeChain({ name: "chain-with-deepseek", status: "active" }),
       [makeChainModel({ chain_name: "chain-with-deepseek", position: 0, model_name: "deepseek-v4" })],
     );
@@ -403,11 +430,11 @@ describe("DELETE /admin/models/:name", () => {
       expect(body.affected_chains).toContain("chain-with-deepseek");
 
       // Verify model is gone
-      const dbModel = getModelByName("deepseek-v4");
+      const dbModel = await getModelByName("deepseek-v4");
       expect(dbModel).toBeNull();
 
       // Chain should have been recalculated (now has no active models)
-      const chain = getChainByName("chain-with-deepseek");
+      const chain = await getChainByName("chain-with-deepseek");
       expect(chain!.status).toBe("inactive");
     } finally {
       await app.close();
@@ -569,7 +596,7 @@ describe("POST /admin/chains", () => {
       expect(body.chain.models[1].timeout_ms).toBe(10000);
 
       // Verify in database
-      const dbChain = getChainByName("my-chain");
+      const dbChain = await getChainByName("my-chain");
       expect(dbChain).toBeDefined();
     } finally {
       await app.close();
@@ -634,7 +661,7 @@ describe("POST /admin/chains", () => {
   });
 
   it("returns 409 when chain already exists", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "existing-chain" }),
       [makeChainModel({ chain_name: "existing-chain", position: 0, model_name: "glm-5" })],
     );
@@ -680,6 +707,69 @@ describe("POST /admin/chains", () => {
       await app.close();
     }
   });
+
+  it("returns 409 when chain name collides with an existing model or model name collides with a chain", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      // Creating a chain with the same name as existing model "glm-5"
+      const chainCollision = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "glm-5",
+          models: [{ model_name: "glm-5" }],
+        },
+      });
+      expect(chainCollision.statusCode).toBe(409);
+
+      // Create a valid chain "smart-route", then attempt to create a model "chain-smart-route"
+      const createdChain = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "smart-route",
+          models: [{ model_name: "glm-5" }],
+        },
+      });
+      expect(createdChain.statusCode).toBe(201);
+
+      const modelCollision = await app.inject({
+        method: "POST",
+        url: "/admin/models",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "chain-smart-route",
+          upstream_model: "v1",
+          base_url: "https://api.example.com",
+          api_key_env: "SOME_KEY",
+        },
+      });
+      expect(modelCollision.statusCode).toBe(409);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 400 when chain references another chain (chain nesting)", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/admin/chains",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          name: "outer-chain",
+          models: [{ model_name: "chain-inner" }],
+        },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.message).toContain("Chain nesting is not supported");
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -688,7 +778,7 @@ describe("POST /admin/chains", () => {
 
 describe("PUT /admin/chains/:name", () => {
   it("updates chain-level fields", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "update-me", timeout_ms: 30000 }),
       [makeChainModel({ chain_name: "update-me", position: 0, model_name: "glm-5" })],
     );
@@ -710,7 +800,7 @@ describe("PUT /admin/chains/:name", () => {
   });
 
   it("replaces model membership", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "swap-models" }),
       [makeChainModel({ chain_name: "swap-models", position: 0, model_name: "glm-5" })],
     );
@@ -756,7 +846,7 @@ describe("PUT /admin/chains/:name", () => {
   });
 
   it("returns 400 when referencing non-existent model in update", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "bad-update" }),
       [makeChainModel({ chain_name: "bad-update", position: 0, model_name: "glm-5" })],
     );
@@ -777,6 +867,28 @@ describe("PUT /admin/chains/:name", () => {
       await app.close();
     }
   });
+
+  it("returns 400 when chain update payload has no fields", async () => {
+    await insertChain(
+      makeChain({ name: "noop-update" }),
+      [makeChainModel({ chain_name: "noop-update", position: 0, model_name: "glm-5" })],
+    );
+
+    const app = createApp({ config: baseConfig() });
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: "/admin/chains/noop-update",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {},
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.type).toBe("invalid_request_error");
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -785,7 +897,7 @@ describe("PUT /admin/chains/:name", () => {
 
 describe("DELETE /admin/chains/:name", () => {
   it("deletes a chain", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "delete-me" }),
       [makeChainModel({ chain_name: "delete-me", position: 0, model_name: "glm-5" })],
     );
@@ -802,7 +914,7 @@ describe("DELETE /admin/chains/:name", () => {
       expect(response.json().message).toContain("deleted successfully");
 
       // Verify chain is gone
-      const dbChain = getChainByName("delete-me");
+      const dbChain = await getChainByName("delete-me");
       expect(dbChain).toBeNull();
     } finally {
       await app.close();
@@ -831,11 +943,11 @@ describe("DELETE /admin/chains/:name", () => {
 
 describe("GET /admin/chains — query filters", () => {
   it("filters by status", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "active-chain", status: "active" }),
       [makeChainModel({ chain_name: "active-chain", position: 0, model_name: "glm-5" })],
     );
-    insertChain(
+    await insertChain(
       makeChain({ name: "inactive-chain", status: "inactive" }),
       [makeChainModel({ chain_name: "inactive-chain", position: 0, model_name: "offline-model" })],
     );
@@ -858,11 +970,11 @@ describe("GET /admin/chains — query filters", () => {
   });
 
   it("filters by source (matches chains containing a model with that source)", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "copilot-chain" }),
       [makeChainModel({ chain_name: "copilot-chain", position: 0, model_name: "offline-model" })],
     );
-    insertChain(
+    await insertChain(
       makeChain({ name: "static-chain" }),
       [makeChainModel({ chain_name: "static-chain", position: 0, model_name: "glm-5" })],
     );
@@ -885,7 +997,7 @@ describe("GET /admin/chains — query filters", () => {
   });
 
   it("returns all chains when no filters provided", async () => {
-    insertChain(
+    await insertChain(
       makeChain({ name: "a-chain" }),
       [makeChainModel({ chain_name: "a-chain", position: 0, model_name: "glm-5" })],
     );
@@ -955,6 +1067,46 @@ describe("PATCH /admin/database", () => {
     }
   });
 
+  it("updates feature-flag fields and round-trips them through GET", async () => {
+    const app = createApp({ config: baseConfig() });
+    try {
+      const patchResponse = await app.inject({
+        method: "PATCH",
+        url: "/admin/database",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        payload: {
+          workspace_enabled: true,
+          rate_limit_rpm: 1200,
+          copilot_import_enabled: true,
+          copilot_import_model_filter: { include: ["copilot-"], exclude: ["*-internal"] },
+        },
+      });
+
+      expect(patchResponse.statusCode).toBe(200);
+      const patched = patchResponse.json();
+      expect(patched.gateway_config.workspace_enabled).toBe(true);
+      expect(patched.gateway_config.rate_limit_rpm).toBe(1200);
+      expect(patched.gateway_config.copilot_import_enabled).toBe(true);
+      expect(patched.gateway_config.copilot_import_model_filter).toEqual({
+        include: ["copilot-"],
+        exclude: ["*-internal"],
+      });
+
+      // GET returns the persisted values too.
+      const getResponse = await app.inject({
+        method: "GET",
+        url: "/admin/database",
+        headers: authHeaders,
+      });
+      const got = getResponse.json();
+      expect(got.gateway_config.copilot_import_enabled).toBe(true);
+      expect(got.gateway_config.rate_limit_rpm).toBe(1200);
+      expect(got.gateway_config.copilot_import_model_filter.include).toEqual(["copilot-"]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("updates cors_origin with an array", async () => {
     const app = createApp({ config: baseConfig() });
     try {
@@ -990,10 +1142,10 @@ describe("PATCH /admin/database", () => {
   });
 
   it("returns 503 when gateway config is missing", async () => {
-    closeDatabase();
+    await closeDatabase();
     tempDir = join(tmpdir(), `llm-gateway-crud-noconfig-${Date.now()}`);
     const db = openDatabase({ GATEWAY_DB_PATH: join(tempDir, "test.db") });
-    runMigrations(db, allMigrations);
+    await runMigrations(db, allMigrations);
     // No gateway config inserted
 
     const app = createApp({ config: baseConfig() });

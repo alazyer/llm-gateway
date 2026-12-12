@@ -1,48 +1,23 @@
+# ──────────────────────────────────────────────────────────────────────────
+# llm-gateway first-boot seed config.
+#
+# Runtime gateway settings (timeouts, CORS, auth, rate limit, workspace mode,
+# copilot proxy, copilot import) are managed via the web admin Settings page
+# and persisted to the `gateway_config` DB singleton — they are NOT set here.
+# This file seeds models + chains on first boot (when the DB is empty) and
+# provides a `default_model` seed value. After first boot, manage models via
+# the admin API / Settings page too.
+#
+# Bootstrap-only keys (env, not here): HOST, PORT, LOG_LEVEL, GATEWAY_DB_PATH,
+# GATEWAY_CONFIG_PATH. Upstream HTTP connection pooling is also env-only and
+# restart-only (the shared undici Agent is process-scoped — rebuilding it
+# mid-flight would orphan pooled connections): UPSTREAM_KEEPALIVE_TIMEOUT_MS
+# (default 1000), UPSTREAM_KEEPALIVE_MAX_CONNECTIONS (default 100; set to 0 to
+# opt out), UPSTREAM_PROXY_URL (optional — when set, a ProxyAgent replaces the
+# plain Agent so all upstream LLM traffic egresses through the proxy).
+# ──────────────────────────────────────────────────────────────────────────
+
 default_model: glm-5.1
-
-# Upstream request timeout in milliseconds (default: 30000).
-request_timeout_ms: 30000
-
-# Maximum retry attempts on transient failures (429, 502, 503). Default: 0 (no retry).
-max_retries: 0
-
-# Maximum request body size in kilobytes (default: 1024 = 1MB).
-max_body_size_kb: 1024
-
-# Gateway auth token env var reference. When set, incoming requests must include
-# a matching x-api-key or Authorization: Bearer header. Disabled by default.
-# gateway_auth_token_env: GATEWAY_AUTH_TOKEN
-
-# Enable upstream connectivity probing in /healthz (default: false).
-# health_probe_enabled: false
-
-# CORS origin for browser-based clients. Accepts a single origin string,
-# "*" for wildcard, or an array of origin strings. Disabled by default.
-# cors_origin: http://localhost:5173
-# cors_origin:
-#   - http://localhost:5173
-#   - https://admin.example.com
-
-# Workspace / multi-tenant support. Disabled by default.
-# When enabled, the gateway adds workspace context middleware, workspace-scoped
-# API keys, RBAC, usage tracking, and an admin API for managing workspaces.
-# workspace_enabled: false
-
-# Copilot proxy settings for VS Code extension connections. Disabled by default.
-# Requires gateway_auth_token_env to issue scoped extension proxy tokens.
-# copilot_proxy_enabled: false
-# Optional, defaults to true. When false, /ws/copilot-proxy accepts
-# extension connections without a token query param.
-# copilot_proxy_require_token_auth: true
-# copilot_proxy_token_ttl_seconds: 86400
-# copilot_proxy_heartbeat_interval_ms: 30000
-# copilot_proxy_heartbeat_timeout_ms: 10000
-# copilot_proxy_max_inflight_per_connection: 4
-# Allowed model ID prefixes for extension registrations. Extensions must register
-# models with IDs starting with one of these prefixes. Default: ["copilot-"]
-# copilot_proxy_allowed_prefixes:
-#   - copilot-
-#   - alazyer-
 
 models:
   - name: glm-5.1

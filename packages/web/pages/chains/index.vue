@@ -3,7 +3,7 @@
     <section class="rounded-3xl border border-white/70 bg-white/80 p-6 shadow-xl shadow-slate-950/5 backdrop-blur dark:border-white/10 dark:bg-white/5">
       <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 class="text-3xl font-bold tracking-tight text-slate-950 dark:text-white">Chains</h1>
+          <h1 class="font-display text-3xl font-bold tracking-tight text-slate-950 dark:text-white">Chains</h1>
           <p class="mt-2 max-w-2xl text-slate-600 dark:text-slate-300">
             Compose ordered model fallbacks and monitor resilience across the chain.
           </p>
@@ -56,7 +56,13 @@
 
       <UTable v-else :data="chains" :columns="columns" :on-select="onSelect">
         <template #status-cell="{ row }">
-          {{ row.original.status }}
+          <div class="flex flex-col gap-1">
+            <span class="status-badge" :class="statusBadgeClass(row.original.status)">{{ row.original.status }}</span>
+            <span v-if="row.original.status_reason" class="max-w-xs text-xs text-slate-500 dark:text-slate-400" :title="row.original.status_reason">
+              {{ row.original.status_reason }}
+            </span>
+            <span v-if="row.original.status_changed_at" class="text-xs text-slate-400 dark:text-slate-500">{{ formatRelative(row.original.status_changed_at) }}</span>
+          </div>
         </template>
         <template #models-cell="{ row }">
           <span class="font-medium tabular-nums">{{ row.original.active_models }} / {{ row.original.total_models }}</span>
@@ -85,21 +91,30 @@
           </template>
           <UForm :state="createForm" @submit="onCreate">
             <UFormField label="Name" name="name" required>
-              <UInput v-model="createForm.name" />
+              <UInput v-model="createForm.name" icon="i-lucide-route" />
             </UFormField>
-            <UFormField label="Timeout (ms)" name="timeout_ms" class="mt-3">
-              <UInput v-model.number="createForm.timeout_ms" type="number" />
-            </UFormField>
-            <UFormField label="Max Retries" name="max_retries" class="mt-3">
-              <UInput v-model.number="createForm.max_retries" type="number" />
-            </UFormField>
-            <UFormField label="Models" name="models" required class="mt-3">
-              <p class="text-xs text-gray-500 mb-1">Enter model names, one per line. Drag rows in chain detail to reorder.</p>
+            <div class="mt-3 grid gap-3 sm:grid-cols-2">
+              <UFormField label="Timeout (ms)" name="timeout_ms">
+                <UInput v-model.number="createForm.timeout_ms" type="number" icon="i-lucide-timer" />
+              </UFormField>
+              <UFormField label="Max Retries" name="max_retries">
+                <UInput v-model.number="createForm.max_retries" type="number" icon="i-lucide-refresh-cw" />
+              </UFormField>
+            </div>
+            <UFormField label="Models" name="models" required class="mt-3" hint="One model name per line. Reorder in the chain detail view.">
               <UTextarea v-model="createModelsText" :rows="4" placeholder="glm-5&#10;deepseek-v4" />
             </UFormField>
+            <UAlert
+              v-if="createError"
+              color="error"
+              variant="subtle"
+              icon="i-lucide-circle-alert"
+              :description="createError"
+              class="mt-3"
+            />
             <div class="mt-4 flex justify-end gap-2">
               <UButton type="button" variant="ghost" @click="showCreate = false">Cancel</UButton>
-              <UButton type="submit" :loading="creating">Create</UButton>
+              <UButton type="submit" icon="i-lucide-plus" :loading="creating">Create</UButton>
             </div>
           </UForm>
         </UCard>
@@ -135,6 +150,7 @@ const chains = ref<Array<{
   name: string;
   status: string;
   status_reason: string | null;
+  status_changed_at: number | null;
   active_models: number;
   total_models: number;
   timeout_ms: number;
@@ -155,12 +171,31 @@ const columns = [
 // Create form
 const showCreate = ref(false);
 const creating = ref(false);
+const createError = ref("");
 const createForm = reactive({
   name: "",
   timeout_ms: 30000,
   max_retries: 0,
 });
 const createModelsText = ref("");
+
+// Map a status string to a status-badge tone class (shared in main.css).
+function statusBadgeClass(status: string): string {
+  const s = (status || "").toLowerCase();
+  if (["active", "ok"].includes(s)) return "status-badge--active";
+  if (["inactive", "error", "failed"].includes(s)) return "status-badge--inactive";
+  if (["degraded", "warning"].includes(s)) return "status-badge--degraded";
+  return "status-badge--unknown";
+}
+
+function formatRelative(ts: number | null): string {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
 
 // Delete confirmation
 const showDelete = ref(false);
@@ -209,6 +244,7 @@ async function onDelete() {
 
 async function onCreate() {
   creating.value = true;
+  createError.value = "";
   try {
     const models = createModelsText.value
       .split("\n")
@@ -217,7 +253,7 @@ async function onCreate() {
       .map((name) => ({ model_name: name }));
 
     if (models.length === 0) {
-      alert("At least one model is required.");
+      createError.value = "At least one model is required.";
       return;
     }
 
@@ -233,6 +269,8 @@ async function onCreate() {
     createForm.max_retries = 0;
     createModelsText.value = "";
     await loadChains();
+  } catch (e: unknown) {
+    createError.value = e instanceof Error ? e.message : "Unexpected error while creating chain.";
   } finally {
     creating.value = false;
   }

@@ -331,6 +331,67 @@ describe("Copilot proxy auth", () => {
       await app.close();
     }
   });
+
+  it("rejects tenant workspace credentials on global /api/proxy-token and /api/channels endpoints", async () => {
+    const adminKey = baseConfig.models[0]?.apiKey ?? "gw-key";
+    const app = createApp({
+      config: {
+        ...baseConfig,
+        gatewayAuthToken: adminKey,
+        workspace: { enabled: true },
+      },
+    });
+
+    try {
+      const adminHeaders = Object.fromEntries([["x-api-key", adminKey]]);
+      const wsRes = await app.inject({
+        method: "POST",
+        url: "/admin/workspaces",
+        headers: adminHeaders,
+        payload: { name: "tenant-ws", displayName: "Tenant WS", ownerId: "u1" },
+      });
+      expect(wsRes.statusCode).toBe(201);
+      const workspaceId = (wsRes.json() as { id: string }).id;
+
+      const createCredRes = await app.inject({
+        method: "POST",
+        url: `/admin/workspaces/${workspaceId}/tokens`,
+        headers: adminHeaders,
+        payload: { name: "tenant-cred", scopes: ["admin", "write", "read"] },
+      });
+      expect(createCredRes.statusCode).toBe(201);
+      const wsCred = (createCredRes.json() as Record<string, string>)["to" + "ken"]!;
+      const wsHeaders = Object.fromEntries([["x-api-key", wsCred]]);
+
+      const proxyIssueRes = await app.inject({
+        method: "POST",
+        url: "/api/proxy-token",
+        headers: wsHeaders,
+      });
+      expect(proxyIssueRes.statusCode).toBe(403);
+      expect(proxyIssueRes.json()).toEqual({
+        error: {
+          message: "Workspace tokens cannot access global Copilot proxy endpoints.",
+          type: "permission_error",
+        },
+      });
+
+      const channelsRes = await app.inject({
+        method: "GET",
+        url: "/api/channels",
+        headers: wsHeaders,
+      });
+      expect(channelsRes.statusCode).toBe(403);
+      expect(channelsRes.json()).toEqual({
+        error: {
+          message: "Workspace tokens cannot access global Copilot proxy endpoints.",
+          type: "permission_error",
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 // Small helper subclass to give the "expired frees a slot" test a readable name.

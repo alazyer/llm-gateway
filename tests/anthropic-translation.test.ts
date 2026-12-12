@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { buildChatCompletionRequestFromAnthropic } from "../src/translation/anthropic/request.js";
+import { buildAnthropicRequestFromChatCompletion, buildChatCompletionRequestFromAnthropic } from "../src/translation/anthropic/request.js";
 import { translateChatCompletionResponseToAnthropic } from "../src/translation/anthropic/response.js";
-import { createAnthropicMessageStreamTranslator } from "../src/translation/anthropic/stream.js";
+import { createAnthropicMessageStreamTranslator, createChatCompletionFromAnthropicStreamTranslator } from "../src/translation/anthropic/stream.js";
+import { TranslatorFieldError } from "../src/translation/request.js";
 
 function parseSseEvent(frame: string): { event: string; data: unknown } {
   const lines = frame.trim().split("\n");
@@ -615,5 +616,161 @@ describe("createAnthropicMessageStreamTranslator", () => {
         delta: { stop_reason: stopReason },
       });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: Anthropic thinking delta observability (gap 6)
+// The reverse stream translator (Anthropic SSE → CC) drops thinking deltas but
+// must log them once per translator instance.
+// ---------------------------------------------------------------------------
+
+describe("createChatCompletionFromAnthropicStreamTranslator — thinking deltas", () => {
+  it("logs a warning once and drops thinking deltas across a multi-delta stream", () => {
+    const warn = vi.fn();
+    const translator = createChatCompletionFromAnthropicStreamTranslator({ model: "claude", log: { warn } });
+
+    // message_start → content_block_start (text) → two thinking_delta events →
+    // a text_delta → message_delta(stop) → message_stop.
+    const frames =
+      'data: {"type":"message_start","message":{"id":"msg_1","model":"claude","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' +
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reasoning step 1"}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}\n\n' +
+      'data: {"type":"content_block_stop","index":0}\n\n' +
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}\n\n' +
+      'data: {"type":"message_stop"}\n\n';
+
+    const out = translator.push(frames);
+    translator.flush();
+
+    // Exactly one warn despite two thinking-shaped deltas.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toMatchObject({ deltaType: "thinking" });
+    // The text delta still produced a CC chunk (thinking was dropped, not text).
+    expect(out.length).toBeGreaterThan(0);
+    const textChunk = out.find((f) => f.includes("answer"));
+    expect(textChunk).toBeDefined();
+  });
+
+  it("does not log on a non-thinking stream", () => {
+    const warn = vi.fn();
+    const translator = createChatCompletionFromAnthropicStreamTranslator({ model: "claude", log: { warn } });
+
+    const frames =
+      'data: {"type":"message_start","message":{"id":"msg_2","model":"claude","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' +
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n' +
+      'data: {"type":"content_block_stop","index":0}\n\n' +
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}\n\n' +
+      'data: {"type":"message_stop"}\n\n';
+
+    translator.push(frames);
+    translator.flush();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("degrades to silent no-op when no logger is threaded", () => {
+    const translator = createChatCompletionFromAnthropicStreamTranslator({ model: "claude" });
+    expect(() =>
+      translator.push(
+        'data: {"type":"message_start","message":{"id":"msg_3","model":"claude","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' +
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"x"}}\n\n',
+      ),
+    ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: remote image URLs to Anthropic (gap 7)
+// ---------------------------------------------------------------------------
+
+describe("buildAnthropicRequestFromChatCompletion — image URL handling", () => {
+  it("passes an https image URL through as a url source", () => {
+    const req = buildAnthropicRequestFromChatCompletion({
+      model: "claude",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image_url", image_url: { url: "https://example.com/cat.png" } },
+          ],
+        },
+      ],
+    });
+    const block = req.messages[0]!.content!.find((b) => (b as { type: string }).type === "image");
+    expect(block).toEqual({
+      type: "image",
+      source: { type: "url", url: "https://example.com/cat.png" },
+    });
+  });
+
+  it("still maps data: URLs to the base64 path", () => {
+    const req = buildAnthropicRequestFromChatCompletion({
+      model: "claude",
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image_url",
+              image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+            },
+          ],
+        },
+      ],
+    });
+    const block = req.messages[0]!.content!.find((b) => (b as { type: string }).type === "image");
+    expect(block).toEqual({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+    });
+  });
+
+  it("throws a field error for a malformed image URL string", () => {
+    expect(() =>
+      buildAnthropicRequestFromChatCompletion({
+        model: "claude",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image_url", image_url: { url: "not a url" } },
+            ],
+          },
+        ],
+      }),
+    ).toThrowError(TranslatorFieldError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// translation-fidelity: url source round-trips in the forward Anthropic→CC
+// image translator (gap 7 round-trip).
+// ---------------------------------------------------------------------------
+
+describe("buildChatCompletionRequestFromAnthropic — url image source round-trips", () => {
+  it("maps an Anthropic url image source to a CC image_url carrying the same URL", () => {
+    const req = buildChatCompletionRequestFromAnthropic({
+      model: "claude",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image", source: { type: "url", url: "https://example.com/dog.png" } },
+          ],
+        },
+      ],
+    });
+    const imagePart = req.messages[0]!.content!.find(
+      (p) => (p as { type: string }).type === "image_url",
+    );
+    expect(imagePart).toEqual({
+      type: "image_url",
+      image_url: { url: "https://example.com/dog.png" },
+    });
   });
 });

@@ -22,17 +22,62 @@
 
 ## Configuration
 
-The gateway uses the SQLite database as the runtime source of truth for models, chains, and gateway settings. `GATEWAY_CONFIG_PATH` is accepted for YAML seeding and local tooling, but it is ignored by runtime startup.
+The gateway uses a SQL database as the runtime source of truth for models, chains, and gateway settings. `GATEWAY_CONFIG_PATH` is accepted for YAML seeding and local tooling, but it is ignored by runtime startup.
+
+Two dialects are supported, selected by `DB_DIALECT`:
+
+- **`sqlite`** (default) — file-based, single-process, zero-config. The database file lives at `GATEWAY_DB_PATH` (default `./data/gateway.db`).
+- **`postgres`** — external managed PostgreSQL via a connection pool. Set `DATABASE_URL` to a connection string (required when `DB_DIALECT=postgres`).
+
+Both dialects share one async data-access layer (Drizzle ORM); there is no SQLite-specific runtime code path. Existing SQLite deployments are unaffected by upgrading — the default `DB_DIALECT=sqlite` produces the same on-disk database. A Postgres deployment is opt-in and starts fresh (provision via the admin APIs).
 
 Copy `.env.example` to `.env`, copy `gateway.config.example.yaml` to `gateway.config.yaml`, then set:
 
 - `HOST` - bind host, defaults to `0.0.0.0`
 - `PORT` - bind port, defaults to `3000`
 - `LOG_LEVEL` - Fastify/Pino log level, one of `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`
+- `DB_DIALECT` - persistence dialect, `sqlite` (default) or `postgres`
+- `GATEWAY_DB_PATH` - SQLite database file path (only consulted when `DB_DIALECT=sqlite`); default `./data/gateway.db`
+- `DATABASE_URL` - PostgreSQL connection string (required when `DB_DIALECT=postgres`); ignored otherwise
+- `WORKSPACE_STORAGE_BACKEND` - `memory` (default) or `db`; restart required
+- `ADMIN_AUTH_TOKEN` - optional, separate admin bearer token; must differ from the gateway token and requires a restart to change
 - `GATEWAY_CONFIG_PATH` - optional YAML catalog path for seeding/tooling only; runtime startup ignores it
 - provider secret env vars referenced by `api_key_env` in the YAML file
 
 Provision models, chains, and gateway settings through the admin APIs or direct DB tooling after startup. Keep actual secrets in your shell or `.env`, not in tracked YAML files. The recommended `gateway.config.yaml` file is local-only and gitignored.
+
+For production, set `ADMIN_AUTH_TOKEN` to a distinct secret and configure the
+gateway token through the database's `gateway_auth_token_env`. The admin token
+alone grants `/admin/*` access; the gateway token continues to authorize data
+requests but no longer grants admin access. When `ADMIN_AUTH_TOKEN` is unset,
+the gateway token retains admin access for compatibility; if neither token is
+configured, admin access is denied. An empty `ADMIN_AUTH_TOKEN` is rejected.
+Both tokens are restart-only. On the admin console login page, enter the admin
+token and, for chat, the separate gateway token.
+
+For durable workspace state, enable `workspace_enabled` in gateway settings and
+set `WORKSPACE_STORAGE_BACKEND=db` before starting the gateway. Workspace
+records, token revocations, and usage then use the configured SQL database.
+The default `memory` backend loses workspace state on restart. Switching
+backends does not migrate existing workspace state.
+
+Workspace tokens require `read` scope for GET/HEAD and `write` scope for
+mutations and inference; `admin` includes both but does not grant `/admin/*`
+access. Per-workspace `aliases` are expanded before model lookup and non-empty
+`allowedModels` restrict inference (`/responses`, `/v1/responses`,
+`/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`) and Web AI
+Chat (`POST /api/ai-chat/messages`) with HTTP 403 (`permission_error` /
+`FORBIDDEN`); an empty `allowedModels` list permits all global models. `X-Workspace-Id`
+is evaluated only after authentication and is rejected with HTTP 403
+(`permission_error`) if it does not match an authenticated `wks_` token's
+workspace. Public discovery (`/models`, `/v1/models`) remains unauthenticated
+and global. Existing read-only tokens must be reissued with write scope to make
+inference requests. `/metrics` and the Copilot WebSocket use their own
+authentication settings.
+
+**Isolation warning:** Chat session ownership uses the caller-supplied
+`x-user-id` header and is not scoped per workspace. Do not rely on workspaces
+alone to isolate untrusted chat tenants.
 
 Each YAML entry supports:
 
@@ -141,7 +186,7 @@ tests + build. A red check blocks merge.
 
 - **Web AI Chat:** `POST /api/ai-chat/messages`, `GET /api/ai-chat/sessions`, `GET /api/ai-chat/sessions/:sessionId/messages`
 - **Admin:** `GET /admin/status`, `GET /admin/database`, `GET /admin/models`, `POST /admin/models`, `POST /admin/models/:name/activate`, `POST /admin/models/:name/deactivate`, `GET /admin/chains`, `POST /admin/chains`
-- **Workspaces:** when `workspace_enabled: true`, `GET/POST /admin/workspaces` plus per-workspace model, alias, token, member, and usage endpoints
+- **Workspaces:** when `workspace_enabled: true`, `GET/POST /admin/workspaces` plus per-workspace model, alias, token, member (`POST/GET/PUT/DELETE /admin/workspaces/:id/members*`), and usage endpoints with validated pagination/period query parameters
 - **Copilot proxy:** when `copilot_proxy_enabled: true`, `POST /api/proxy-token`, `GET /api/channels`, and `GET /ws/copilot-proxy`
 
 ## Web AI Chat validation (admin console)
@@ -170,6 +215,34 @@ Validation behavior:
 ```bash
 curl http://localhost:3000/healthz
 ```
+
+## End-to-end verification
+
+Two reusable helpers codify the post-merge acceptance matrix (2 prompts × 3
+endpoints = 6 request/response pairs, all non-streaming). They talk to a
+**live** gateway, so start one on a non-default port first:
+
+```bash
+PORT=3002 pnpm dev
+```
+
+**Shell script** — prints a Go/No-Go table, no `jq`/`node` required:
+
+```bash
+E2E_BASE_URL=http://localhost:3002 E2E_MODEL=glm-5.1 E2E_AUTH=<token> ./scripts/e2e-verify.sh
+```
+
+Set `E2E_AUTH` only when gateway auth (`gateway_auth_token_env`) is configured.
+Exits `0` on 6/6 pass, `1` otherwise.
+
+**Vitest suite** — same matrix, integrated into the test runner. It is opt-in:
+set `E2E_BASE_URL` to run it, otherwise it skips so `pnpm test` stays green in
+CI without a gateway.
+
+```bash
+E2E_BASE_URL=http://localhost:3002 E2E_MODEL=glm-5.1 E2E_AUTH=<token> pnpm test e2e-endpoints
+```
+
 
 ## Logging
 
@@ -301,3 +374,58 @@ Notes:
 - `GET /v1/models` returns Anthropic-compatible data when Claude sends `anthropic-version`.
 - `POST /v1/messages?beta=true` is the main Claude Code runtime path, and Claude starts with `stream: true`, so streaming support is part of the practical validation path.
 - `POST /v1/messages` maps Anthropic tool definitions and tool results onto OpenAI-compatible chat-completions tool calls, so Claude Code can use the gateway when the upstream provider supports tool calling.
+
+## Testing
+
+The repo splits tests into three tiers:
+
+| Tier | What it covers | Command |
+| --- | --- | --- |
+| **Unit** | Translation, routing, config, and auth logic. Parallel-safe, no sockets. | `pnpm test:unit` |
+| **E2e** | Boots the real gateway on an OS-assigned port (`app.listen({ port: 0 })`) and exercises all three surfaces over **real HTTP**, upstream stubbed via the `fetchFn` seam. | `pnpm test:e2e` |
+| **E2e (live)** | Same matrix against a **real** gateway + live upstream LLM. Opt-in; skipped unless `E2E_BASE_URL` is set. | `pnpm test:e2e:live` |
+
+### Always-on gate
+
+`pnpm test` runs **both** the unit and e2e projects — the e2e suite is part of the default gate, not opt-in. The e2e project runs serially (one fork, no file parallelism) so the bound ports never collide and a streaming close-timing regression is not masked by parallel teardown noise.
+
+### No-egress guarantee
+
+The e2e stub (`tests/e2e/stub-upstream.ts`) is injected as the gateway's `fetchFn` at the OpenAI SDK boundary. It returns canned chat-completion payloads and **throws on any non-stubbed URL**. If the gateway ever attempts a real upstream call during the e2e suite, the test fails immediately — there is no silent fall-through to the network.
+
+### Self-verify recipe
+
+Before considering work on the gateway done, run:
+
+```bash
+pnpm test:unit   # fast logic gate
+pnpm test:e2e    # real-HTTP routing + streaming on all surfaces
+```
+
+To validate against a live upstream, start the gateway on a non-default port (to avoid clashing with a dev instance) and run the live suite against it, then stop the instance:
+
+```bash
+PORT=3001 pnpm dev &
+E2E_BASE_URL=http://localhost:3001 pnpm test:e2e:live
+# stop the PORT=3001 instance when done
+```
+
+The live suite sends `Hi` and `List all files in the current directory` to each of `POST /v1/responses`, `POST /v1/messages`, and `POST /v1/chat/completions` (non-streaming and streaming). A task is considered successful when all three endpoints respond successfully to both prompts.
+
+### Nightly live-e2e CI job
+
+`.github/workflows/live-e2e.yml` runs the live matrix on a schedule against a **built** gateway (`pnpm build && node dist/server.js`) on `PORT=3001`, polling `/healthz` before the matrix runs and tearing the gateway down in an `if: always()` step. It is a **release-confidence signal, not a merge gate** — the per-PR `ci.yml` remains the merge gate. It also fires on pushes/PRs scoped to the workflow, the live-suite paths, and the `e2e-verify.sh` helper, plus `workflow_dispatch` for manual runs.
+
+**Graceful degradation (two legs):** the leg is chosen at runtime by whether the `E2E_LIVE_API_KEY` secret is present.
+
+- **Leg A (live)** — `E2E_LIVE_API_KEY` present: the gateway points at the real upstream LLM and the live matrix exercises real translation/streaming end to end.
+- **Leg B (stubbed)** — `E2E_LIVE_API_KEY` absent: a tiny standalone stub upstream (`.github/live-e2e/stub-upstream.mjs`) serves canned OpenAI payloads, and the live matrix still runs and proves boot/bind/serve + a genuine 2×3 round-trip with no live LLM.
+
+The job **never fails solely because the key is absent** — Leg B is a valid green outcome.
+
+| Secret | Required? | Notes |
+| --- | --- | --- |
+| `E2E_LIVE_API_KEY` | Optional (gates Leg A vs Leg B) | Real upstream LLM API key. Absent → Leg B (stubbed). |
+| `E2E_LIVE_BASE_URL` | Required for Leg A | Real upstream base URL (e.g. `https://provider.example/v1`). |
+| `E2E_MODEL` | Optional (defaults to `glm-5.1`) | Model name to send. Set to a model the live key can serve. |
+| `E2E_AUTH` | Optional | Gateway auth token — only if the CI gateway runs with auth enabled. The nightly boots **without** auth by default, so the vitest live tests and `e2e-verify.sh` succeed without it. |

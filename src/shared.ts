@@ -41,6 +41,39 @@ export function toErrorMessage(error: unknown): string {
   return String(error);
 }
 
+/**
+ * Derive the canonical `surface` label from a request URL — the single source
+ * of truth shared by the metrics hooks (`app.ts` `onRequest`/`onSend`) and the
+ * request pipeline's log context (`buildRequestLogContext` in
+ * `routes/request-pipeline.ts`), so the metric `surface` label and the log
+ * `surface` field agree byte-for-byte. Only the four data routes are labelled
+ * with their canonical surface; everything else (system paths like `/healthz`,
+ * `/metrics`, `/models`) collapses to `"system"` so the data-surface
+ * cardinality stays bounded and is not polluted by probes.
+ */
+export function surfaceFromUrl(url: string): string {
+  const path = url.split("?")[0] ?? "";
+  if (path === "/v1/chat/completions") {
+    return "/v1/chat/completions";
+  }
+  if (path === "/v1/responses" || path === "/responses") {
+    return "/v1/responses";
+  }
+  if (path === "/v1/messages" || path === "/v1/messages/count_tokens") {
+    return "/v1/messages";
+  }
+  return "system";
+}
+
+/**
+ * Current wall-clock time in milliseconds. Promotes the shared `Date.now()`
+ * timing source so the three upstream clients (non-stream total latency +
+ * stream time-to-first-byte) and the metrics collector read from one place.
+ */
+export function nowMillis(): number {
+  return Date.now();
+}
+
 export function formatSseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -65,6 +98,20 @@ export function extractDataFrame(frame: string): string | null {
  */
 export function setSseHeaders(reply: FastifyReply): FastifyReply {
   return reply.type("text/event-stream; charset=utf-8");
+}
+
+/**
+ * Set the full Server-Sent Events streaming header set on a Fastify reply:
+ * the SSE content-type (`setSseHeaders`) plus the `cache-control`,
+ * `connection`, and `x-accel-buffering` headers every streaming response emits.
+ * Consolidates the previously duplicated inline 4-line header blocks at the
+ * streaming call sites. Returns the reply so it can chain further.
+ */
+export function setStreamingHeaders(reply: FastifyReply): FastifyReply {
+  return setSseHeaders(reply.code(200))
+    .header("cache-control", "no-cache, no-transform")
+    .header("connection", "keep-alive")
+    .header("x-accel-buffering", "no");
 }
 
 /**

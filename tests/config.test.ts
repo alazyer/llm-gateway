@@ -42,6 +42,13 @@ models:
       expect(config.logLevel).toBe("info");
       expect(config.defaultModel).toBe("glm-5.1");
       expect(config.upstreamBaseUrl).toBe("https://provider-a.example/v1");
+      expect(config.workspace.storageBackend).toBe("memory");
+      expect(loadConfig({
+        GATEWAY_CONFIG_PATH: configPath,
+        GLM_API_KEY: "api-key-a",
+        CODER_API_KEY: "api-key-b",
+        WORKSPACE_STORAGE_BACKEND: "db",
+      }).workspace.storageBackend).toBe("db");
       expect(config.models).toMatchObject([
         {
           name: "glm-5.1",
@@ -252,6 +259,17 @@ copilot_import_model_filter:
 });
 
 describe("loadConfigForRuntime", () => {
+  it("validates the workspace storage backend and defaults to memory", () => {
+    expect(loadConfigForRuntime({}).config.workspace.storageBackend).toBe("memory");
+    expect(loadConfigForRuntime({ WORKSPACE_STORAGE_BACKEND: "db" }).config.workspace.storageBackend).toBe("db");
+    expect(() => loadConfigForRuntime({ WORKSPACE_STORAGE_BACKEND: "invalid" })).toThrow();
+  });
+
+  it("loads the separate admin credential and rejects an empty value", () => {
+    expect(loadConfigForRuntime({ ADMIN_AUTH_TOKEN: "admin-secret" }).config.adminAuthToken).toBe("admin-secret");
+    expect(loadConfigForRuntime({}).config.adminAuthToken).toBeUndefined();
+    expect(() => loadConfigForRuntime({ ADMIN_AUTH_TOKEN: "  " })).toThrow();
+  });
   it("reads copilot_import_enabled from YAML (not stubbed to the disabled default)", () => {
     // Regression: copilotImport is yaml-only (not DB-backed, no env override).
     // loadConfigForRuntime previously hardcoded DEFAULT_COPILOT_IMPORT_CONFIG
@@ -316,5 +334,19 @@ copilot_import_model_filter:
     expect(config.modelChains).toEqual([]);
     expect(sourcePresence.missingModels).toBe(true);
     expect(sourcePresence.missingModelChains).toBe(true);
+  });
+
+  it("UPSTREAM_KEEPALIVE_MAX_CONNECTIONS=0 opts out of pooling (env route reachable)", () => {
+    // Regression: the schema previously used `.positive()`, which rejects 0, so
+    // the documented `=0` opt-out threw at config load before the env value ever
+    // reached createUpstreamFetch. `=0` must resolve to 0 (the agent-level opt-out
+    // in http-agent.ts then falls back to the global fetch). `.min(0)` permits it.
+    const { config } = loadConfigForRuntime({
+      HOST: "127.0.0.1",
+      PORT: "4000",
+      UPSTREAM_KEEPALIVE_MAX_CONNECTIONS: "0",
+    });
+
+    expect(config.upstreamKeepaliveMaxConnections).toBe(0);
   });
 });

@@ -1,7 +1,7 @@
 import type { ChatCompletionRequest, ChatCompletionResponse, ModelChainConfig, ChainModelEntry } from "./contracts.js";
 import type { ChatCompletionsTransport } from "./upstream/chat-completions-client.js";
 import { UpstreamHttpError } from "./upstream/chat-completions-client.js";
-import { GatewayError } from "./errors.js";
+import { GatewayError, UpstreamCircuitOpenError } from "./errors.js";
 import { toErrorMessage } from "./shared.js";
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,15 @@ export function isRetryableForChain(error: unknown): boolean {
     );
   }
 
+  // Circuit-open is retryable: the breaker short-circuited a (likely downed)
+  // model WITHOUT consuming the full timeout, so the chain should advance to
+  // the next model immediately. This carve-out MUST precede the `GatewayError`
+  // fallback below — `UpstreamCircuitOpenError` is a `GatewayError` subclass
+  // and would otherwise be classified non-retryable (the cascading-latency fix).
+  if (error instanceof UpstreamCircuitOpenError) {
+    return true;
+  }
+
   // RouteError (and any GatewayError subclass) is always non-retryable
   // regardless of status code. RouteError is now exported from src/errors.ts,
   // so we classify via instanceof instead of structural duck-typing.
@@ -120,7 +129,7 @@ export function filterActiveModels(models: ChainModelEntry[]): {
   activeCount: number;
   totalCount: number;
 } {
-  const activeModels = models.filter((entry) => entry.modelConfig.status === "active");
+  const activeModels = models.filter((entry) => entry.modelConfig.status !== "inactive");
   return {
     activeModels,
     activeCount: activeModels.length,
@@ -333,6 +342,13 @@ export interface ExecuteChainStreamParams {
    * next model.
    */
   disconnectSignal?: AbortSignal;
+  /**
+   * Optional hook invoked once a model attempt's `createCompletionStream` call
+   * resolves, allowing callers to defer `request.raw` / `reply.raw` close
+   * listeners until after Fastify's request-body consumption close event has
+   * already fired.
+   */
+  onStreamEstablished?: () => void;
   logger: LoggerLike;
 }
 
@@ -350,7 +366,16 @@ export interface ExecuteChainStreamParams {
 export async function* executeChainStream(
   params: ExecuteChainStreamParams,
 ): AsyncGenerator<string> {
-  const { descriptor, upstreamRequest, transportFactory, gatewayTimeoutMs, gatewayMaxRetries, disconnectSignal, logger } = params;
+  const {
+    descriptor,
+    upstreamRequest,
+    transportFactory,
+    gatewayTimeoutMs,
+    gatewayMaxRetries,
+    disconnectSignal,
+    onStreamEstablished,
+    logger,
+  } = params;
   const chain = descriptor.chain;
 
   // Filter inactive models before execution
@@ -422,6 +447,7 @@ export async function* executeChainStream(
     let upstreamStream: ReadableStream<Uint8Array>;
     try {
       upstreamStream = await client.createCompletionStream(requestForModel, undefined, attemptOptions);
+      onStreamEstablished?.();
     } catch (error) {
       const retryable = isRetryableForChain(error);
 

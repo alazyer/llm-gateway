@@ -25,7 +25,7 @@ const MODEL_PRICING: Record<string, { inputPer1k: number; outputPer1k: number }>
 };
 
 export function estimateCostUsd(model: string, promptTokens: number, completionTokens: number): number {
-  const pricing = MODEL_PRICING[model];
+  const pricing = Object.hasOwn(MODEL_PRICING, model) ? MODEL_PRICING[model] : undefined;
   if (!pricing) {
     // Default: minimal estimate for unknown models
     return (promptTokens + completionTokens) * 0.000_001;
@@ -67,23 +67,29 @@ export function registerUsageTracking(
     const body = request.body as Record<string, unknown> | undefined;
     const model = typeof body?.["model"] === "string" ? body["model"] : "unknown";
 
-    // Extract token usage from reply if available
-    // The gateway doesn't always have the usage data at this point
-    // (streaming responses may not), so we record what we can.
-    const usage = extractUsageFromReply(reply);
-    const promptTokens = usage?.promptTokens ?? 0;
-    const completionTokens = usage?.completionTokens ?? 0;
-    const totalTokens = usage?.totalTokens ?? promptTokens + completionTokens;
+    // Skip if the route handler already recorded real usage data.
+    if (request.usageRecorded) {
+      return;
+    }
 
-    options.storage.recordUsage({
-      workspaceId: workspace.id,
-      model,
-      route: path,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      estimatedCostUsd: estimateCostUsd(model, promptTokens, completionTokens),
-    });
+    // Fallback: record a zero-token entry (request-counting only).
+    const promptTokens = 0;
+    const completionTokens = 0;
+    const totalTokens = 0;
+
+    try {
+      await options.storage.recordUsage({
+        workspaceId: workspace.id,
+        model,
+        route: path,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        estimatedCostUsd: estimateCostUsd(model, promptTokens, completionTokens),
+      });
+    } catch (error) {
+      request.log.warn({ workspaceId: workspace.id, error }, "Usage recording failed.");
+    }
   });
 }
 
@@ -97,37 +103,41 @@ function isModelRoute(path: string): boolean {
   );
 }
 
-interface UsageData {
+export interface UsageData {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
 }
 
-function extractUsageFromReply(_reply: FastifyReply): UsageData | undefined {
-  // The Fastify reply payload may contain usage data from the upstream response.
-  // For non-streaming responses, we can try to parse it.
-  // This is best-effort — streaming responses won't have usage here.
-  try {
-    // In practice, Fastify's onResponse hook doesn't expose the serialized payload.
-    // Usage will be recorded from the route handler where the upstream response is available.
-    return undefined;
-  } catch {
+export function extractUsageFromBody(body: Record<string, unknown>): UsageData | undefined {
+  const usage = body["usage"] as Record<string, unknown> | undefined;
+  if (usage === undefined || usage === null || typeof usage !== "object") {
     return undefined;
   }
+
+  const promptTokens = typeof usage["prompt_tokens"] === "number" ? usage["prompt_tokens"] : 0;
+  const completionTokens = typeof usage["completion_tokens"] === "number" ? usage["completion_tokens"] : 0;
+  let totalTokens = typeof usage["total_tokens"] === "number" ? usage["total_tokens"] : 0;
+
+  if (totalTokens === 0 && promptTokens > 0 && completionTokens > 0) {
+    totalTokens = promptTokens + completionTokens;
+  }
+
+  return { promptTokens, completionTokens, totalTokens };
 }
 
 /**
  * Record usage from a route handler where the upstream response is available.
  * This is the reliable way to capture usage data.
  */
-export function recordRequestUsage(
+export async function recordRequestUsage(
   storage: WorkspaceStorage,
   workspaceId: string,
   model: string,
   route: string,
   usage: { promptTokens: number; completionTokens: number; totalTokens: number },
-): void {
-  storage.recordUsage({
+): Promise<void> {
+  await storage.recordUsage({
     workspaceId,
     model,
     route,

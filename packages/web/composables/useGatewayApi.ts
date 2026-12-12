@@ -4,12 +4,13 @@
  * - Reads the auth token from in-memory browser state
  * - Sets Authorization: Bearer <token> on every request
  * - Attaches x-user-id: llm-gateway on every /api/ai-chat/* request
- *   (interim identity — see openspec change web-ai-chat-frontend-production)
+ *   (interim browser-session identity)
  * - Throws on non-2xx responses with a structured error
  */
 
 import {
   clearGatewayAuthToken,
+  getDataAuthToken,
   getGatewayAuthToken,
   setGatewayAuthToken,
 } from "../utils/authToken";
@@ -108,6 +109,8 @@ export interface AiChatChatModel {
   id: string;
   displayName: string;
   inputModalities: string[];
+  supportsStreaming: boolean;
+  supportsToolCalls: boolean;
 }
 
 export interface AiChatMessageListResponse {
@@ -481,11 +484,10 @@ export function useGatewayApi() {
    * credential blocks chat").
    */
   function hasGatewayCredential(): boolean {
-    return getGatewayAuthToken() !== null;
+    return getDataAuthToken() !== null;
   }
 
-  function getAuthHeaders(): Record<string, string> {
-    const token = getToken();
+  function getAuthHeaders(token: string | null = getToken()): Record<string, string> {
     if (!token) {
       return {};
     }
@@ -500,7 +502,7 @@ export function useGatewayApi() {
    */
   function getAiChatHeaders(): Record<string, string> {
     return {
-      ...getAuthHeaders(),
+      ...getAuthHeaders(getDataAuthToken()),
       "x-user-id": WEB_AI_CHAT_USER_ID,
     };
   }
@@ -534,7 +536,7 @@ export function useGatewayApi() {
     } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {
-      ...getAuthHeaders(),
+      ...getAuthHeaders(path === "/admin" || path.startsWith("/admin/") ? getToken() : getDataAuthToken()),
     };
 
     const url = new URL(path, baseUrl);
@@ -887,6 +889,8 @@ export function useGatewayApi() {
       inputModalities: Array.isArray(model.capabilities?.input_modalities)
         ? model.capabilities!.input_modalities!
         : ["text"],
+      supportsStreaming: model.capabilities?.supports_streaming !== false,
+      supportsToolCalls: model.capabilities?.supports_tool_calls === true,
     }));
   }
 
@@ -1123,10 +1127,12 @@ export function useGatewayApi() {
         output_modalities: string[];
         unknown_field_mode: string;
         unknown_field_window_requests: number;
+        upstream_surface: string;
         source: string | null;
         source_prefix: string | null;
         connection_id: string | null;
         capabilities_json: string | null;
+        max_input_tokens: number | null;
         updated_at: number;
       };
     }>(`/admin/models/${encodeURIComponent(name)}`);
@@ -1144,7 +1150,9 @@ export function useGatewayApi() {
     output_modalities?: string[];
     unknown_field_mode?: string;
     unknown_field_window_requests?: number;
+    upstream_surface?: string;
     source?: string;
+    max_input_tokens?: number | null;
   }) {
     return request<{ model: Record<string, unknown> }>("/admin/models", {
       method: "POST",
@@ -1165,8 +1173,10 @@ export function useGatewayApi() {
       output_modalities?: string[];
       unknown_field_mode?: string;
       unknown_field_window_requests?: number;
+      upstream_surface?: string;
       status?: string;
       status_reason?: string;
+      max_input_tokens?: number | null;
     },
   ) {
     return request<{ model: Record<string, unknown> }>(
@@ -1297,15 +1307,20 @@ export function useGatewayApi() {
         request_timeout_ms: number;
         max_retries: number;
         max_body_size_kb: number;
+        gateway_auth_token_env: string | null;
         health_probe_enabled: boolean;
         cors_origin: string | null;
         copilot_proxy_enabled: boolean;
-        copilot_proxy_require_token_auth: boolean | number;
+        copilot_proxy_require_token_auth: boolean;
         copilot_proxy_token_ttl_seconds: number;
         copilot_proxy_heartbeat_interval_ms: number;
         copilot_proxy_heartbeat_timeout_ms: number;
         copilot_proxy_max_inflight_per_connection: number;
-        copilot_proxy_allowed_prefixes: string | string[];
+        copilot_proxy_allowed_prefixes: string[];
+        workspace_enabled: boolean;
+        rate_limit_rpm: number;
+        copilot_import_enabled: boolean;
+        copilot_import_model_filter: { include?: string[]; exclude?: string[] };
       };
       model_count: number;
       chain_count: number;
