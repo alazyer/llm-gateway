@@ -13,7 +13,7 @@
           <select
             v-model="selectedModelId"
             class="chat-model-picker !w-auto !py-1.5 text-sm"
-            :disabled="!hasGatewayCredential || modelsLoading || models.length === 0"
+            :disabled="!hasGatewayCredential || modelsLoading || models.length === 0 || isSubmitting"
             aria-label="Active model"
           >
             <option v-for="model in models" :key="model.id" :value="model.id">
@@ -34,6 +34,13 @@
         </p>
       </div>
     </section>
+
+    <div v-if="modelsError" role="alert" class="text-sm text-rose-600 dark:text-rose-400">
+      <p>{{ modelsError }}</p>
+      <UButton color="error" variant="subtle" size="xs" class="mt-2" @click="loadModels">
+        Retry
+      </UButton>
+    </div>
 
     <UAlert
       v-if="!hasGatewayCredential"
@@ -64,7 +71,7 @@
               variant="ghost"
               size="xs"
               icon="i-lucide-arrow-left"
-              :disabled="!hasGatewayCredential"
+              :disabled="!hasGatewayCredential || isSubmitting"
               aria-label="Back to active sessions"
               @click="switchSessionView('active')"
             />
@@ -74,7 +81,7 @@
               variant="ghost"
               size="xs"
               icon="i-lucide-archive"
-              :disabled="!hasGatewayCredential"
+              :disabled="!hasGatewayCredential || isSubmitting"
               aria-label="View archived sessions"
               @click="switchSessionView('archived')"
             />
@@ -83,7 +90,7 @@
               variant="soft"
               size="xs"
               icon="i-lucide-plus"
-              :disabled="!hasGatewayCredential"
+              :disabled="!hasGatewayCredential || isSubmitting"
               @click="startNewSession"
             >
               New chat
@@ -91,7 +98,19 @@
           </div>
         </div>
 
+        <div v-if="sessionMutationError" role="alert" class="px-4 py-2 text-sm text-rose-600 dark:text-rose-400">
+          <p>{{ sessionMutationError }}</p>
+          <UButton color="error" variant="subtle" size="xs" class="mt-2" @click="sessionMutationError = ''">
+            Dismiss
+          </UButton>
+        </div>
         <div class="chat-log max-h-52 !px-2 !py-2 md:max-h-none">
+          <div v-if="sessionsError" role="alert" class="px-2 py-2 text-sm text-rose-600 dark:text-rose-400">
+            <p>{{ sessionsError }}</p>
+            <UButton color="error" variant="subtle" size="xs" class="mt-2" @click="loadSessions(true)">
+              Retry
+            </UButton>
+          </div>
           <!-- New chat pseudo-entry (active view only) -->
           <button
             v-if="!activeSessionId && sessionView === 'active'"
@@ -108,7 +127,7 @@
               <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">Loading sessions…</p>
             </div>
           </template>
-          <template v-else-if="sessions.length === 0">
+          <template v-else-if="sessions.length === 0 && !sessionsError">
             <div class="chat-empty-state !min-h-16">
               <UIcon name="i-lucide-inbox" class="size-5 text-slate-400" />
               <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
@@ -127,6 +146,7 @@
                 <button
                   v-if="editingSessionId !== session.sessionId"
                   type="button"
+                  :disabled="isSubmitting"
                   class="flex min-w-0 flex-1 items-center gap-1 text-left"
                   @click="openSession(session.sessionId)"
                 >
@@ -150,7 +170,7 @@
                   size="xs"
                   icon="i-lucide-pencil"
                   class="opacity-0 transition group-hover:opacity-100"
-                  :disabled="renamingSessionId === session.sessionId"
+                  :disabled="isSubmitting || renamingSessionId === session.sessionId"
                   aria-label="Rename session"
                   @click.stop="startRename(session)"
                 />
@@ -166,7 +186,7 @@
                     size="xs"
                     icon="i-lucide-ellipsis-vertical"
                     class="opacity-0 transition group-hover:opacity-100"
-                    :disabled="lifecycleBusySessionId === session.sessionId"
+                    :disabled="isSubmitting || lifecycleBusySessionId === session.sessionId"
                     aria-label="Session actions"
                   />
                 </UDropdownMenu>
@@ -210,7 +230,7 @@
       <!-- Right pane: active session / new chat -->
       <div class="chat-pane min-w-0">
         <div ref="messageLogEl" class="chat-log" role="log" aria-live="polite">
-          <template v-if="!activeSessionId">
+          <template v-if="!activeSessionId && entries.length === 0">
             <div class="chat-empty-state">
               <UIcon name="i-lucide-message-circle-heart" class="size-8 text-teal-500" />
               <p class="mt-2 text-base font-semibold text-slate-900 dark:text-white">New conversation</p>
@@ -282,7 +302,7 @@
                   :title="entry.errorTitle || 'Chat failed'"
                   :description="entry.errorMessage"
                 >
-                  <template v-if="entry.retryable" #actions>
+                  <template v-if="entry.retryable && lastFailedMessage?.entryId === entry.id" #actions>
                     <UButton
                       color="error"
                       variant="subtle"
@@ -316,10 +336,27 @@
                 </div>
               </div>
             </div>
+            <UButton
+              v-if="messagesCursor && !messagesError"
+              color="neutral"
+              variant="ghost"
+              size="xs"
+              :disabled="messagesLoading || isSubmitting"
+              :loading="messagesLoading"
+              @click="loadMoreMessages"
+            >
+              Load newer messages
+            </UButton>
+            <div v-if="messagesError" role="alert" class="py-2 text-sm text-rose-600 dark:text-rose-400">
+              <p>{{ messagesError }}</p>
+              <UButton color="error" variant="subtle" size="xs" class="mt-2" @click="retryHistory">
+                Retry
+              </UButton>
+            </div>
           </template>
         </div>
 
-        <form class="chat-composer border-t border-slate-200/80 p-4 dark:border-white/10" @submit.prevent="sendMessage">
+        <form class="chat-composer border-t border-slate-200/80 p-4 dark:border-white/10" @submit.prevent="sendMessage()">
           <textarea
             id="chat-prompt"
             v-model="prompt"
@@ -327,7 +364,7 @@
             rows="3"
             :placeholder="activeSessionId ? 'Send a message…' : 'Send a message to start a new session…'"
             :disabled="!hasGatewayCredential"
-            @keydown.enter.exact.prevent="sendMessage"
+            @keydown.enter.exact.prevent="sendMessage()"
             @keydown.enter.shift.exact.stop
           />
 
@@ -337,6 +374,7 @@
             accept="image/png,image/jpeg,image/webp,image/gif"
             class="hidden"
             data-testid="image-file-input"
+            :disabled="attachmentLoading"
             @change="onFileSelected"
           >
 
@@ -375,6 +413,7 @@
               size="xs"
               icon="i-lucide-image-plus"
               aria-label="Attach image"
+              :disabled="attachmentLoading"
               @click="openFilePicker"
             >
               Add image
@@ -422,7 +461,7 @@
                 color="neutral"
                 variant="subtle"
                 icon="i-lucide-paperclip"
-                :disabled="!hasGatewayCredential"
+                :disabled="!hasGatewayCredential || attachmentLoading"
                 aria-label="Attach image"
                 @click="openFilePicker"
               >
@@ -439,7 +478,7 @@
                 Stop
               </UButton>
               <UButton
-                v-if="lastFailedPrompt && !isSubmitting"
+                v-if="lastFailedMessage && !isSubmitting"
                 type="button"
                 color="neutral"
                 variant="ghost"
@@ -514,6 +553,7 @@
 </template>
 
 <script setup lang="ts">
+import { reactive } from "vue";
 import type {
   AiChatAttachment,
   AiChatChatModel,
@@ -569,17 +609,23 @@ const sessionsLoading = ref(true);
 const sessionsLoadingMore = ref(false);
 const sessions = ref<AiChatSessionSummary[]>([]);
 const sessionsCursor = ref<string | null>(null);
+const sessionsError = ref("");
+const sessionMutationError = ref("");
+let sessionsRequestId = 0;
 const sessionsHasMore = computed(() => sessionsCursor.value !== null);
 
 // Active session + messages
 const activeSessionId = ref<string | null>(null);
 const messagesLoading = ref(false);
 const messagesCursor = ref<string | null>(null);
+const messagesError = ref("");
+let historyRequestId = 0;
 
 // Model picker — populated from GET /v1/models; the selected model is sent with
 // each message and restored from the session on open.
 const models = ref<AiChatChatModel[]>([]);
 const modelsLoading = ref(true);
+const modelsError = ref("");
 const selectedModelId = ref("");
 
 // Session rename inline-edit state.
@@ -604,13 +650,14 @@ const entries = ref<ChatMessageEntry[]>([]);
 const prompt = ref("");
 const isSubmitting = ref(false);
 const currentAbort = ref<AbortController | null>(null);
-const lastFailedPrompt = ref("");
+const lastFailedMessage = ref<{ prompt: string; attachments: AiChatAttachment[]; entryId: string } | null>(null);
 const ariaAnnouncement = ref("");
 
 // Image-attachment composer state. Bounded to one image per message and a
 // ~700 KB base64 cap so the request fits the default 1 MiB body limit.
 // Validation rules live in `~/utils/attachments` so they are unit-testable.
 const attachments = ref<AiChatAttachment[]>([]);
+const attachmentLoading = ref(false);
 const attachmentError = ref<string | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 
@@ -647,7 +694,8 @@ const messageLogEl = ref<HTMLElement | null>(null);
 // attachment is compatible with the active model. The prompt-presence guard
 // lives in `sendMessage`; `canSend` reflects only the gating state owned here.
 const canSend = computed(() =>
-  computeCanSend(hasGatewayCredential.value, hasIncompatibleAttachment.value),
+  computeCanSend(hasGatewayCredential.value, hasIncompatibleAttachment.value)
+  && !attachmentLoading.value && !messagesLoading.value && !messagesCursor.value && !messagesError.value && !lifecycleBusySessionId.value,
 );
 
 const stateLabel = computed(() => {
@@ -655,7 +703,12 @@ const stateLabel = computed(() => {
   if (hasIncompatibleAttachment.value) {
     return "Remove the attachment or switch to an image-capable model to send.";
   }
+  if (attachmentLoading.value) return "Loading image…";
+  if (messagesLoading.value) return "Loading messages…";
+  if (messagesError.value) return "Retry loading messages before sending.";
+  if (messagesCursor.value) return "Load newer messages before sending.";
   if (isSubmitting.value) return "Streaming response…";
+  if (lifecycleBusySessionId.value) return "Session operation in progress.";
   if (!activeSessionId.value) return "Idle — ready for a new session.";
   return "Idle — ready for your next message.";
 });
@@ -731,15 +784,14 @@ function historyMessageToEntry(message: AiChatHistoryMessage): ChatMessageEntry 
 
 async function loadModels(): Promise<void> {
   modelsLoading.value = true;
+  modelsError.value = "";
   try {
     const discovered = await api.listChatModels();
     models.value = discovered;
-    if (discovered.length > 0 && !discovered.some((m) => m.id === selectedModelId.value)) {
-      // Default to the first listed model for a new chat if nothing is selected.
-      selectedModelId.value = discovered[0]!.id;
-    }
+    const active = sessions.value.find((session) => session.sessionId === activeSessionId.value);
+    selectedModelId.value = resolveSelectedModel(discovered, active?.model ?? null, selectedModelId.value);
   } catch (error) {
-    ariaAnnouncement.value = error instanceof Error ? error.message : "Failed to load models.";
+    modelsError.value = error instanceof Error ? error.message : "Failed to load models.";
   } finally {
     modelsLoading.value = false;
   }
@@ -748,6 +800,7 @@ async function loadModels(): Promise<void> {
 // ---- Session rename ----
 
 function startRename(session: AiChatSessionSummary): void {
+  if (isSubmitting.value) return;
   editingSessionId.value = session.sessionId;
   editingTitle.value = session.title ?? sessionPreview(session);
 }
@@ -770,6 +823,7 @@ async function commitRename(session: AiChatSessionSummary): Promise<void> {
   }
 
   const previousTitle = session.title;
+  sessionMutationError.value = "";
   renamingSessionId.value = session.sessionId;
   // Optimistic update.
   const idx = sessions.value.findIndex((s) => s.sessionId === session.sessionId);
@@ -789,7 +843,7 @@ async function commitRename(session: AiChatSessionSummary): Promise<void> {
       sessions.value[revertIdx]!.title = previousTitle;
     }
     const classified = classifyGatewayError(error);
-    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+    sessionMutationError.value = `${classified.title}: ${classified.message}`;
   } finally {
     renamingSessionId.value = null;
     cancelRename();
@@ -821,23 +875,34 @@ function sessionMenuItems(session: AiChatSessionSummary): Array<Array<{
   ];
 }
 
+function resetActiveSession(): void {
+  historyRequestId++;
+  activeSessionId.value = null;
+  messagesLoading.value = false;
+  messagesError.value = "";
+  entries.value = [];
+  messagesCursor.value = null;
+  lastFailedMessage.value = null;
+}
+
 function switchSessionView(view: SessionView): void {
+  if (isSubmitting.value) return;
   if (sessionView.value === view) return;
   sessionView.value = view;
   // Reset cursor/pagination when switching scopes — the active session in the
   // other scope is not visible here, so reset to the empty/new-chat pane too.
   sessionsCursor.value = null;
-  if (view === "archived") {
-    activeSessionId.value = null;
-    entries.value = [];
-    messagesCursor.value = null;
-  }
+  sessions.value = [];
+  resetActiveSession();
   void loadSessions(true);
 }
 
 async function toggleArchive(session: AiChatSessionSummary): Promise<void> {
-  if (lifecycleBusySessionId.value) return;
+  if (isSubmitting.value || lifecycleBusySessionId.value) return;
+  sessionMutationError.value = "";
   const targetArchived = !session.archived;
+  const previousArchived = session.archived;
+  const previousArchivedAt = session.archivedAt;
   lifecycleBusySessionId.value = session.sessionId;
   // Optimistic update so the row reflects the new state immediately.
   const idx = sessions.value.findIndex((s) => s.sessionId === session.sessionId);
@@ -847,6 +912,9 @@ async function toggleArchive(session: AiChatSessionSummary): Promise<void> {
   }
   try {
     await api.archiveSession({ sessionId: session.sessionId, archived: targetArchived });
+    if (activeSessionId.value === session.sessionId && sessionView.value !== (targetArchived ? "archived" : "active")) {
+      resetActiveSession();
+    }
     ariaAnnouncement.value = targetArchived ? "Session archived." : "Session restored.";
     // The session moves between scopes; refresh to reflect the new membership.
     await loadSessions(true);
@@ -854,29 +922,32 @@ async function toggleArchive(session: AiChatSessionSummary): Promise<void> {
     // Revert on failure.
     const revertIdx = sessions.value.findIndex((s) => s.sessionId === session.sessionId);
     if (revertIdx !== -1) {
-      sessions.value[revertIdx]!.archived = session.archived;
-      sessions.value[revertIdx]!.archivedAt = session.archivedAt;
+      sessions.value[revertIdx]!.archived = previousArchived;
+      sessions.value[revertIdx]!.archivedAt = previousArchivedAt;
     }
     const classified = classifyGatewayError(error);
-    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+    sessionMutationError.value = `${classified.title}: ${classified.message}`;
   } finally {
     lifecycleBusySessionId.value = null;
   }
 }
 
 function requestClear(session: AiChatSessionSummary): void {
+  if (isSubmitting.value) return;
   confirmTargetSession.value = session.sessionId;
   confirmClearOpen.value = true;
 }
 
 function requestDelete(session: AiChatSessionSummary): void {
+  if (isSubmitting.value) return;
   confirmTargetSession.value = session.sessionId;
   confirmDeleteOpen.value = true;
 }
 
 async function confirmClear(): Promise<void> {
   const sessionId = confirmTargetSession.value;
-  if (!sessionId || lifecycleBusySessionId.value) return;
+  if (!sessionId || isSubmitting.value || lifecycleBusySessionId.value) return;
+  sessionMutationError.value = "";
   confirmClearOpen.value = false;
   lifecycleBusySessionId.value = sessionId;
   try {
@@ -887,13 +958,14 @@ async function confirmClear(): Promise<void> {
       // cursor reset so a reload fetches the now-empty list.
       entries.value = [];
       messagesCursor.value = null;
+      lastFailedMessage.value = null;
       await loadSessionMessages(sessionId, true);
     }
     // Clear bumps updated_at; refresh so the session reorders to the top.
     await loadSessions(true);
   } catch (error) {
     const classified = classifyGatewayError(error);
-    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+    sessionMutationError.value = `${classified.title}: ${classified.message}`;
   } finally {
     lifecycleBusySessionId.value = null;
     confirmTargetSession.value = null;
@@ -902,7 +974,8 @@ async function confirmClear(): Promise<void> {
 
 async function confirmDelete(): Promise<void> {
   const sessionId = confirmTargetSession.value;
-  if (!sessionId || lifecycleBusySessionId.value) return;
+  if (!sessionId || isSubmitting.value || lifecycleBusySessionId.value) return;
+  sessionMutationError.value = "";
   confirmDeleteOpen.value = false;
   lifecycleBusySessionId.value = sessionId;
   try {
@@ -911,17 +984,14 @@ async function confirmDelete(): Promise<void> {
     // If the deleted session was active, clear active-session state so no stale
     // messages render; otherwise just drop it from the list.
     if (activeSessionId.value === sessionId) {
-      activeSessionId.value = null;
-      messagesCursor.value = null;
-      entries.value = [];
-      lastFailedPrompt.value = "";
+      resetActiveSession();
     }
     sessions.value = sessions.value.filter((s) => s.sessionId !== sessionId);
     // Refresh to settle ordering / nextCursor after removal.
     await loadSessions(true);
   } catch (error) {
     const classified = classifyGatewayError(error);
-    ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
+    sessionMutationError.value = `${classified.title}: ${classified.message}`;
   } finally {
     lifecycleBusySessionId.value = null;
     confirmTargetSession.value = null;
@@ -935,6 +1005,8 @@ async function loadSessions(replace = true): Promise<void> {
     sessionsLoading.value = false;
     return;
   }
+  const requestId = ++sessionsRequestId;
+  sessionsError.value = "";
   if (replace) {
     sessionsLoading.value = true;
   } else {
@@ -944,7 +1016,9 @@ async function loadSessions(replace = true): Promise<void> {
     const result = await api.listSessions({
       limit: 20,
       archived: sessionView.value,
+      ...(replace ? {} : { cursor: sessionsCursor.value ?? undefined }),
     });
+    if (requestId !== sessionsRequestId) return;
     sessions.value = composeSessionPages(
       sessions.value,
       result.data,
@@ -953,10 +1027,13 @@ async function loadSessions(replace = true): Promise<void> {
     );
     sessionsCursor.value = result.nextCursor;
   } catch (error) {
-    ariaAnnouncement.value = error instanceof Error ? error.message : "Failed to load sessions.";
+    if (requestId !== sessionsRequestId) return;
+    sessionsError.value = error instanceof Error ? error.message : "Failed to load sessions.";
   } finally {
-    sessionsLoading.value = false;
-    sessionsLoadingMore.value = false;
+    if (requestId === sessionsRequestId) {
+      sessionsLoading.value = false;
+      sessionsLoadingMore.value = false;
+    }
   }
 }
 
@@ -969,15 +1046,17 @@ async function loadMoreSessions(): Promise<void> {
 
 async function loadSessionMessages(sessionId: string, replace = true): Promise<void> {
   if (!hasGatewayCredential.value) return;
-  if (replace) {
-    messagesLoading.value = true;
-  }
+  const requestId = ++historyRequestId;
+  const isCurrent = () => requestId === historyRequestId && activeSessionId.value === sessionId;
+  messagesLoading.value = true;
+  messagesError.value = "";
   try {
     const result = await api.listSessionMessages({
       sessionId,
       limit: 50,
       ...(replace ? {} : { cursor: messagesCursor.value ?? undefined }),
     });
+    if (!isCurrent()) return;
 
     // Messages arrive oldest-first; load-more (nextCursor) yields the next
     // newer page, so additional pages append to the bottom deterministically
@@ -991,32 +1070,42 @@ async function loadSessionMessages(sessionId: string, replace = true): Promise<v
     );
     messagesCursor.value = result.nextCursor;
   } catch (error) {
+    if (!isCurrent()) return;
     const classified = classifyGatewayError(error);
-    ariaAnnouncement.value = classified.message;
+    messagesError.value = classified.message;
   } finally {
-    messagesLoading.value = false;
+    if (isCurrent()) messagesLoading.value = false;
   }
 }
 
+function loadMoreMessages(): void {
+  if (!activeSessionId.value || !messagesCursor.value || messagesLoading.value || isSubmitting.value) return;
+  void loadSessionMessages(activeSessionId.value, false);
+}
+
+function retryHistory(): void {
+  if (!activeSessionId.value || messagesLoading.value || isSubmitting.value) return;
+  void loadSessionMessages(activeSessionId.value, !messagesCursor.value);
+}
+
 async function openSession(sessionId: string): Promise<void> {
+  if (isSubmitting.value) return;
   if (activeSessionId.value === sessionId && entries.value.length > 0) return;
   activeSessionId.value = sessionId;
   messagesCursor.value = null;
   entries.value = [];
+  lastFailedMessage.value = null;
   await loadSessionMessages(sessionId, true);
 }
 
 function startNewSession(): void {
+  if (isSubmitting.value) return;
   // Starting a new chat always returns to the active-sessions view.
   if (sessionView.value !== "active") {
-    sessionView.value = "active";
-    sessionsCursor.value = null;
-    void loadSessions(true);
+    switchSessionView("active");
+  } else {
+    resetActiveSession();
   }
-  activeSessionId.value = null;
-  messagesCursor.value = null;
-  entries.value = [];
-  lastFailedPrompt.value = "";
   // Reset the picker to the first available model for a fresh chat.
   if (models.value.length > 0 && !selectedModelId.value) {
     selectedModelId.value = models.value[0]!.id;
@@ -1040,7 +1129,7 @@ function generateClientMessageId(): string {
 // ---- Attachments ----
 
 function openFilePicker(): void {
-  if (!activeModelSupportsImage.value || attachments.value.length >= MAX_ATTACHMENTS) {
+  if (attachmentLoading.value || !activeModelSupportsImage.value || attachments.value.length >= MAX_ATTACHMENTS) {
     return;
   }
   fileInputEl.value?.click();
@@ -1051,8 +1140,13 @@ function onFileSelected(event: Event): void {
   const files = input.files ? Array.from(input.files) : [];
   // Reset the input so re-selecting the same file fires `change` again.
   input.value = "";
+  if (attachmentLoading.value) return;
   attachmentError.value = null;
 
+  if (files.length > 1) {
+    attachmentError.value = "Only one image per message is supported.";
+    return;
+  }
   for (const file of files) {
     if (!canAddAttachment(attachments.value.length)) {
       attachmentError.value = "Only one image per message is supported.";
@@ -1064,6 +1158,7 @@ function onFileSelected(event: Event): void {
       continue;
     }
     const reader = new FileReader();
+    attachmentLoading.value = true;
     reader.onload = () => {
       const dataUrl = typeof reader.result === "string" ? reader.result : "";
       if (!dataUrl) {
@@ -1081,7 +1176,14 @@ function onFileSelected(event: Event): void {
     reader.onerror = () => {
       attachmentError.value = `${file.name}: could not read image.`;
     };
-    reader.readAsDataURL(file);
+    reader.onabort = reader.onerror;
+    reader.onloadend = () => { attachmentLoading.value = false; };
+    try {
+      reader.readAsDataURL(file);
+    } catch (error) {
+      attachmentLoading.value = false;
+      attachmentError.value = `${file.name}: ${error instanceof Error ? error.message : "could not read image."}`;
+    }
   }
 }
 
@@ -1097,20 +1199,35 @@ function clearAttachments(): void {
   attachmentError.value = null;
 }
 
-async function sendMessage(): Promise<void> {
+async function sendMessage(retry?: { prompt: string; attachments: AiChatAttachment[] }): Promise<void> {
   if (!hasGatewayCredential.value) {
     ariaAnnouncement.value = "Authentication required to chat.";
     return;
   }
   if (isSubmitting.value) return;
+  if (!retry && attachmentLoading.value) {
+    ariaAnnouncement.value = "Loading image before sending.";
+    return;
+  }
+  if (lifecycleBusySessionId.value) {
+    ariaAnnouncement.value = "Session operation in progress.";
+    return;
+  }
+  if (messagesLoading.value || messagesCursor.value || messagesError.value) {
+    ariaAnnouncement.value = messagesError.value
+      ? "Retry loading messages before sending."
+      : "Load newer messages before sending.";
+    return;
+  }
 
-  const userPrompt = prompt.value.trim();
+  const userPrompt = (retry?.prompt ?? prompt.value).trim();
   if (!userPrompt) return;
-  if (hasIncompatibleAttachment.value) return;
+  const sentAttachments = (retry?.attachments ?? attachments.value).slice();
+  if (computeHasIncompatibleAttachment(sentAttachments, activeModelSupportsImage.value)) {
+    if (retry) attachmentError.value = "Switch to an image-capable model to retry.";
+    return;
+  }
 
-  // Snapshot the pending attachments into the timeline entry and clear the
-  // composer; they are restored from history on completion regardless.
-  const sentAttachments = attachments.value.slice();
   const userEntry: ChatMessageEntry = {
     id: makeId("user"),
     role: "user",
@@ -1119,18 +1236,23 @@ async function sendMessage(): Promise<void> {
     status: "done",
     model: null,
   };
-  const assistantEntry: ChatMessageEntry = {
+  const assistantEntry = reactive<ChatMessageEntry>({
     id: makeId("assistant"),
     role: "assistant",
     content: "",
     attachments: [],
     status: "streaming",
     model: null,
-  };
+  });
   entries.value.push(userEntry, assistantEntry);
 
-  prompt.value = "";
-  clearAttachments();
+  if (!retry) {
+    prompt.value = "";
+    clearAttachments();
+  } else {
+    attachmentError.value = null;
+  }
+  lastFailedMessage.value = null;
   isSubmitting.value = true;
   ariaAnnouncement.value = "Chat request started.";
 
@@ -1169,7 +1291,7 @@ async function sendMessage(): Promise<void> {
           }
           // Surface the token accounting returned at stream completion.
           assistantEntry.usage = event.usage;
-          lastFailedPrompt.value = "";
+          lastFailedMessage.value = null;
           ariaAnnouncement.value = "Chat response completed.";
         },
         onError: (event) => {
@@ -1188,17 +1310,12 @@ async function sendMessage(): Promise<void> {
           assistantEntry.errorTitle = classification.title;
           assistantEntry.errorMessage = classification.message;
           if (event.retryable) {
-            lastFailedPrompt.value = userPrompt;
+            lastFailedMessage.value = { prompt: userPrompt, attachments: sentAttachments, entryId: assistantEntry.id };
           }
           ariaAnnouncement.value = `${classification.title}: ${classification.message}`;
         },
       },
     });
-
-    if (assistantEntry.status === "streaming") {
-      // Stream ended without an explicit terminal event (e.g. connection drop).
-      assistantEntry.status = assistantEntry.content.length > 0 ? "done" : "failed";
-    }
 
     // A new session may have been created server-side; refresh the session list.
     if (activeSessionId.value) {
@@ -1214,7 +1331,7 @@ async function sendMessage(): Promise<void> {
     }
     assistantEntry.retryable = classified.retryable;
     if (classified.retryable) {
-      lastFailedPrompt.value = userPrompt;
+      lastFailedMessage.value = { prompt: userPrompt, attachments: sentAttachments, entryId: assistantEntry.id };
     }
     ariaAnnouncement.value = `${classified.title}: ${classified.message}`;
   } finally {
@@ -1229,9 +1346,8 @@ function stopGeneration(): void {
 }
 
 function retryLastFailure(): void {
-  if (!lastFailedPrompt.value || isSubmitting.value) return;
-  prompt.value = lastFailedPrompt.value;
-  void sendMessage();
+  if (!lastFailedMessage.value || isSubmitting.value) return;
+  void sendMessage(lastFailedMessage.value);
 }
 
 // ---- Init ----

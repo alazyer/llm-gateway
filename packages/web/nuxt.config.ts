@@ -19,7 +19,7 @@ export default defineNuxtConfig({
 
   runtimeConfig: {
     public: {
-      // Gateway API base URL - the backend Fastify server
+      // Set to "/" for a same-origin reverse proxy.
       gatewayBaseUrl: process.env.GATEWAY_BASE_URL || "http://localhost:3000",
       // Production Web AI Chat enablement flag. Replaces the legacy
       // `webChatValidationEnabled` toggle: the chat surface now drives the

@@ -270,16 +270,25 @@ export async function consumeAiChatStream(
     if (!data) {
       return false;
     }
+    if (!["started", "delta", "heartbeat", "completed", "error"].includes(event)) {
+      return false;
+    }
+
+    const invalidFrame = () => new GatewayApiError(
+      "Chat stream contained invalid data.",
+      502,
+      { code: "stream_invalid", retryable: true },
+    );
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(data) as unknown;
     } catch {
-      return false;
+      throw invalidFrame();
     }
 
-    if (!parsed || typeof parsed !== "object") {
-      return false;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw invalidFrame();
     }
 
     const payload = parsed as Record<string, unknown>;
@@ -294,7 +303,8 @@ export async function consumeAiChatStream(
         });
         return false;
       case "delta": {
-        const delta = typeof payload.delta === "string" ? payload.delta : "";
+        if (typeof payload.delta !== "string") throw invalidFrame();
+        const delta = payload.delta;
         const messageId = typeof payload.messageId === "string" ? payload.messageId : "";
         if (delta.length > 0) {
           callbacks.onDelta?.({ messageId, delta });
@@ -342,11 +352,11 @@ export async function consumeAiChatStream(
 
     buffered += decoder.decode(value, { stream: true });
 
-    let separator = buffered.indexOf("\n\n");
-    while (separator !== -1) {
-      const frame = buffered.slice(0, separator);
-      buffered = buffered.slice(separator + 2);
-      separator = buffered.indexOf("\n\n");
+    let separator = /\r?\n\r?\n/.exec(buffered);
+    while (separator) {
+      const frame = buffered.slice(0, separator.index);
+      buffered = buffered.slice(separator.index + separator[0].length);
+      separator = /\r?\n\r?\n/.exec(buffered);
 
       if (frame.trim().length === 0) {
         continue;
@@ -422,12 +432,7 @@ export function composeMessagePages<T>(
   replace: boolean,
   keyOf: (item: T) => string,
 ): T[] {
-  if (replace) {
-    return dedupeByKey(page, keyOf);
-  }
-  const seen = new Set(existing.map(keyOf));
-  const appended = page.filter((item) => !seen.has(keyOf(item)));
-  return [...existing, ...appended];
+  return dedupeByKey(replace ? page : [...existing, ...page], keyOf);
 }
 
 /**
@@ -442,12 +447,7 @@ export function composeSessionPages<T>(
   replace: boolean,
   keyOf: (item: T) => string,
 ): T[] {
-  if (replace) {
-    return dedupeByKey(page, keyOf);
-  }
-  const seen = new Set(existing.map(keyOf));
-  const appended = page.filter((item) => !seen.has(keyOf(item)));
-  return [...existing, ...appended];
+  return dedupeByKey(replace ? page : [...existing, ...page], keyOf);
 }
 
 function dedupeByKey<T>(items: T[], keyOf: (item: T) => string): T[] {
@@ -464,7 +464,8 @@ function dedupeByKey<T>(items: T[], keyOf: (item: T) => string): T[] {
 
 export function useGatewayApi() {
   const config = useRuntimeConfig();
-  const baseUrl = config.public.gatewayBaseUrl as string;
+  const configuredBaseUrl = config.public.gatewayBaseUrl as string;
+  const baseUrl = configuredBaseUrl === "/" ? window.location.origin : configuredBaseUrl;
 
   function getToken(): string | null {
     return getGatewayAuthToken();
@@ -599,6 +600,7 @@ export function useGatewayApi() {
       controller.abort(signal?.reason ?? "cancelled_by_user");
     };
     signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (signal?.aborted) abortForwarder();
 
     try {
       const response = await fetch(new URL("/api/ai-chat/messages", baseUrl), {
@@ -765,8 +767,10 @@ export function useGatewayApi() {
       controller.abort(options.signal?.reason ?? "cancelled_by_user");
     };
     options.signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (options.signal?.aborted) abortForwarder();
 
     let requestId: string | undefined;
+    let terminalReceived = false;
 
     const callbacks: AiChatStreamCallbacks = {
       onStarted: (event) => {
@@ -778,12 +782,14 @@ export function useGatewayApi() {
       onDelta: options.callbacks.onDelta,
       onHeartbeat: options.callbacks.onHeartbeat,
       onCompleted: (event) => {
+        terminalReceived = true;
         if (event.requestId) {
           requestId = event.requestId;
         }
         options.callbacks.onCompleted?.(event);
       },
       onError: (event) => {
+        terminalReceived = true;
         if (event.requestId) {
           requestId = event.requestId;
         }
@@ -833,6 +839,13 @@ export function useGatewayApi() {
       }
 
       await consumeAiChatStream(response.body, callbacks);
+      if (!terminalReceived) {
+        throw new GatewayApiError(
+          "Chat stream disconnected before completion.",
+          502,
+          { code: "stream_interrupted", retryable: true, requestId },
+        );
+      }
     } catch (error) {
       if (controller.signal.aborted) {
         if (controller.signal.reason === "chat_timeout") {
@@ -850,6 +863,12 @@ export function useGatewayApi() {
       }
 
       if (error instanceof GatewayApiError) {
+        if (error.code === "stream_invalid") {
+          controller.abort();
+          throw new GatewayApiError(error.message, error.statusCode, {
+            code: error.code, retryable: error.retryable, requestId,
+          });
+        }
         throw error;
       }
 
@@ -909,6 +928,7 @@ export function useGatewayApi() {
       controller.abort(signal?.reason ?? "cancelled_by_user");
     };
     signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (signal?.aborted) abortForwarder();
 
     try {
       const response = await fetch(
@@ -957,6 +977,7 @@ export function useGatewayApi() {
       controller.abort(signal?.reason ?? "cancelled_by_user");
     };
     signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (signal?.aborted) abortForwarder();
 
     try {
       const response = await fetch(
@@ -1005,6 +1026,7 @@ export function useGatewayApi() {
       controller.abort(signal?.reason ?? "cancelled_by_user");
     };
     signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (signal?.aborted) abortForwarder();
 
     try {
       const response = await fetch(
@@ -1047,6 +1069,7 @@ export function useGatewayApi() {
       controller.abort(signal?.reason ?? "cancelled_by_user");
     };
     signal?.addEventListener("abort", abortForwarder, { once: true });
+    if (signal?.aborted) abortForwarder();
 
     try {
       const response = await fetch(

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useGatewayApi } from "../composables/useGatewayApi";
+import {
+  composeMessagePages,
+  composeSessionPages,
+  consumeAiChatStream,
+  useGatewayApi,
+} from "../composables/useGatewayApi";
 import { clearGatewayAuthToken, setDataAuthToken, setGatewayAuthToken } from "../utils/authToken";
 
 describe("session lifecycle client functions", () => {
@@ -25,6 +30,29 @@ describe("session lifecycle client functions", () => {
     });
   }
 
+  it.each(["https://gateway.example", "https://other.example"])(
+    "uses the browser origin for same-origin gateway requests at %s",
+    async (origin) => {
+      vi.stubGlobal("window", { location: { origin } });
+      vi.stubGlobal("useRuntimeConfig", () => ({
+        public: { gatewayBaseUrl: "/", webAiChatEnabled: true },
+      }));
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(mockJson({}))
+        .mockResolvedValueOnce(mockJson({ data: [], nextCursor: null }))
+        .mockResolvedValueOnce(new Response('event: completed\ndata: {}\n\n'));
+      vi.stubGlobal("fetch", fetchMock);
+      const api = useGatewayApi();
+      await api.getStatus();
+      await api.listSessions();
+      await api.streamAiChatMessage({ prompt: "hello", clientMessageId: "c1", callbacks: {} });
+
+      expect(callUrl(fetchMock, 0)).toBe(`${origin}/admin/status`);
+      expect(callUrl(fetchMock, 1)).toBe(`${origin}/api/ai-chat/sessions?archived=false`);
+      expect(callUrl(fetchMock, 2)).toBe(`${origin}/api/ai-chat/messages`);
+    },
+  );
+
   it("sends separate credentials to admin and chat endpoints", async () => {
     const fetchMock = vi.fn(async () => mockJson({}));
     vi.stubGlobal("fetch", fetchMock as unknown as typeof fetch);
@@ -36,6 +64,8 @@ describe("session lifecycle client functions", () => {
     await api.listSessions();
     fetchMock.mockImplementationOnce(async () => mockJson({ data: [] }));
     await api.listChatModels();
+    expect(callUrl(fetchMock, 0)).toBe("http://localhost:3000/admin/status");
+    expect(callUrl(fetchMock, 1)).toBe("http://localhost:3000/api/ai-chat/sessions?archived=false");
     expect((callInit(fetchMock, 0).headers as Record<string, string>).Authorization).toBe("Bearer admin-secret");
     expect((callInit(fetchMock, 1).headers as Record<string, string>).Authorization).toBe("Bearer data-secret");
     expect((callInit(fetchMock, 2).headers as Record<string, string>).Authorization).toBe("Bearer data-secret");
@@ -51,6 +81,125 @@ describe("session lifecycle client functions", () => {
   function callInit(mock: ReturnType<typeof vi.fn>, index = 0): RequestInit {
     return (mock.mock.calls[index] as unknown as [string, RequestInit])[1];
   }
+
+  it("parses CRLF stream frames split across chunks", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: delta\r\ndata: {"messageId":"m1","delta":"hi"}\r\n\r'));
+        controller.enqueue(encoder.encode('\nevent: completed\r\ndata: {"messageId":"m1"}\r\n\r\n'));
+        controller.close();
+      },
+    });
+    const onDelta = vi.fn();
+    const onCompleted = vi.fn();
+
+    await consumeAiChatStream(body, { onDelta, onCompleted });
+
+    expect(onDelta).toHaveBeenCalledWith({ messageId: "m1", delta: "hi" });
+    expect(onCompleted).toHaveBeenCalledOnce();
+  });
+
+  it("reports a truncated stream as retryable while preserving partial content and request ID", async () => {
+    const body = 'event: started\ndata: {"sessionId":"s1","messageId":"m1","requestId":"r1"}\n\n'
+      + 'event: delta\ndata: {"messageId":"m1","delta":"partial"}\n\n';
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
+    const onDelta = vi.fn();
+
+    await expect(useGatewayApi().streamAiChatMessage({
+      prompt: "hello",
+      clientMessageId: "c1",
+      callbacks: { onDelta },
+    })).rejects.toMatchObject({
+      code: "stream_interrupted",
+      requestId: "r1",
+      retryable: true,
+    });
+    expect(onDelta).toHaveBeenCalledWith({ messageId: "m1", delta: "partial" });
+  });
+
+  it.each([
+    ["invalid JSON", "not-json"],
+    ["invalid delta", '{"messageId":"m1","delta":42}'],
+  ])("rejects a malformed stream delta (%s) instead of silently completing", async (_name, badData) => {
+    const body = 'event: started\ndata: {"sessionId":"s1","messageId":"m1","requestId":"r1"}\n\n'
+      + 'event: delta\ndata: {"messageId":"m1","delta":"partial"}\n\n'
+      + `event: delta\ndata: ${badData}\n\n`
+      + 'event: completed\ndata: {"messageId":"m1"}\n\n';
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(body));
+    vi.stubGlobal("fetch", fetchMock);
+    const onDelta = vi.fn();
+    const onCompleted = vi.fn();
+
+    await expect(useGatewayApi().streamAiChatMessage({
+      prompt: "hello", clientMessageId: "c1", callbacks: { onDelta, onCompleted },
+    })).rejects.toMatchObject({ code: "stream_invalid", retryable: true, requestId: "r1" });
+    expect(onDelta).toHaveBeenCalledWith({ messageId: "m1", delta: "partial" });
+    expect(onCompleted).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it("ignores unknown events but rejects malformed known events", async () => {
+    const body = 'event: extension\ndata: not-json\n\n'
+      + 'event: completed\ndata: not-json\n\n';
+    const onCompleted = vi.fn();
+    await expect(consumeAiChatStream(
+      new Response(body).body!, { onCompleted },
+    )).rejects.toMatchObject({ code: "stream_invalid", retryable: true });
+    expect(onCompleted).not.toHaveBeenCalled();
+  });
+
+  it.each(["completed", "error"])("accepts a terminal %s stream event", async (event) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(`event: ${event}\ndata: {}\n\n`)));
+    const onCompleted = vi.fn();
+    const onError = vi.fn();
+
+    await expect(useGatewayApi().streamAiChatMessage({
+      prompt: "hello",
+      clientMessageId: "c1",
+      callbacks: { onCompleted, onError },
+    })).resolves.toBeUndefined();
+    expect(event === "completed" ? onCompleted : onError).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["message", composeMessagePages],
+    ["session", composeSessionPages],
+  ])("deduplicates items within an appended %s page", (_name, composePages) => {
+    const keyOf = (item: { id: string }) => item.id;
+    expect(composePages(
+      [{ id: "1" }],
+      [{ id: "1" }, { id: "2" }, { id: "2" }],
+      false,
+      keyOf,
+    )).toEqual([{ id: "1" }, { id: "2" }]);
+  });
+
+  it.each([
+    ["send", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.sendMessage({ prompt: "hello", clientMessageId: "c1", signal })],
+    ["stream", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.streamAiChatMessage({ prompt: "hello", clientMessageId: "c1", signal, callbacks: {} })],
+    ["rename", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.renameSession({ sessionId: "s1", title: "title", signal })],
+    ["archive", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.archiveSession({ sessionId: "s1", archived: true, signal })],
+    ["delete", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.deleteSession({ sessionId: "s1", signal })],
+    ["clear", (api: ReturnType<typeof useGatewayApi>, signal: AbortSignal) =>
+      api.clearSession({ sessionId: "s1", signal })],
+  ])("forwards an already aborted signal to %s", async (_name, operation) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      throw new DOMException("Aborted", "AbortError");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(operation(useGatewayApi(), controller.signal)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
 
   it("listSessions maps the archived scope to the ?archived= query param", async () => {
     const fetchMock = vi.fn(async () => mockJson({ data: [], nextCursor: null }));
