@@ -13,6 +13,7 @@ coverage/
 .worktree/
 .worktrees/
 .cronus-evidence/
+.joycode/
 graphify-out/
 data/*.db
 data/*.db-*
