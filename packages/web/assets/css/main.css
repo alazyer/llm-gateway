@@ -1,10 +1,9 @@
-@import "tailwindcss";
-@import "@nuxt/ui";
-
 /* Distinctive type pairing — Sora (geometric display) + IBM Plex Sans (engineered body).
    Both ship tabular-friendly figures and avoid the Inter/Roboto cliché. The @import
    must precede other rules so the font files are available before Tailwind resolves. */
 @import url("https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap");
+@import "tailwindcss";
+@import "@nuxt/ui";
 
 :root {
   color-scheme: light dark;
